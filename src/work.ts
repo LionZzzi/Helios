@@ -1,0 +1,363 @@
+import { computed, reactive, shallowRef, watch } from 'vue'
+import { connect, disconnect, run, saveSecret, message } from './api'
+import {
+  demoId,
+  demoName,
+  examples,
+  type Cell,
+  type Profile,
+  type Tab,
+  type Table,
+  type Snippet,
+  type Log,
+  type Kind,
+} from './types'
+
+function stored<T>(key: string, fallback: T): T {
+  try {
+    return JSON.parse(localStorage.getItem('helios.' + key) ?? 'null') ?? fallback
+  } catch {
+    return fallback
+  }
+}
+export const uid = () => crypto.randomUUID()
+export const sample: Profile = {
+  id: demoId,
+  name: '离线演示',
+  kind: 'mysql',
+  host: '',
+  port: 0,
+  user: '',
+  database: demoName,
+  tls: false,
+  color: '#e49721',
+  remember: false,
+}
+type Confirmation = {
+  title: string
+  detail: string
+  accept: string
+  code?: string
+  danger?: boolean
+  answer: (yes: boolean) => void
+}
+export const w = reactive({
+  profiles: stored<Profile[]>('profiles', []),
+  recentIds: stored<string[]>('recentIds', []),
+  library: stored<Snippet[]>('library', []),
+  history: [] as Log[],
+  dark: stored('dark', false),
+  moduleLabels: stored('moduleLabels', true),
+  lineageFlow: stored<boolean | null>('lineageFlow', null),
+  module: 'database' as 'database' | 'lineage',
+  lineageInput: null as null | { sql: string; dialect: Kind; id: string; db: string; schema: string },
+  lineageDirty: false,
+  sidebar: true,
+  leftWidth: stored('leftWidth', 232),
+  rightWidth: stored('rightWidth', 285),
+  panel: '' as '' | 'history' | 'library',
+  tabs: [] as Tab[],
+  current: '',
+  chosen: '',
+  db: '',
+  schema: '',
+  online: new Set<string>(),
+  busy: new Set<string>(),
+  databases: {} as Record<string, string[]>,
+  revision: 0,
+  connection: null as null | { profile?: Profile; login?: boolean; openQuery?: boolean },
+  confirm: null as null | Confirmation,
+  toast: '',
+  isError: false,
+})
+for (const k of [
+  'profiles',
+  'recentIds',
+  'library',
+  'dark',
+  'moduleLabels',
+  'lineageFlow',
+  'leftWidth',
+  'rightWidth',
+] as const) {
+  watch(
+    () => w[k],
+    (value) => {
+      try {
+        localStorage.setItem('helios.' + k, JSON.stringify(value))
+      } catch {
+        notify('本机存储空间不足，设置未保存', true)
+      }
+    },
+    { deep: true },
+  )
+}
+watch(
+  () => w.dark,
+  (dark) => document.documentElement.classList.toggle('dark', dark),
+  { immediate: true },
+)
+let toastId: number
+export function notify(text: string, error = false) {
+  w.toast = text
+  w.isError = error
+  clearTimeout(toastId)
+  toastId = window.setTimeout(() => (w.toast = ''), error ? 6200 : 2600)
+}
+export function ask(title: string, detail: string, accept: string, code?: string, danger = false) {
+  return new Promise<boolean>((resolve) => {
+    if (w.confirm) return resolve(false)
+    w.confirm = {
+      title,
+      detail,
+      accept,
+      code,
+      danger,
+      answer: (yes) => {
+        w.confirm = null
+        resolve(yes)
+      },
+    }
+  })
+}
+export const profiles = computed(() => (w.online.has(demoId) ? [...w.profiles, sample] : w.profiles))
+export const active = computed(() => w.tabs.find((t) => t.key === w.current))
+export const profileFor = (id: string) => profiles.value.find((p) => p.id === id)
+export async function inspectLineage(t: Tab, sql: string) {
+  if (!sql.trim()) return notify('请先输入 SQL')
+  if (w.lineageDirty && !(await ask('替换血缘分析中的 SQL？', '血缘面板中编辑的内容将被替换。', '替换')))
+    return
+  w.lineageInput = {
+    sql,
+    dialect: profileFor(t.id)?.kind ?? 'mysql',
+    id: t.id,
+    db: t.db,
+    schema: t.schema ?? '',
+  }
+  w.module = 'lineage'
+}
+export const label = (id: string, db: string, schema?: string) => {
+  const p = profileFor(id)
+  const endpoint = p?.host ? p.user + '@' + p.host + ':' + p.port : ''
+  return [p?.name, endpoint, db, schema].filter(Boolean).join(' / ')
+}
+export function choose(id: string, db?: string, schema?: string) {
+  w.schema = profileFor(id)?.kind === 'postgres' ? (schema ?? '') : ''
+  w.chosen = id
+  w.db = db ?? profileFor(id)?.database ?? ''
+  if (id && id !== demoId && w.online.has(id) && w.recentIds[0] !== id) {
+    w.recentIds = [id, ...w.recentIds.filter((key) => key !== id)].slice(0, 5)
+  }
+}
+export function activate(t: Tab) {
+  w.current = t.key
+  choose(t.id, t.db, t.table?.schema || t.schema)
+}
+function add(t: Tab) {
+  w.tabs.push(t)
+  activate(t)
+}
+function tab(id: string, db: string, title: string): Tab {
+  return { id, db, title, key: uid(), sql: '', type: 'query', dirty: false, busy: false, refresh: 0 }
+}
+let counter = 0
+export function newQuery(
+  sql = '',
+  id = w.chosen,
+  db = w.db,
+  initialRun = false,
+  schema = id === w.chosen && db === w.db ? w.schema : '',
+  title?: string,
+) {
+  if (!w.online.has(id)) {
+    id = ''
+    db = ''
+  }
+  add({
+    ...tab(id, db, title ?? '查询 ' + ++counter),
+    sql,
+    initialRun,
+    schema: profileFor(id)?.kind === 'postgres' ? schema : '',
+  })
+}
+export function openTable(id: string, db: string, table: Table) {
+  const match = w.tabs.find(
+    (t) => t.id === id && t.db === db && t.table?.schema === table.schema && t.table.name === table.name,
+  )
+  if (match) return activate(match)
+  add({ ...tab(id, db, table.name), table, type: 'table' })
+}
+export function openSnippet(s: Snippet) {
+  s.openCount = (s.openCount ?? 0) + 1
+  s.lastOpened = Date.now()
+  newQuery(s.sql, s.id, s.db, false, s.schema ?? '', s.title + '.sql')
+}
+export async function closeTab(t: Tab) {
+  if (t.busy) return notify('操作进行中，请稍后关闭')
+  if (
+    t.dirty &&
+    !(await ask(
+      '关闭标签页？',
+      t.table ? '尚未提交的表格变更会被丢弃。' : '尚未保存的 SQL 会被丢弃。',
+      '丢弃并关闭',
+      undefined,
+      true,
+    ))
+  )
+    return
+  const i = w.tabs.findIndex((a) => a.key === t.key)
+  if (i < 0) return
+  w.tabs.splice(i, 1)
+  if (w.current === t.key) {
+    const next = w.tabs[Math.min(i, w.tabs.length - 1)]
+    if (next) activate(next)
+    else w.current = ''
+  }
+}
+export async function reloadDbs(p: Profile) {
+  const rows = await run<string[][]>(p.id, '', { action: 'databases' })
+  w.databases[p.id] = rows.map((r) => r[0])
+}
+function defaultDatabase(p: Profile) {
+  if (p.database) return p.database
+  if (p.kind === 'postgres') return 'postgres'
+  return (
+    w.databases[p.id]?.find(
+      (name) => !['sys', 'mysql', 'information_schema', 'performance_schema'].includes(name),
+    ) ?? ''
+  )
+}
+export async function start(p: Profile, password?: string | null) {
+  if (w.busy.has(p.id)) return
+  if (p.id !== demoId && !p.remember && password === undefined) {
+    w.connection = { profile: p, login: true }
+    return
+  }
+  w.busy.add(p.id)
+  try {
+    if (p.id !== demoId) await connect(p, password ?? null)
+    try {
+      await reloadDbs(p)
+    } catch (e) {
+      await disconnect(p.id)
+      throw e
+    }
+    w.online.add(p.id)
+    choose(p.id, defaultDatabase(p))
+    w.sidebar = true
+  } finally {
+    w.busy.delete(p.id)
+  }
+}
+export async function open(p: Profile) {
+  if (w.online.has(p.id)) {
+    choose(p.id)
+    if (p.id === demoId) openTable(demoId, demoName, { schema: 'main', name: 'orders' })
+    return
+  }
+  try {
+    await start(p)
+    if (p.id === demoId && w.online.has(demoId)) {
+      openTable(p.id, demoName, { schema: 'main', name: 'orders' })
+      newQuery(examples[0].sql, p.id, demoName, true)
+      w.panel = 'library'
+    }
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
+// A quick-start row targets its own profile, even when a different one was
+// previously selected. Continue after sign-in only when it succeeds.
+export async function quickQuery(p: Profile) {
+  if (w.busy.has(p.id)) return
+  if (w.online.has(p.id)) {
+    newQuery('', p.id, defaultDatabase(p), false, '')
+  } else if (!p.remember) {
+    w.connection = { profile: p, login: true, openQuery: true }
+  } else {
+    try {
+      await start(p)
+      newQuery('', p.id, defaultDatabase(p), false, '')
+    } catch (e) {
+      notify(message(e), true)
+    }
+  }
+}
+export async function stop(id: string) {
+  const related = w.tabs.filter((t) => t.id === id)
+  if (related.some((t) => t.busy)) {
+    notify('请等待执行完成')
+    return false
+  }
+  if (related.some((t) => t.dirty) || id === demoId) {
+    const note =
+      id === demoId ? '演示数据和未保存的修改会被重置。' : '连接相关的标签页将关闭，未保存的修改会被丢弃。'
+    if (!(await ask('确认断开连接？', note, '断开连接', undefined, true))) return false
+  }
+  try {
+    w.busy.add(id)
+    await disconnect(id)
+    w.tabs = w.tabs.filter((t) => t.id !== id)
+    if (!active.value) w.current = w.tabs.at(-1)?.key ?? ''
+    if (w.chosen === id)
+      choose(active.value?.id ?? '', active.value?.db, active.value?.schema ?? active.value?.table?.schema)
+    w.online.delete(id)
+    delete w.databases[id]
+    if (id === demoId && w.panel === 'library') w.panel = ''
+    return true
+  } catch (e) {
+    notify(message(e), true)
+    return false
+  } finally {
+    w.busy.delete(id)
+  }
+}
+export async function remove(p: Profile) {
+  if (
+    !(await ask(
+      '删除连接配置？',
+      p.name + ' 的本地配置和已保存密码将被删除，服务器数据不受影响。',
+      '删除配置',
+      undefined,
+      true,
+    ))
+  )
+    return
+  if (w.online.has(p.id) && !(await stop(p.id))) return
+  try {
+    await saveSecret(p)
+    w.profiles = w.profiles.filter((i) => i.id !== p.id)
+    w.recentIds = w.recentIds.filter((id) => id !== p.id)
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
+export function resize(e: PointerEvent, change: (dx: number, dy: number) => void, done?: () => void) {
+  e.preventDefault()
+  const move = (m: PointerEvent) => change(m.clientX - e.clientX, m.clientY - e.clientY)
+  function end() {
+    document.body.classList.remove('resizing')
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', end)
+    window.removeEventListener('pointercancel', end)
+    done?.()
+  }
+  document.body.classList.add('resizing')
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', end)
+  window.addEventListener('pointercancel', end)
+}
+// Text alone cannot distinguish SQL NULL or DEFAULT from strings with the same spelling.
+type RowCopy = { tabKey: string; fields: Map<string, Cell | undefined>; clipboardText?: string }
+export const copiedRow = shallowRef<RowCopy>()
+export async function copy(text: string, row?: RowCopy) {
+  copiedRow.value = row
+  try {
+    await navigator.clipboard.writeText(text)
+    if (row) row.clipboardText = text
+    notify(row ? '已复制整行，可粘贴到新增行' : '已复制')
+  } catch {
+    if (row) notify('已复制整行，仅可在本表内粘贴')
+    else notify('无法访问剪贴板', true)
+  }
+}

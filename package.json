@@ -1,0 +1,43 @@
+{
+  "name": "helios-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "tauri": "tauri",
+    "desktop": "tauri dev",
+    "bundle": "tauri build --bundles app && sh scripts/package-macos.sh",
+    "test": "playwright test",
+    "format": "prettier --write src tests index.html vite.config.ts playwright.config.ts && cargo fmt --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "@lezer/highlight": "^1.2.5",
+    "@lucide/vue": "^1.96.0",
+    "@tauri-apps/api": "^2.13.0",
+    "node-sql-parser": "5.4.0",
+    "simple-icons": "^16.41.0",
+    "sql-formatter": "^15.10.1",
+    "sql.js": "^1.17.0",
+    "vue": "^3.5.48"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^26.6.12",
+    "@types/sql.js": "^1.16.1",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "vue-tsc": "^3.4.4"
+  }
+}

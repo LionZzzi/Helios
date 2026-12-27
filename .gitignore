@@ -1,0 +1,63 @@
+# 本机工具链、缓存和临时工作区
+/.tools/
+/.worktrees/
+/.claude/worktrees/
+/.claude/settings.local.json
+*.log
+
+# Vue、Vite 和 TypeScript
+node_modules/
+/.vite/
+/dist/
+*.tsbuildinfo
+
+# Rust、Tauri 和 macOS 打包产物
+target/
+/src-tauri/gen/
+/src/wasm/
+/dist-desktop/
+
+# Playwright 测试结果和报告
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
+/coverage/
+
+# 本机环境变量和签名密钥，保留可共享的环境变量模板
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.template
+.cargo/credentials
+.cargo/credentials.toml
+*.key
+*.key.pem
+*.p8
+*.p12
+*.pfx
+
+# 本机数据库和连接凭据。私有 SQL、连接导出等放在 .local/ 下
+/.local/
+.pgpass
+.my.cnf
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+
+# macOS 和编辑器临时文件
+.DS_Store
+._*
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/tasks.json
+*.swp
+*.swo
+*~

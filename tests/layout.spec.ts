@@ -1,0 +1,168 @@
+import { test, expect, type Locator, type Page } from '@playwright/test'
+
+test.beforeEach(async ({ page }) => {
+  await page.goto('/')
+})
+test.afterEach(async ({ page }) => {
+  expect((await page.pageErrors()).map((e) => e.message)).toEqual([])
+})
+
+function layout(page: Page) {
+  const nav = page.getByRole('navigation', { name: '主模块' })
+  return {
+    nav,
+    database: nav.getByRole('button', { name: '数据库连接', exact: true }),
+    connections: page.locator('#connections.side'),
+    workspace: page.locator('.workspace'),
+    right: page.locator('.side.right'),
+  }
+}
+
+async function box(locator: Locator) {
+  await expect(locator).toBeInViewport({ ratio: 1 })
+  return (await locator.boundingBox())!
+}
+
+async function expectGaps(...panels: Locator[]) {
+  let edge: number | undefined
+  for (const panel of panels) {
+    const { x, width } = await box(panel)
+    if (edge !== undefined) expect(x, panel.toString()).toBeGreaterThan(edge)
+    edge = x + width
+  }
+}
+
+test('主模块纵向排列，规划中的模块禁用，紧凑模式刷新后仍保留', async ({ page }) => {
+  const { nav, connections, workspace } = layout(page)
+  await expectGaps(nav, connections, workspace)
+  const rail = await box(nav)
+  const names = ['数据库连接', '血缘分析', '监控']
+  const button = (name: string) => nav.getByRole('button', { name, exact: true })
+  let bottom = rail.y
+  for (const name of names) {
+    const item = button(name)
+    await expect(item.locator('svg')).toBeVisible()
+    await expect(item).toHaveText(name, { useInnerText: true })
+    if (name === '监控') {
+      await expect(item).toBeDisabled()
+      await expect(item).toHaveAttribute('title', /规划中/)
+    } else await expect(item).toBeEnabled()
+    const { y, height } = await box(item)
+    expect(y).toBeGreaterThanOrEqual(bottom)
+    bottom = y + height
+  }
+  const hide = nav.getByRole('button', { name: '隐藏模块名称' })
+  expect((await box(hide)).y).toBeGreaterThan(Math.max(bottom, rail.y + rail.height / 2))
+  await hide.click()
+  const show = nav.getByRole('button', { name: '显示模块名称' })
+  await expect(show).toBeVisible()
+  expect((await box(nav)).width).toBeLessThan(rail.width)
+  await page.reload()
+  for (const name of names) {
+    await expect(button(name).locator('svg')).toBeVisible()
+    await expect(button(name)).toHaveText('', { useInnerText: true })
+  }
+  await show.click()
+  for (const name of names) await expect(button(name)).toHaveText(name, { useInnerText: true })
+})
+
+test('小窗口中模块按钮与 ⌘B 同步切换连接栏，保留对象筛选和标签', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 560 })
+  const { nav, database, connections, workspace, right } = layout(page)
+  await page.getByText('查看示例', { exact: true }).click()
+  const tree = connections.locator('.sidebar .tree')
+  const categories = tree.getByText('categories', { exact: true })
+  await categories.click()
+  await expect(workspace.locator('.tab.active')).toContainText('categories')
+  const tabs = workspace.locator('.tab .name')
+  const names = await tabs.allTextContents()
+  const search = connections.getByLabel('搜索连接与对象')
+  await search.fill('orders')
+  await expect(categories).toBeHidden()
+  await expectGaps(nav, connections, workspace, right)
+
+  await database.click()
+  await expect(database).toHaveAttribute('aria-expanded', 'false')
+  await expect(connections).toBeHidden()
+  await expectGaps(nav, workspace, right)
+  await page.keyboard.press('Meta+b')
+  await expect(database).toHaveAttribute('aria-expanded', 'true')
+  await expect(search).toBeInViewport()
+  await expect(search).toHaveValue('orders')
+  await expect(tree.getByText('orders', { exact: true })).toBeVisible()
+  await expect(categories).toBeHidden()
+  await expect(tabs).toHaveText(names)
+  await expect(workspace.locator('.tab.active')).toContainText('categories')
+  await search.press('Meta+b')
+  await expect(database).toBeFocused()
+  await database.press('Enter')
+  await expect(search).toHaveValue('orders')
+  await right.getByTitle('关闭侧栏').click()
+  await expect(right).toBeHidden()
+  await expectGaps(nav, connections, workspace)
+})
+
+test('小窗口打开两侧面板时，整行操作和提交、回滚都可见', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 560 })
+  await page.getByText('查看示例', { exact: true }).click()
+  await page.locator('.tab').first().click()
+  const grid = page.locator('.grid-view:visible')
+  await grid.getByRole('button', { name: '新增行' }).click()
+  for (const name of ['复制整行', '粘贴整行', '提交 1', '回滚']) {
+    await box(grid.getByRole('button', { name }))
+  }
+})
+
+async function drag(panel: Locator, dx: number) {
+  const { x, y, width, height } = await box(panel.getByRole('separator'))
+  const mouse = panel.page().mouse
+  await mouse.move(x + width / 2, y + height / 2)
+  await mouse.down()
+  await mouse.move(x + width / 2 + dx, y + height / 2, { steps: 5 })
+  await mouse.up()
+}
+
+test('桌面下可拖宽两侧面板，收起重开后保留宽度和间隔', async ({ page }) => {
+  const { nav, database, connections, workspace, right } = layout(page)
+  const toolbar = page.locator('.toolbar')
+  await toolbar.getByTitle('SQL 库 (⌘⇧L)').click()
+  await expect(right.getByText('SQL 库', { exact: true })).toBeVisible()
+  const leftWidth = (await box(connections)).width
+  const rightWidth = (await box(right)).width
+  await drag(connections, 40)
+  await drag(right, -40)
+  await expectGaps(nav, connections, workspace, right)
+
+  await connections.getByTitle('收起连接栏').click()
+  await right.getByTitle('关闭侧栏').click()
+  await expect(connections).toBeHidden()
+  await expect(right).toBeHidden()
+  await expectGaps(nav, workspace)
+  await database.click()
+  await toolbar.getByTitle('执行历史 (⌘⇧H)').click()
+  await expect(right.getByText('执行历史', { exact: true })).toBeVisible()
+  await expectGaps(nav, connections, workspace, right)
+  expect((await box(connections)).width).toBe(leftWidth + 40)
+  expect((await box(right)).width).toBe(rightWidth + 40)
+})
+
+test('小窗口中拖动或按方向键调整一侧时，另一侧保持原宽', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 560 })
+  const { nav, connections, workspace, right } = layout(page)
+  await page.locator('.toolbar').getByTitle('SQL 库 (⌘⇧L)').click()
+  const leftWidth = (await box(connections)).width
+  const rightWidth = (await box(right)).width
+  await drag(right, 6)
+  expect((await box(right)).width).toBe(rightWidth - 6)
+  expect((await box(connections)).width).toBe(leftWidth)
+
+  const handle = connections.getByRole('separator', { name: '连接面板宽度' })
+  await handle.press('ArrowLeft')
+  expect((await box(connections)).width).toBeLessThan(leftWidth)
+  expect((await box(right)).width).toBe(rightWidth - 6)
+  await handle.press('ArrowRight')
+  await right.getByRole('separator').press('ArrowLeft')
+  expect((await box(connections)).width).toBe(leftWidth)
+  expect((await box(right)).width).toBe(rightWidth)
+  await expectGaps(nav, connections, workspace, right)
+})

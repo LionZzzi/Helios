@@ -1,0 +1,926 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Braces,
+  CodeXml,
+  Eye,
+  FileOutput,
+  KeyRound,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  Scan,
+  Table2,
+} from '@lucide/vue'
+import { objectName, type DiagramNode, type DiagramEdge, type LabelMode } from '../lineage/model'
+import type { Direction, FieldGraph, FieldRow, FieldTrace } from '../lineage/fields'
+import { layoutGraph, nodeHeight, nodeWidth, fieldHeader, fieldHeight } from '../lineage/layout'
+import { w } from '../work'
+
+const props = defineProps<{
+  nodes: DiagramNode[]
+  edges: DiagramEdge[]
+  selected: string
+  fieldData?: FieldGraph
+  fieldMode: boolean
+  labelMode: LabelMode
+  activeRow?: FieldRow
+  trace?: FieldTrace
+  path: FieldRow[]
+  isolated: boolean
+}>()
+const emit = defineEmits<{
+  select: [id: string, row?: FieldRow]
+  jump: [row: FieldRow, direction: Direction]
+}>()
+const kinds = {
+  source: { icon: Table2, label: '数据源' },
+  table: { icon: Table2, label: '表' },
+  view: { icon: Eye, label: '视图' },
+  cte: { icon: Braces, label: 'CTE' },
+  subquery: { icon: CodeXml, label: '子查询' },
+  result: { icon: FileOutput, label: '结果集' },
+}
+const marker = useId()
+const canvas = ref<HTMLElement>()
+const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
+const reducedMotion = ref(motionPreference.matches)
+const flowing = computed(() => w.lineageFlow ?? !reducedMotion.value)
+const flowAction = computed(() => (flowing.value ? '关闭连线动画' : '开启连线动画'))
+const fields = computed(() => (props.fieldMode ? props.fieldData : undefined))
+const graph = computed(() =>
+  layoutGraph(props.nodes, props.edges, fields.value, props.isolated ? props.trace : undefined),
+)
+const gliding = ref(false)
+const nextOnPath = computed(() => {
+  const next = new Map<FieldRow, FieldRow>()
+  props.path.slice(1).forEach((row, i) => next.set(props.path[i], row))
+  return next
+})
+const directions = {
+  up: { label: '上游', shortcut: '⌥←', icon: ChevronLeft },
+  down: { label: '下游', shortcut: '⌥→', icon: ChevronRight },
+}
+const counts = computed(() => {
+  const row = props.activeRow
+  return {
+    up: (row && fields.value?.up.get(row)?.length) ?? 0,
+    down: (row && fields.value?.down.get(row)?.length) ?? 0,
+  }
+})
+function jumpTitle(row: FieldRow, direction: Direction) {
+  const targets = fields.value![direction].get(row)
+  const { label, shortcut } = directions[direction]
+  if (!targets) return '没有已确认的直接' + label
+  const info = targets.length === 1 ? ' · ' + fields.value!.label(targets[0]) : '，点击选择'
+  return label + ' ' + targets.length + ' 个字段' + info + ' (' + shortcut + ')'
+}
+function fieldTitle(row: FieldRow) {
+  const note = row.comment
+  const inherited = note && note.column !== row.column
+  const column = row.column ?? note?.column
+  return [
+    fields.value!.label(row),
+    column &&
+      [row.column ? '类型' : '源字段类型', column.ty, column.pk && '主键'].filter(Boolean).join(' · '),
+    note && (inherited ? '沿用 ' + note.label + ' 的备注' : '字段备注') + ' · ' + note.text,
+    ...(row.sourceComments ?? []).map((source) => '来源备注 · ' + source.label + ' · ' + source.text),
+    fields.value!.expression(row),
+    row.pending && '来源待定',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+function preview(name: string, comment?: string) {
+  if (!comment || props.labelMode === 'name') return name
+  return props.labelMode === 'comment' ? comment : name + ' ' + comment
+}
+const cards = computed(() =>
+  graph.value.nodes.map(({ node, x, y, rows, height }) => {
+    const columns = node.metadata?.columns
+    const list = columns ?? node.fields
+    const comment = node.metadata?.comment?.trim()
+    const name = objectName(node)
+    const projection = props.fieldData?.rows.get(node.id)
+    const sample = columns
+      ? columns.slice(0, 2).map((col) => preview(col.name, col.comment?.trim()))
+      : projection
+        ? projection.slice(0, 2).map((row) => preview(row.name, row.comment?.text))
+        : list.slice(0, 2).map((field) => field.name)
+    const kind = node.metadata?.kind ?? (node.kind === 'table' ? 'source' : node.kind)
+    return {
+      node,
+      x,
+      y,
+      rows,
+      position: { left: x + 'px', top: y + 'px', width: nodeWidth + 'px', height: height + 'px' },
+      ...kinds[kind],
+      name,
+      comment,
+      title: [name, comment, node.issue, node.origin && '视图上游仅提供表级依赖']
+        .filter(Boolean)
+        .join('\n'),
+      count: !columns && list.some((field) => field.name === '*') ? null : list.length,
+      sample: sample.join(', '),
+    }
+  }),
+)
+
+const view = reactive({ x: 0, y: 0, scale: 1 })
+const size = reactive({ width: 0, height: 0 })
+const fitted = computed(() =>
+  Math.min(1, (size.width - 32) / graph.value.width, (size.height - 64) / graph.value.height),
+)
+const minScale = computed(() => Math.min(0.25, fitted.value))
+const maxScale = 2.5
+
+function fit() {
+  if (fitted.value <= 0) return
+  gliding.value = false
+  view.scale = fitted.value
+  view.x = Math.round((size.width - graph.value.width * view.scale) / 2)
+  const gap = size.height - graph.value.height * view.scale
+  view.y = Math.round(Math.min(gap / 2, gap - 50))
+}
+
+function measure() {
+  const el = canvas.value
+  if (!el?.clientWidth || !el.clientHeight) return
+  if (size.width === el.clientWidth && size.height === el.clientHeight) return
+  size.width = el.clientWidth
+  size.height = el.clientHeight
+  fit()
+}
+const observer = new ResizeObserver(measure)
+onMounted(() => {
+  measure()
+  observer.observe(canvas.value!)
+  motionPreference.onchange = (event) => (reducedMotion.value = event.matches)
+})
+onBeforeUnmount(() => {
+  observer.disconnect()
+  motionPreference.onchange = null
+})
+watch([() => props.nodes, fields, () => props.isolated], fit)
+
+function zoom(scale: number, x = size.width / 2, y = size.height / 2) {
+  gliding.value = false
+  scale = Math.min(maxScale, Math.max(minScale.value, scale))
+  view.x = x - (x - view.x) * (scale / view.scale)
+  view.y = y - (y - view.y) * (scale / view.scale)
+  view.scale = scale
+}
+function wheel(e: WheelEvent) {
+  const rect = canvas.value!.getBoundingClientRect()
+  const delta = Math.max(-0.4, Math.min(0.4, e.deltaY * (e.deltaMode ? 0.06 : 0.002)))
+  zoom(view.scale * Math.exp(-delta), e.clientX - rect.left, e.clientY - rect.top)
+}
+
+let dx = 0
+let dy = 0
+function startPan(e: PointerEvent) {
+  if (e.button || !e.isPrimary || (e.target as Element).closest('button')) return
+  // In WebKit, pointer capture alone still lets a drag extend the SQL editor's selection.
+  e.preventDefault()
+  gliding.value = false
+  const el = canvas.value!
+  el.focus({ preventScroll: true })
+  el.setPointerCapture(e.pointerId)
+  dx = e.clientX - view.x
+  dy = e.clientY - view.y
+}
+function pan(e: PointerEvent) {
+  if (!canvas.value?.hasPointerCapture(e.pointerId)) return
+  view.x = e.clientX - dx
+  view.y = e.clientY - dy
+}
+function key(e: KeyboardEvent) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return
+  gliding.value = false
+  if (e.key === 'ArrowLeft') view.x += 40
+  else if (e.key === 'ArrowRight') view.x -= 40
+  else if (e.key === 'ArrowUp') view.y += 40
+  else if (e.key === 'ArrowDown') view.y -= 40
+  else if (e.key === '+' || e.key === '=') zoom(view.scale * 1.2)
+  else if (e.key === '-') zoom(view.scale / 1.2)
+  else if (e.key === '0') fit()
+  else return
+  e.preventDefault()
+}
+
+function reveal(e: FocusEvent, x: number, y: number, height = nodeHeight) {
+  if (!(e.target as HTMLElement).matches(':focus-visible')) return
+  keepVisible(x, y, height)
+}
+function keepVisible(x: number, y: number, height: number) {
+  const left = view.x + x * view.scale
+  const top = view.y + y * view.scale
+  if (left < 0 || left + nodeWidth * view.scale > size.width)
+    view.x = size.width / 2 - (x + nodeWidth / 2) * view.scale
+  if (top < 0 || top + height * view.scale > size.height - 48)
+    view.y = (size.height - 48) / 2 - (y + height / 2) * view.scale
+}
+watch(
+  () => props.activeRow,
+  async (row) => {
+    if (!row) return
+    const card = graph.value.nodes.find((v) => v.node.id === row.nodeId)
+    if (!card) return
+    gliding.value = !reducedMotion.value
+    keepVisible(card.x, card.y + fieldHeader + graph.value.positions.get(row)! * fieldHeight, fieldHeight)
+    await nextTick()
+    canvas.value
+      ?.querySelector<HTMLElement>('.field-row[aria-pressed="true"]')
+      ?.focus({ preventScroll: true })
+  },
+)
+</script>
+
+<template>
+  <div
+    ref="canvas"
+    class="lineage-graph"
+    :class="{ gliding }"
+    role="region"
+    aria-label="血缘画布"
+    tabindex="0"
+    :style="{ backgroundPosition: `${view.x}px ${view.y}px` }"
+    @pointerdown="startPan"
+    @pointermove="pan"
+    @wheel.prevent="wheel"
+    @keydown="key"
+  >
+    <div
+      class="scene"
+      :class="{ overview: view.scale < 0.78 }"
+      :style="{
+        '--zoom': view.scale,
+        '--header-height': fieldHeader + 'px',
+        '--row-height': fieldHeight + 'px',
+        width: graph.width + 'px',
+        height: graph.height + 'px',
+        transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
+      }"
+    >
+      <svg
+        class="wires"
+        aria-hidden="true"
+        :class="{ focused: trace || (!fields && selected), tracing: trace, routed: nextOnPath.size }"
+      >
+        <defs>
+          <marker
+            v-for="source in ['sql', 'database']"
+            :key="source"
+            :id="marker + source"
+            :class="source"
+            markerWidth="8"
+            markerHeight="8"
+            refX="7"
+            refY="4"
+            markerUnits="userSpaceOnUse"
+            orient="auto"
+          >
+            <path d="M0 0 8 4 0 8 1.5 4Z" />
+          </marker>
+        </defs>
+        <g
+          v-for="({ edge, d }, i) in graph.paths"
+          :key="i"
+          class="wire"
+          :class="[
+            edge.origin,
+            { adjacent: trace ? trace.links.has(edge) : selected === edge.from || selected === edge.to },
+            { route: edge.source && nextOnPath.get(edge.source) === edge.target },
+          ]"
+        >
+          <path class="edge" :d :marker-end="`url(#${marker}${edge.origin || 'sql'})`" />
+          <g v-if="flowing" class="flow" :style="{ animationDelay: `${-i * 0.47}s` }">
+            <path class="halo" :d />
+            <path :d />
+          </g>
+        </g>
+      </svg>
+      <template
+        v-for="{ node, x, y, icon, label, name, comment, title, count, sample, rows, position } in cards"
+        :key="node.id"
+      >
+        <div
+          v-if="rows"
+          class="field-card"
+          :class="[node.origin, { selected: selected === node.id }]"
+          :style="position"
+        >
+          <button
+            type="button"
+            class="field-head"
+            :aria-label="name"
+            :aria-pressed="selected === node.id"
+            :aria-description="comment || node.issue"
+            :title
+            @click="emit('select', node.id)"
+            @focus="reveal($event, x, y, fieldHeader)"
+          >
+            <component :is="icon" aria-hidden="true" />
+            <span class="heading">
+              <strong class="name">{{ labelMode === 'comment' && comment ? comment : name }}</strong>
+              <small v-if="labelMode === 'both' && comment" class="name remark">{{ comment }}</small>
+            </span>
+            <small class="kind-label" :class="{ amber: node.issue }">
+              {{ node.issue ? '未匹配' : node.origin ? '仅表级' : label }}
+            </small>
+          </button>
+          <div
+            v-for="(row, index) in rows"
+            :key="row.index"
+            class="field-slot"
+            :class="{ current: activeRow === row }"
+          >
+            <button
+              type="button"
+              class="field-row"
+              :class="{ linked: trace?.rows.has(row), output: fields?.down.has(row) }"
+              :aria-label="'字段 ' + fields!.label(row)"
+              :aria-pressed="row === activeRow"
+              :aria-description="row.comment?.text"
+              :title="fieldTitle(row)"
+              @click="emit('select', node.id, row === activeRow ? undefined : row)"
+              @focus="reveal($event, x, y + fieldHeader + index * fieldHeight, fieldHeight)"
+            >
+              <span v-if="labelMode === 'comment' && row.comment" class="name">{{ row.comment.text }}</span>
+              <code v-else class="name">{{ row.name }}</code>
+              <KeyRound v-if="row.column?.pk" class="amber" aria-label="主键" />
+              <small v-if="labelMode === 'both' && row.comment" class="name remark">
+                {{ row.comment.text }}
+              </small>
+              <small v-if="row.name === '*' || row.pending" class="amber">
+                {{ row.name === '*' ? '未展开' : '待定' }}
+              </small>
+              <span v-else-if="row.column" class="type-space">
+                <small class="name type">{{ row.column.ty }}</small>
+              </span>
+              <small v-else-if="row.expanded" class="green">已展开</small>
+            </button>
+            <template v-for="({ label, icon }, direction) in directions" :key="direction">
+              <button
+                v-if="fields?.[direction].has(row)"
+                type="button"
+                class="jump"
+                :class="direction"
+                :title="jumpTitle(row, direction)"
+                :aria-label="label + ' ' + fields.label(row)"
+                :aria-haspopup="fields[direction].get(row)!.length > 1 ? 'dialog' : undefined"
+                @focus="reveal($event, x, y + fieldHeader + index * fieldHeight, fieldHeight)"
+                @click="emit('jump', row, direction)"
+              >
+                <span>{{ fields[direction].get(row)!.length }}</span>
+                <component :is="icon" aria-hidden="true" />
+              </button>
+            </template>
+          </div>
+          <div v-if="!rows.length" class="no-fields">未列出字段</div>
+        </div>
+        <button
+          v-else
+          type="button"
+          class="card"
+          :class="node.origin"
+          :style="position"
+          :aria-label="name"
+          :aria-pressed="selected === node.id"
+          :aria-description="comment || node.issue"
+          :title
+          @click="emit('select', node.id)"
+          @focus="reveal($event, x, y)"
+        >
+          <span class="kind">
+            <component :is="icon" aria-hidden="true" />
+            {{ label }}
+            <span v-if="node.issue" class="issue">未匹配</span>
+            <span v-else-if="node.metadata && !node.origin" class="enriched">已补充</span>
+          </span>
+          <strong class="object">
+            <span v-if="labelMode === 'comment' && comment">{{ comment }}</span>
+            <template v-else>
+              <span v-if="node.schema || node.database" class="schema">
+                {{ name.slice(0, -node.name.length) }}
+              </span>
+              <span>{{ node.name }}</span>
+              <span v-if="labelMode === 'both' && comment" class="remark">{{ comment }}</span>
+            </template>
+          </strong>
+          <span class="fields">
+            <span v-if="node.metadata">DB · {{ count }} 个字段</span>
+            <span v-else-if="count === null">字段未展开</span>
+            <span v-else-if="count">{{ count }} 个字段</span>
+            <span v-else>未列出字段</span>
+            <span class="sample" :title="sample">{{ sample }}</span>
+          </span>
+        </button>
+      </template>
+    </div>
+    <div v-if="activeRow && fields" class="controls neighbors" role="group" aria-label="直接关联字段">
+      <template v-for="({ label }, key) in directions" :key="key">
+        <span v-if="key === 'down'" class="divider" />
+        <button
+          type="button"
+          :disabled="!counts[key]"
+          :title="jumpTitle(activeRow, key)"
+          :aria-label="`直接${label} ${counts[key]} 个字段`"
+          :aria-haspopup="counts[key] > 1 ? 'dialog' : undefined"
+          @click="emit('jump', activeRow, key)"
+        >
+          <ChevronLeft v-if="key === 'up'" />
+          {{ label }}
+          <strong>{{ counts[key] }}</strong>
+          <ChevronRight v-if="key === 'down'" />
+        </button>
+      </template>
+    </div>
+    <div class="controls" role="group" aria-label="画布操作">
+      <template v-if="graph.paths.length">
+        <button
+          type="button"
+          class="icon"
+          :title="flowAction"
+          :aria-label="flowAction"
+          @click="w.lineageFlow = !flowing"
+        >
+          <Pause v-if="flowing" />
+          <Play v-else />
+        </button>
+        <span class="divider" />
+      </template>
+      <button
+        type="button"
+        class="icon"
+        title="缩小 (-)"
+        aria-label="缩小"
+        :disabled="view.scale <= minScale"
+        @click="zoom(view.scale / 1.2)"
+      >
+        <Minus />
+      </button>
+      <button type="button" class="percent" title="实际大小" aria-label="实际大小" @click="zoom(1)">
+        {{ Math.round(view.scale * 100) }}%
+      </button>
+      <button
+        type="button"
+        class="icon"
+        title="放大 (+)"
+        aria-label="放大"
+        :disabled="view.scale >= maxScale"
+        @click="zoom(view.scale * 1.2)"
+      >
+        <Plus />
+      </button>
+      <span class="divider" />
+      <button type="button" class="icon" title="适应画布 (0)" aria-label="适应画布" @click="fit">
+        <Scan />
+      </button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.lineage-graph {
+  --ink: var(--blue);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  overflow: clip;
+  cursor: grab;
+  touch-action: none;
+  background: var(--chrome)
+    radial-gradient(circle, color-mix(in srgb, var(--strong) 70%, transparent) 0.8px, transparent 1px) 0 0 /
+    17px 17px;
+}
+.lineage-graph:active {
+  cursor: grabbing;
+}
+.lineage-graph:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+.database {
+  --ink: color-mix(in srgb, var(--green) 70%, var(--cyan));
+}
+.scene {
+  position: absolute;
+  transform-origin: 0 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gliding .scene {
+    transition: transform 230ms ease-out;
+  }
+  .gliding {
+    transition: background-position 230ms ease-out;
+  }
+}
+svg.wires {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+marker {
+  fill: var(--ink);
+}
+.wire {
+  fill: none;
+  stroke: var(--ink);
+}
+.edge {
+  stroke-width: 1.7;
+  opacity: 0.72;
+}
+.database .edge {
+  stroke-dasharray: 5 4;
+}
+.focused .wire:not(.adjacent) .edge {
+  opacity: 0.32;
+}
+.adjacent .edge {
+  stroke-width: 2.5;
+  opacity: 1;
+}
+/* A round dash travels one repeat per cycle, at the same speed on every path. */
+.flow {
+  --diameter: clamp(4px, 6px / var(--zoom), 9px);
+  --spacing: 90px;
+  stroke-dasharray: 0 var(--spacing);
+  stroke-linecap: round;
+  stroke-width: var(--diameter);
+  animation: flow 1.8s linear infinite;
+}
+.flow .halo {
+  stroke-width: calc(2 * var(--diameter));
+  stroke-opacity: 0.2;
+}
+.focused .wire:not(.adjacent) .flow {
+  opacity: 0.5;
+}
+.tracing .wire:not(.adjacent) .flow {
+  display: none;
+}
+.tracing .wire:not(.adjacent) .edge {
+  opacity: 0.2;
+}
+.routed .adjacent:not(.route) .edge {
+  stroke-width: 1.8;
+  opacity: 0.6;
+}
+.routed .adjacent:not(.route) .flow {
+  opacity: 0.55;
+}
+@keyframes flow {
+  to {
+    stroke-dashoffset: calc(-1 * var(--spacing));
+  }
+}
+.field-card {
+  position: absolute;
+  background: var(--raised);
+  box-shadow: 0 2px 5px #10131e0a;
+  outline: 1px solid color-mix(in srgb, var(--ink) 36%, var(--line));
+  border-radius: 9px;
+  font-size: clamp(12px, 11px / var(--zoom), 18px);
+}
+.field-card.database {
+  outline-style: dashed;
+}
+.field-card.selected {
+  outline-color: var(--ink);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 14%, transparent);
+}
+.field-card button {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 7px;
+  padding: 0 12px;
+  border-radius: 0;
+}
+.field-card .field-head {
+  height: var(--header-height);
+  border-radius: 9px 9px 0 0;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--ink) 5%, var(--raised));
+}
+.field-head svg {
+  color: var(--ink);
+  width: 1.15em;
+  height: 1.15em;
+}
+.field-head strong {
+  font-size: 1.08em;
+}
+.heading {
+  display: grid;
+  min-width: 0;
+  line-height: 1.15;
+  gap: 1px;
+}
+.field-card small {
+  margin-left: auto;
+  font-size: 0.9em;
+}
+.field-card .remark,
+.object .remark {
+  margin-left: 0;
+  font-weight: 400;
+  font-size: 0.9em;
+  color: var(--sub);
+}
+.field-card .field-row {
+  gap: 5px;
+}
+.field-row .remark,
+.object .remark {
+  max-width: 50%;
+}
+.field-row .type-space {
+  container: type-space / inline-size;
+  min-width: 0;
+  flex: 1 0 0;
+  max-width: 38%;
+  margin-left: auto;
+}
+.type {
+  display: block;
+  text-align: right;
+}
+@container type-space (max-width: 48px) {
+  .type {
+    display: none;
+  }
+}
+.field-slot,
+.field-row,
+.no-fields {
+  height: var(--row-height);
+  position: relative;
+}
+/* Follow the card's lower corners without clipping the jump buttons outside it. */
+.field-slot:last-child .field-row {
+  border-radius: 0 0 5px 5px;
+}
+.field-card .jump {
+  --size: clamp(16px, 18px / var(--zoom), 24px);
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: auto;
+  min-width: var(--size);
+  height: var(--size);
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: var(--size);
+  box-shadow: 0 0 0 1.5px var(--chrome);
+  font-size: calc(var(--size) * 0.6);
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--contrast);
+  background-color: var(--ink);
+  opacity: 0;
+  pointer-events: none;
+}
+.field-card .jump.up {
+  right: calc(100% - 5px);
+}
+.field-card .jump.down {
+  left: calc(100% - 5px);
+}
+.jump::before {
+  content: '';
+  position: absolute;
+  inset: -3px;
+}
+.field-card .jump svg {
+  position: absolute;
+  width: calc(var(--size) * 0.78);
+  height: calc(var(--size) * 0.78);
+  stroke-width: 2.5;
+  opacity: 0;
+}
+.field-slot.current .jump {
+  pointer-events: auto;
+}
+.field-slot:hover .jump,
+.field-slot:has(.jump:focus-visible) .jump {
+  opacity: 1;
+  pointer-events: auto;
+}
+.jump:hover span {
+  opacity: 0;
+}
+.field-card .jump:hover svg {
+  opacity: 1;
+}
+.field-card .jump:is(:hover, :focus-visible) {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 20%, var(--raised));
+  background: color-mix(in srgb, var(--ink) 85%, var(--fg));
+}
+.no-fields {
+  padding: 0 12px;
+  color: var(--sub);
+  line-height: var(--row-height);
+}
+.field-row code {
+  font-family: var(--mono);
+}
+.field-row svg {
+  width: 1em;
+  height: 1em;
+}
+.field-row.output::after {
+  content: '';
+  position: absolute;
+  right: -3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink);
+}
+.field-row.linked {
+  color: var(--ink);
+  background-color: color-mix(in srgb, var(--ink) 8%, var(--raised));
+}
+.field-card .field-row[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--ink) 16%, var(--raised));
+  color: var(--ink);
+  font-weight: 650;
+}
+.field-row[aria-pressed='true'] small {
+  font-weight: 450;
+}
+.overview .field-card .type-space,
+.overview .field-head .kind-label:not(.amber) {
+  display: none;
+}
+.overview .heading {
+  font-size: 0.9em;
+}
+.card {
+  position: absolute;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 9px 12px;
+  background: var(--raised);
+  border: 1px solid color-mix(in srgb, var(--ink) 55%, var(--line));
+  border-radius: 9px;
+  box-shadow: 0 2px 5px #10131e0a;
+  text-align: left;
+}
+.card.database {
+  border-style: dashed;
+}
+.card:is(:hover, [aria-pressed='true']) {
+  background: color-mix(in srgb, var(--ink) 5%, var(--raised));
+  border-color: var(--ink);
+}
+.card[aria-pressed='true'] {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 15%, transparent);
+}
+.card:focus-visible {
+  outline-offset: 2px;
+}
+.kind,
+.fields,
+.object {
+  display: flex;
+  align-items: center;
+}
+.kind {
+  gap: 5px;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 550;
+}
+.kind svg,
+.controls svg {
+  width: 14px;
+  height: 14px;
+}
+.issue,
+.enriched {
+  margin-left: auto;
+  color: var(--amber);
+  font-size: 11px;
+}
+.enriched {
+  color: var(--green);
+}
+.object {
+  font-size: 14px;
+}
+.object span,
+.sample {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.object .schema {
+  flex-shrink: 4;
+}
+.object .remark {
+  margin-left: 7px;
+}
+.fields {
+  gap: 9px;
+  color: var(--sub);
+  font-size: 11px;
+}
+.sample {
+  font-family: var(--mono);
+}
+.overview .fields {
+  display: none;
+}
+.overview .object {
+  font-size: min(26px, 12px / var(--zoom));
+}
+.overview .kind {
+  font-size: min(20px, 10px / var(--zoom));
+}
+.overview .kind svg {
+  height: 1em;
+  width: 1em;
+}
+.overview .issue,
+.overview .enriched {
+  font-size: 0.9em;
+}
+.overview .card {
+  line-height: 1.2;
+  padding: 6px 9px;
+  border-width: 2px;
+}
+.overview .edge {
+  vector-effect: non-scaling-stroke;
+}
+.controls {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: 0 1px 5px #10131e0d;
+  cursor: default;
+}
+.controls .divider {
+  margin: 0 3px;
+}
+.controls.neighbors {
+  left: 10px;
+  right: auto;
+}
+.neighbors button {
+  height: 26px;
+  font-size: 12px;
+  gap: 5px;
+  padding: 0 7px;
+}
+.neighbors strong {
+  min-width: 1.2em;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--blue);
+}
+.neighbors svg {
+  color: var(--sub);
+}
+.neighbors button:disabled strong {
+  color: inherit;
+}
+.neighbors button:hover:not(:disabled) {
+  color: var(--blue);
+  background: var(--select);
+}
+.neighbors button:hover svg {
+  color: inherit;
+}
+@container (max-width: 455px) {
+  .neighbors button {
+    padding-inline: 4px;
+    gap: 3px;
+  }
+}
+.percent {
+  width: 44px;
+  height: 26px;
+  font: 11px var(--mono);
+}
+</style>

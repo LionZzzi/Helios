@@ -1,0 +1,106 @@
+import { expect, test } from '@playwright/test'
+import { analyze } from '../src/lineage/analyze'
+
+for (const dialect of ['mysql', 'postgres'] as const) {
+  test(`${dialect} 的 CTE、连接和聚合保留逐层来源`, () => {
+    const { nodes, edges, warnings } = analyze(
+      `WITH sales AS (SELECT customer_id, SUM(amount) AS total FROM paid_orders GROUP BY customer_id)
+       SELECT c.city, SUM(s.total) AS revenue FROM sales AS s
+       JOIN customers AS c ON c.id = s.customer_id GROUP BY c.city`,
+      dialect,
+    )
+    const byName = (name: string) => nodes.find((n) => n.name === name)!
+    const sales = byName('sales')
+    const orders = byName('paid_orders')
+    const customers = byName('customers')
+    const result = byName('查询结果')
+    expect(warnings).toEqual([])
+    expect(nodes).toHaveLength(4)
+    expect(sales.kind).toBe('cte')
+    expect(sales.fields[1].sources).toEqual([{ nodeId: orders.id, column: 'amount' }])
+    expect(customers.fields.map((f) => f.name).sort()).toEqual(['city', 'id'])
+    expect(result.fields[1]).toMatchObject({
+      name: 'revenue',
+      expression: expect.stringContaining('SUM'),
+      sources: [{ nodeId: sales.id, column: 'total' }],
+    })
+    expect(edges).toHaveLength(3)
+    expect(edges).toContainEqual({ from: orders.id, to: sales.id })
+    expect(edges).toContainEqual({ from: sales.id, to: result.id })
+    expect(edges).toContainEqual({ from: customers.id, to: result.id })
+  })
+
+  test(`${dialect} 的子查询与 UNION 按位置映射到视图和写入目标`, () => {
+    const { nodes, warnings } = analyze(
+      `CREATE VIEW api.v AS SELECT q.id FROM (SELECT a AS id FROM t UNION ALL SELECT b FROM u ORDER BY id) q;
+       CREATE TABLE stage AS SELECT id FROM api.v;
+       INSERT INTO dest (uid) SELECT id FROM stage;`,
+      dialect,
+    )
+    const byName = (name: string) => nodes.find((n) => n.name === name)!
+    const q = byName('q')
+    expect(warnings).toEqual([])
+    expect(q.kind).toBe('subquery')
+    expect(q.fields[0].sources).toEqual([
+      { nodeId: byName('t').id, column: 'a' },
+      { nodeId: byName('u').id, column: 'b' },
+    ])
+    expect(byName('u').fields.map((f) => f.name)).toEqual(['b'])
+    expect(byName('v')).toMatchObject({
+      kind: 'view',
+      [dialect === 'mysql' ? 'database' : 'schema']: 'api',
+    })
+    expect(byName('v').fields[0].sources).toEqual([{ nodeId: q.id, column: 'id' }])
+    expect(byName('stage').fields[0].sources).toEqual([{ nodeId: byName('v').id, column: 'id' }])
+    expect(byName('dest').fields[0]).toMatchObject({
+      name: 'uid',
+      sources: [{ nodeId: byName('stage').id, column: 'id' }],
+    })
+    expect(nodes.some((n) => n.kind === 'result')).toBe(false)
+  })
+
+  test(`${dialect} 的 USING 明确指定了两侧的连接列`, () => {
+    const { nodes, warnings } = analyze('SELECT id FROM a JOIN b USING (id)', dialect)
+    const sources = nodes.filter((n) => n.kind === 'table').map((n) => ({ nodeId: n.id, column: 'id' }))
+    expect(warnings).toEqual([])
+    expect(sources).toHaveLength(2)
+    expect(nodes.find((n) => n.kind === 'result')!.fields[0].sources).toEqual(sources)
+  })
+
+  test(`${dialect} 区分通配符、计数、字面量和有歧义的列`, () => {
+    const { nodes, warnings } = analyze(
+      `SELECT *, a.*, COUNT(*) AS n, 'a.fake; b.fake' AS txt, id FROM a JOIN b ON a.k=b.k WHERE b.ok=1`,
+      dialect,
+    )
+    const a = nodes.find((n) => n.name === 'a')!
+    const b = nodes.find((n) => n.name === 'b')!
+    const fields = nodes.find((n) => n.kind === 'result')!.fields
+    const star = { nodeId: a.id, column: '*' }
+    expect(fields[0]).toMatchObject({ name: '*', sources: [star, { nodeId: b.id, column: '*' }] })
+    expect(fields[1].sources).toEqual([star])
+    expect(fields[2]).toMatchObject({ expression: 'COUNT(*)', sources: [] })
+    expect(fields[3].sources).toEqual([])
+    expect(fields[4]).toMatchObject({ unresolved: ['id'], sources: [] })
+    expect(warnings.length).toBeGreaterThan(0)
+    expect(b.fields.map((f) => f.name).sort()).toEqual(['*', 'k', 'ok'])
+  })
+}
+
+test('保留 PostgreSQL 引号内的名称和相关子查询的作用域', () => {
+  const { nodes, edges } = analyze(
+    `SELECT p."ItemId" FROM "Sales"."Order.Items" p
+     WHERE EXISTS (SELECT 1 FROM audit.log l WHERE l.id = p."LogId")`,
+    'postgres',
+  )
+  const items = nodes.find((n) => n.schema === 'Sales')!
+  expect(items.name).toBe('Order.Items')
+  expect(items.fields.map((f) => f.name)).toEqual(['ItemId', 'LogId'])
+  expect(edges).toContainEqual({ from: items.id, to: nodes.find((n) => n.kind === 'subquery')!.id })
+})
+
+test('脚本可跳过不支持的语句，语法错误给出中文提示', () => {
+  const { warnings, nodes } = analyze('UPDATE t SET x=1; SELECT `Price` FROM `shop`.`items`;', 'mysql')
+  expect(warnings.join()).toContain('UPDATE')
+  expect(nodes.find((n) => n.database === 'shop')!.fields[0].name).toBe('Price')
+  expect(() => analyze('SELECT * FROM', 'postgres')).toThrow(/解析失败/)
+})
