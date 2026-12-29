@@ -3,11 +3,11 @@ import type { FieldGraph, FieldRow, FieldTrace } from './fields'
 
 export const nodeWidth = 192
 export const nodeHeight = 86
-const columnStep = nodeWidth + 68
-const gap = 32
 export const fieldHeader = 40
 export const fieldHeight = 28
 export const fieldCenter = (index: number) => fieldHeader + (index + 0.5) * fieldHeight
+const standard = { width: nodeWidth, gutter: 68, gap: 32, header: fieldHeader, row: fieldHeight }
+export const flowSize = { width: 168, gutter: 52, gap: 12, header: 22, row: 24 }
 
 type Wire = DiagramEdge & { source?: FieldRow; target?: FieldRow }
 
@@ -28,7 +28,10 @@ export function layoutGraph(
   edges: DiagramEdge[],
   fields?: FieldGraph,
   only?: FieldTrace,
+  size = standard,
 ) {
+  const { width: nodeWidth, gap, header, row: rowHeight } = size
+  const columnStep = nodeWidth + size.gutter
   const vertices = new Map<string, Vertex>()
   const positions = new Map<FieldRow, number>()
   for (const node of nodes) {
@@ -36,7 +39,7 @@ export function layoutGraph(
     const rows = only ? all?.filter((row) => only.rows.has(row)) : all
     if (only && !rows?.length) continue
     rows?.forEach((row, i) => positions.set(row, i))
-    const height = rows ? fieldHeader + fieldHeight * Math.max(1, rows.length) + 4 : nodeHeight
+    const height = rows ? header + rowHeight * Math.max(1, rows.length) + 4 : nodeHeight
     vertices.set(node.id, {
       node,
       rows,
@@ -50,7 +53,7 @@ export function layoutGraph(
     })
   }
   function center(row: FieldRow) {
-    return fieldCenter(positions.get(row)!)
+    return header + (positions.get(row)! + 0.5) * rowHeight
   }
   const visible = only ? fields?.links.filter((link) => only.links.has(link)) : undefined
   // Outside isolation, rank objects even if a JOIN contributes no output fields.
@@ -89,7 +92,7 @@ export function layoutGraph(
   const top = detours.length ? 20 + 10 * detours.length : 0
   const side = detours.some(({ from, to }) => from.level <= to.level) ? 32 : 0
   const width = 2 * side + (columns - 1) * columnStep + nodeWidth
-  const height = top + Math.max(nodeHeight, ...heights)
+  const height = top + (heights.length ? Math.max(...heights) : nodeHeight)
 
   // Order sources by the destination ports, without reordering SQL output columns.
   layers.forEach((layer, level) => {

@@ -1,7 +1,20 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import { ChevronDown, ChevronUp, Columns3, KeyRound, CornerUpLeft } from '@lucide/vue'
-import type { FieldRow } from '../lineage/fields'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  ChevronDown,
+  ChevronUp,
+  Columns3,
+  KeyRound,
+  CornerUpLeft,
+  Workflow,
+  Pin,
+  Minus,
+  Plus,
+  Scan,
+} from '@lucide/vue'
+import type { FieldGraph, FieldTrace, FieldRow } from '../lineage/fields'
+import { resize } from '../work'
+import FieldFlow from './FieldFlow.vue'
 import {
   objectName,
   type DiagramNode,
@@ -16,11 +29,45 @@ const props = defineProps<{
   nodes: DiagramNode[]
   edges: DiagramEdge[]
   activeRow?: FieldRow
+  root?: FieldRow
+  fields?: FieldGraph
+  trace?: FieldTrace
   related?: Set<FieldRow>
   enhanced: boolean
 }>()
-const emit = defineEmits<{ select: [id: string, column: string] }>()
+const emit = defineEmits<{ select: [id: string, column: string]; inspect: [row: FieldRow] }>()
 const collapsed = ref(false)
+const panel = ref<HTMLElement>()
+const flow = ref<InstanceType<typeof FieldFlow>>()
+const showFlow = ref(true)
+function toggleFlow() {
+  showFlow.value = !showFlow.value
+  collapsed.value = false
+}
+const height = ref<number>()
+const actual = ref(0)
+const maximum = ref(0)
+const minimum = 155
+const observer = new ResizeObserver(() => {
+  const el = panel.value!
+  actual.value = el.offsetHeight
+  maximum.value = Math.max(minimum, el.parentElement!.clientHeight - 134)
+  scrollToField()
+})
+onMounted(() => {
+  observer.observe(panel.value!)
+  observer.observe(panel.value!.parentElement!)
+})
+onBeforeUnmount(() => observer.disconnect())
+function setHeight(value: number) {
+  height.value = Math.min(maximum.value, Math.max(minimum, value))
+}
+function drag(e: PointerEvent) {
+  if (e.button || !e.isPrimary) return
+  const start = actual.value
+  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  resize(e, (_, dy) => setHeight(start - dy))
+}
 const body = ref<HTMLElement>()
 const catalog = ref(false)
 const nodeMap = computed(() => new Map(props.nodes.map((node) => [node.id, node])))
@@ -34,8 +81,17 @@ const reads = computed(
   () => physical.value && !parents.value.length && !props.node.fields.some((field) => field.sources.length),
 )
 const selectedName = computed(() =>
-  props.activeRow ? objectName(props.node) + '.' + props.activeRow.name : objectName(props.node),
+  props.activeRow && props.fields ? props.fields.label(props.activeRow) : objectName(props.node),
 )
+const formula = computed(() => {
+  const row = props.activeRow
+  if (!row || !props.fields) return ''
+  return (
+    [row.pending && '来源待定', row.name === '*' && '通配符未展开', props.fields.expression(row)]
+      .filter(Boolean)
+      .join(' · ') || '源字段'
+  )
+})
 watch(
   () => props.node,
   (node, old) => {
@@ -46,21 +102,23 @@ watch(
 )
 watch(
   () => props.activeRow,
-  async (row) => {
+  (row) => {
     if (!row) return
     catalog.value = !!props.node.metadata && (row.sqlIndex === undefined || (reads.value && !!row.column))
     collapsed.value = false
-    await nextTick()
-    const active = body.value?.querySelector('tr.highlight')
-    if (active && body.value) {
-      const bounds = body.value.getBoundingClientRect()
-      const rect = active.getBoundingClientRect()
-      const header = body.value.querySelector('thead')?.clientHeight ?? 0
-      if (rect.top < bounds.top + header || rect.bottom > bounds.bottom)
-        body.value.scrollTop += rect.top - bounds.top - Math.max(header, (bounds.height - rect.height) / 2)
-    }
   },
 )
+function scrollToField() {
+  if (collapsed.value || !props.activeRow || !body.value) return
+  const active = body.value.querySelector('tr.highlight')
+  if (!active) return
+  const bounds = body.value.getBoundingClientRect()
+  const rect = active.getBoundingClientRect()
+  const header = body.value.querySelector('thead')?.clientHeight ?? 0
+  if (rect.top < bounds.top + header || rect.bottom > bounds.bottom)
+    body.value.scrollTop += rect.top - bounds.top - Math.max(header, (bounds.height - rect.height) / 2)
+}
+watch([() => props.activeRow, () => props.related, showFlow, catalog], scrollToField, { flush: 'post' })
 
 const relatedRows = computed(
   () =>
@@ -126,12 +184,78 @@ function hints(field: LineageField) {
 </script>
 
 <template>
-  <section class="details" :class="{ collapsed }" aria-label="血缘详情">
+  <section
+    ref="panel"
+    id="lineage-details"
+    class="details"
+    :class="{ collapsed, tracing: activeRow && showFlow }"
+    aria-label="血缘详情"
+    :style="{ height: !collapsed && height ? height + 'px' : undefined }"
+  >
+    <div
+      v-if="!collapsed"
+      class="handle y"
+      role="separator"
+      tabindex="0"
+      aria-label="上下分区高度"
+      aria-orientation="horizontal"
+      aria-controls="lineage-details"
+      :aria-valuemin="minimum"
+      :aria-valuemax="maximum"
+      :aria-valuenow="actual"
+      title="拖动调整高度，双击恢复"
+      @pointerdown="drag"
+      @dblclick="height = undefined"
+      @keydown.up.prevent="setHeight(actual + 16)"
+      @keydown.down.prevent="setHeight(actual - 16)"
+      @keydown.home.prevent="height = undefined"
+    />
     <div class="bar detail-head">
-      <Columns3 class="sub" />
-      <strong>{{ reads ? '字段详情' : '字段血缘' }}</strong>
-      <span class="name object" :title="selectedName">{{ selectedName }}</span>
+      <button
+        v-if="activeRow"
+        class="toggle"
+        :aria-pressed="showFlow"
+        aria-label="字段流向"
+        :title="showFlow ? '隐藏字段流向' : '显示字段流向'"
+        @click="toggleFlow"
+      >
+        <Workflow />
+        字段流向
+      </button>
+      <template v-else>
+        <Columns3 class="sub" />
+        <strong>{{ reads ? '字段详情' : '字段血缘' }}</strong>
+      </template>
+      <span class="name object" :title="[selectedName, formula].filter(Boolean).join('\n')">
+        {{ selectedName }}
+        <template v-if="formula">· {{ formula }}</template>
+      </span>
       <span class="grow" />
+      <button
+        v-if="flow && root && root !== activeRow && fields && !collapsed"
+        class="anchor"
+        :aria-label="'返回追踪字段 ' + fields.label(root)"
+        :title="'返回追踪字段 ' + fields.label(root)"
+        @click="emit('inspect', root)"
+      >
+        <Pin />
+        <span class="name">{{ fields.label(root) }}</span>
+      </button>
+      <div v-if="flow && !collapsed" class="flow-tools" role="group" aria-label="流向图缩放">
+        <button class="icon" title="缩小流向图" @click="flow.zoom(flow.view.scale / 1.2)"><Minus /></button>
+        <button class="percent" title="流向图实际大小" @click="flow.zoom(1)">
+          {{ Math.round(flow.view.scale * 100) }}%
+        </button>
+        <button
+          class="icon"
+          title="放大流向图"
+          :disabled="flow.view.scale >= 2.5"
+          @click="flow.zoom(flow.view.scale * 1.2)"
+        >
+          <Plus />
+        </button>
+        <button class="icon" title="适应流向图" @click="flow.fit()"><Scan /></button>
+      </div>
       <div v-if="node.metadata && !node.origin" class="segments">
         <button :aria-pressed="!catalog" :class="{ on: !catalog }" @click="catalog = false">
           SQL 静态
@@ -140,13 +264,26 @@ function hints(field: LineageField) {
           数据库字段 · {{ columns.length }}
         </button>
       </div>
-      <span v-else-if="node.origin || activeRow?.expanded === 'database'" class="green">数据库补充</span>
-      <span v-else class="blue">SQL 静态</span>
+      <span v-else-if="node.origin || activeRow?.expanded === 'database'" class="green source-key">
+        数据库补充
+      </span>
+      <span v-else class="blue source-key">SQL 静态</span>
       <button class="icon" :title="collapsed ? '展开详情' : '收起详情'" @click="collapsed = !collapsed">
         <ChevronUp v-if="collapsed" />
         <ChevronDown v-else />
       </button>
     </div>
+    <FieldFlow
+      v-if="activeRow && trace && fields && showFlow"
+      v-show="!collapsed"
+      ref="flow"
+      :nodes
+      :fields
+      :trace
+      :active="activeRow"
+      :aria-description="root && '追踪 ' + fields.label(root)"
+      @inspect="emit('inspect', $event)"
+    />
     <div ref="body" class="body" :key="node.id" v-show="!collapsed">
       <div v-if="node.issue" class="note amber">数据库未匹配 · {{ node.issue }}</div>
       <template v-if="catalog && node.metadata">
@@ -260,15 +397,106 @@ function hints(field: LineageField) {
 </template>
 <style scoped>
 .details {
+  position: relative;
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--line);
-  height: clamp(155px, 32%, 310px);
+  height: clamp(178px, 37.5%, 310px);
+  max-height: max(155px, 100% - 134px);
   min-width: 0;
   flex: none;
 }
 .details.collapsed {
   height: 39px;
+}
+.handle.y {
+  touch-action: none;
+  height: 7px;
+  top: -4px;
+  display: grid;
+  place-items: center;
+}
+.handle.y::after {
+  content: '';
+  width: 38px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--strong);
+}
+.handle.y:is(:hover, :focus-visible)::after {
+  background: var(--blue);
+}
+.tracing .body {
+  flex: 0 0 clamp(66px, 36%, 115px);
+}
+.tracing th,
+.tracing td {
+  padding-block: 4px;
+}
+.toggle {
+  flex: none;
+  font-size: 12px;
+  height: 25px;
+  font-weight: 600;
+  padding-inline: 6px;
+  gap: 4px;
+}
+.toggle[aria-pressed='true'] {
+  color: var(--blue);
+  background: var(--select);
+}
+.flow-tools {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.anchor {
+  color: var(--blue);
+  min-width: 26px;
+  max-width: 25%;
+  gap: 4px;
+  padding: 4px 6px;
+  font: 11px var(--mono);
+}
+.anchor svg {
+  width: 13px;
+  height: 13px;
+}
+.flow-tools svg,
+.toggle svg {
+  width: 14px;
+  height: 14px;
+}
+.flow-tools .percent {
+  width: 41px;
+  font: 11px var(--mono);
+}
+.detail-head .segments {
+  flex: none;
+}
+.tracing .object {
+  color: var(--fg);
+  user-select: text;
+  -webkit-user-select: text;
+}
+@container (max-width:600px) {
+  .anchor span {
+    display: none;
+  }
+  .tracing .source-key,
+  .toggle svg {
+    display: none;
+  }
+  .tracing .detail-head {
+    padding-inline: 5px;
+    gap: 3px;
+  }
+  .tracing .detail-head .segments button {
+    padding-inline: 4px;
+  }
+  .flow-tools .percent {
+    display: none;
+  }
 }
 .detail-head {
   height: 38px;
@@ -386,6 +614,18 @@ td svg {
   }
   th:first-child {
     width: 27%;
+  }
+}
+@media (max-height: 650px) {
+  .tracing .detail-head {
+    height: 31px;
+  }
+  .tracing .body {
+    flex-basis: clamp(57px, 32%, 100px);
+  }
+  .tracing th,
+  .tracing td {
+    padding-block: 2px;
   }
 }
 </style>

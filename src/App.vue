@@ -5,6 +5,8 @@ import {
   DatabaseZap,
   Network,
   FileInput,
+  FolderOpen,
+  LockKeyhole,
   FilePlus2,
   History,
   BookMarked,
@@ -28,6 +30,8 @@ import Library from './components/Library.vue'
 import Query from './components/Query.vue'
 import DataGrid from './components/DataGrid.vue'
 import Modal from './components/Modal.vue'
+import ImportConnections from './components/ImportConnections.vue'
+import { isProduction } from './connections'
 import Welcome from './components/Welcome.vue'
 import {
   w,
@@ -35,6 +39,8 @@ import {
   activate,
   newQuery,
   closeTab,
+  openScript,
+  flushDrafts,
   profileFor,
   ask,
   open,
@@ -68,7 +74,8 @@ function key(e: KeyboardEvent) {
     if (key === 'n' || key === 't' || (e.shiftKey && ['l', 'h'].includes(key))) w.module = 'database'
     else return
   }
-  if (key === 'n') w.connection = {}
+  if (key === 'o') void openScript()
+  else if (key === 'n') w.connection = {}
   else if (key === 't') newQuery()
   else if (key === 'b') w.sidebar = !w.sidebar
   else if (e.shiftKey && key === 'l') toggle('library')
@@ -103,11 +110,25 @@ watch(
 )
 let unlisten: (() => void) | undefined
 async function guard(e: CloseRequestedEvent) {
-  if (!w.lineageDirty && !w.tabs.some((t) => t.dirty || t.busy)) return
+  const stored = flushDrafts()
+  if (
+    !w.lineageDirty &&
+    !w.tabs.some(
+      (t) =>
+        (t.dirty && (t.table || t.id === demoId || !stored || !w.keepDrafts)) || t.busy || t.transaction,
+    )
+  )
+    return
   e.preventDefault()
   if (w.tabs.some((t) => t.busy)) return notify('请等待当前操作完成')
   if (
-    await ask('退出 Helios？', '未提交的表格变更和未保存的 SQL 将被丢弃。', '丢弃并退出', undefined, true)
+    await ask(
+      '退出 Helios？',
+      '尚未提交的事务会回滚，未持久化的编辑内容将丢弃。',
+      '丢弃并退出',
+      undefined,
+      true,
+    )
   ) {
     await getCurrentWindow().destroy()
   }
@@ -135,6 +156,10 @@ onBeforeUnmount(() => {
       <button class="create-action" title="新建查询 (⌘T)" @click="newQuery()">
         <FilePlus2 />
         新建查询
+      </button>
+      <button class="create-action" title="打开 SQL 文件 (⌘O)" @click="openScript">
+        <FolderOpen />
+        打开 SQL
       </button>
       <div class="grow" data-tauri-drag-region />
       <button
@@ -221,7 +246,10 @@ onBeforeUnmount(() => {
             <LoaderCircle v-if="t.busy" class="spin" />
             <CodeXml v-else-if="t.type === 'query'" class="blue" />
             <Table2 v-else class="green" />
+            <span class="env-tag" v-if="isProduction(profileFor(t.id), t.db)">生产</span>
+            <LockKeyhole v-if="profileFor(t.id)?.readOnly" class="amber" />
             <span class="name">{{ title(t) }}</span>
+            <span class="tx-label" v-if="t.transaction">事务</span>
             <i v-if="t.dirty" class="dirty" />
             <button class="icon" title="关闭标签" @click.stop="closeTab(t)"><X /></button>
           </div>
@@ -244,6 +272,7 @@ onBeforeUnmount(() => {
       <Lineage v-if="!inDatabase" />
     </KeepAlive>
   </main>
+  <ImportConnections v-if="w.importing" @close="w.importing = false" />
   <Connection v-if="w.connection" />
   <Modal
     v-if="w.confirm"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { groupPath } from '../connections'
 import { FileJson } from '@lucide/vue'
 import { w, uid, notify } from '../work'
 import { displayName, subtitle } from '../profileDisplay'
@@ -15,6 +16,7 @@ const skipped = ref(0)
 const error = ref('')
 const loading = ref(false)
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+const names = (v: unknown) => (Array.isArray(v) ? v.map(text).filter(Boolean) : [])
 function readProfile(value: unknown): Profile | undefined {
   if (!value || typeof value !== 'object') return
   const src = value as Record<string, unknown>
@@ -24,6 +26,7 @@ function readProfile(value: unknown): Profile | undefined {
   // A tunnel target must not silently turn into a direct TCP endpoint.
   if (
     src.ssh_enabled ||
+    src.ssh ||
     src.ssh_tunnel ||
     src.proxy_enabled ||
     (Array.isArray(src.transport_layers) && src.transport_layers.length)
@@ -47,6 +50,13 @@ function readProfile(value: unknown): Profile | undefined {
     color: /^#[a-f\d]{6}$/i.test(color) ? color : '',
     tls: true,
     remember: false,
+    readOnly: src.read_only === true || src.readOnly === true,
+    production: src.is_production === true || src.production === true,
+    productionDatabases: names(src.production_databases ?? src.productionDatabases),
+    visibleDatabases: names(src.visible_databases ?? src.visibleDatabases),
+    schema: kind === 'postgres' ? text(src.default_schema ?? src.schema) : '',
+    note: text(src.note),
+    group: groupPath(text(src.group)),
   }
 }
 function identity(p: Profile) {
@@ -101,8 +111,8 @@ function apply() {
 <template>
   <Modal title="导入连接" :width="480" @close="emit('close')">
     <p class="detail">
-      从 DBX 导出的明文 JSON 中选择 MySQL 或 PostgreSQL 直连配置。仅导入基本信息，默认开启 TLS
-      校验，首次连接时需输入密码。
+      从 DBX 导出的明文 JSON 中选择 MySQL 或 PostgreSQL
+      直连配置。保留只读、生产保护和默认模式，跳过隧道，强制开启 TLS 校验。不导入密码、证书路径和脚本。
     </p>
     <input type="file" hidden accept=".json,application/json" ref="chooser" @change="readFile" />
     <button class="btn" :disabled="loading" @click="chooser?.click()">
@@ -116,6 +126,8 @@ function apply() {
         <input type="checkbox" v-model="selected" :value="p.id" />
         <Engine :kind="p.kind" />
         <span class="name">{{ displayName(p) }}</span>
+        <small v-if="p.readOnly" class="blue">只读</small>
+        <small v-if="p.production || p.productionDatabases?.length" class="danger">生产保护</small>
         <small>{{ subtitle(p) }}</small>
       </label>
     </div>

@@ -39,6 +39,7 @@ const other = computed(() => {
   return [...(props.nav.trace?.rows ?? [])].filter((row) => !path.has(row))
 })
 const shortcuts = [
+  ['搜索字段', '⌘ F'],
   ['上游 / 下游', '⌥ ← / →'],
   ['最初上游 / 最终下游', '⌥ ⇧ ← / →'],
   ['后退 / 前进', '⌘ [ / ]'],
@@ -142,6 +143,8 @@ function optionKeys(e: KeyboardEvent) {
     </button>
   </div>
   <div class="navigation" @click="focusControl">
+    <slot />
+    <i class="divider" />
     <button
       class="icon"
       aria-label="后退"
@@ -177,7 +180,7 @@ function optionKeys(e: KeyboardEvent) {
       </template>
     </nav>
     <span v-else class="name hint">
-      {{ fields.links.length ? '悬停查看上下游数量，点击字段追踪路径' : '暂无可确认的字段关系' }}
+      {{ fields.links.length ? '点击字段追踪路径，或按 ⌘F 搜索' : '暂无可确认的字段关系' }}
     </span>
     <button
       v-if="nav.active"

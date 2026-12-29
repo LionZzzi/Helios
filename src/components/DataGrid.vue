@@ -24,9 +24,11 @@ import {
   Undo2,
   X,
 } from '@lucide/vue'
-import { label, notify, copy, copiedRow, ask, resize } from '../work'
+import { w, recover, profileFor, label, notify, copy, copiedRow, ask, resize } from '../work'
 import { run, message } from '../api'
 import type { Cell, Change, Column, Filter, Grid, Row, Tab } from '../types'
+import ExportGrid from './ExportGrid.vue'
+import { hasProduction, isProduction } from '../connections'
 import Modal from './Modal.vue'
 
 const props = defineProps<{ tab: Tab; result?: Grid; queryMs?: number }>()
@@ -35,7 +37,12 @@ const t = props.tab,
 const loaded = ref<Grid>()
 const grid = computed(() => props.result ?? loaded.value)
 const cols = computed(() => grid.value?.columns ?? [])
-const editable = computed(() => !!table && !!loaded.value && !loaded.value.reason && !t.busy)
+const profile = computed(() => profileFor(t.id))
+const production = computed(() => !!table && isProduction(profile.value, t.db))
+const protectedTarget = computed(() => hasProduction(profile.value))
+const editable = computed(
+  () => !profile.value?.readOnly && !!table && !!loaded.value && !loaded.value.reason && !t.busy,
+)
 const error = ref(''),
   ms = ref(0),
   page = ref(1),
@@ -64,7 +71,41 @@ const canPasteRow = computed(
     drafts.get(pick.value.r)?.kind === 'insert',
 )
 const visible = computed(() => [...added.value, ...(grid.value?.rows.map((_, i) => i) ?? [])])
-const readonly = computed(() => grid.value?.reason)
+const readonly = computed(() => (profile.value?.readOnly ? '只读连接' : grid.value?.reason))
+const detail = ref<string>()
+const contextMenu = ref<{ x: number; y: number; r: number; c: number }>()
+function showMenu(e: MouseEvent, r: number, c: number) {
+  selected.value = { r, c }
+  contextMenu.value = {
+    x: Math.min(window.innerWidth - 182, e.clientX),
+    y: Math.max(3, Math.min(window.innerHeight - 270, e.clientY)),
+    r,
+    c,
+  }
+}
+function hideMenu() {
+  contextMenu.value = undefined
+}
+onMounted(() => window.addEventListener('click', hideMenu))
+onBeforeUnmount(() => window.removeEventListener('click', hideMenu))
+function cellDetail() {
+  const v = pick.value
+  if (!v) return
+  let text = display(value(v.r, v.c))
+  if (/^[{[]/.test(text))
+    try {
+      text = JSON.stringify(JSON.parse(text), null, 2)
+    } catch {
+      /* plain text */
+    }
+  detail.value = text
+}
+function filterSelection() {
+  const v = pick.value
+  if (!v) return
+  const data = value(v.r, v.c)
+  setFilter({ column: cols.value[v.c].name, op: data === null ? 'null' : 'eq', value: data ?? '' })
+}
 const pending = computed(() => Array.from(drafts.entries()))
 const pages = [25, 50, 100, 200, 500, 1000]
 let nextId = 0
@@ -101,7 +142,7 @@ async function rollback() {
     reset()
 }
 async function load() {
-  if (!table || t.busy) return
+  if (!table || t.busy || !w.online.has(t.id)) return
   t.busy = true
   error.value = ''
   selected.value = undefined
@@ -332,7 +373,12 @@ async function commit() {
   error.value = ''
   const n = drafts.size
   try {
-    await run(t.id, t.db, { action: 'commit', table, changes: [...drafts.values()] })
+    await run(t.id, t.db, {
+      action: 'commit',
+      table,
+      changes: [...drafts.values()],
+      production: protectedTarget.value,
+    })
     preview.value = false
     reset()
     notify('已提交 ' + n + ' 条变更')
@@ -361,13 +407,19 @@ watch(
 )
 </script>
 <template>
-  <section class="grid-view">
+  <section
+    class="grid-view"
+    :class="{ production }"
+    :data-env="production ? '生产环境 · ' + profile?.name : ''"
+  >
     <template v-if="table">
       <div class="bar grid-head">
         <strong class="tag name">{{ table.name }}</strong>
         <span class="tag sub name">{{ table.schema === t.db ? t.db : table.schema + '@' + t.db }}</span>
         <span class="grow" />
+        <span v-if="production" class="env-tag">生产</span>
         <span class="sub">{{ cols.length }} 字段</span>
+        <ExportGrid v-if="grid" :grid="grid" :name="table.name" />
         <button :disabled="!grid" @click="structure = true">
           <Columns3 />
           表结构
@@ -463,7 +515,11 @@ watch(
     <div v-if="error && !preview" class="failure">{{ error }}</div>
     <div v-if="!grid" class="center sub">
       <LoaderCircle v-if="t.busy" class="spin" />
-      {{ t.busy ? '加载中…' : '未加载数据' }}
+      <template v-if="table && profile && !w.online.has(t.id)">
+        连接后重新加载数据
+        <button class="link" @click="recover(profile)">连接 {{ profile.name }}</button>
+      </template>
+      <template v-else>{{ t.busy ? '加载中…' : '未加载数据' }}</template>
     </div>
     <template v-else>
       <div v-if="!cols.length" class="center sub">
@@ -483,7 +539,7 @@ watch(
                 v-for="(col, c) in cols"
                 :key="c"
                 :class="{ sortable: table }"
-                :title="col.name + ' · ' + col.ty"
+                :title="[col.name, col.ty, col.comment].filter(Boolean).join(' · ')"
                 @click="sortBy(col.name)"
               >
                 <div class="line">
@@ -525,6 +581,7 @@ watch(
               <td
                 v-for="(col, c) in cols"
                 :key="c"
+                @contextmenu.prevent="showMenu($event, r, c)"
                 :class="{
                   sel: pick?.r === r && pick.c === c,
                   modified: changed(r, col),
@@ -557,7 +614,7 @@ watch(
                 ? (page - 1) * size + 1 + '–' + ((page - 1) * size + grid.rows.length)
                 : '0'
               : grid.truncated
-                ? '前 1000'
+                ? '前 ' + grid.rows.length
                 : grid.rows.length
           }}
           行
@@ -609,6 +666,71 @@ watch(
         <template v-else>只读</template>
       </div>
     </template>
+    <Teleport to="body">
+      <div
+        v-if="contextMenu"
+        class="menu cell-menu"
+        :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
+      >
+        <template v-if="table">
+          <button
+            @click="
+              reload(() => {
+                sort = cols[contextMenu!.c].name
+                desc = false
+                page = 1
+              })
+            "
+          >
+            <ArrowUp />
+            升序排序
+          </button>
+          <button
+            @click="
+              reload(() => {
+                sort = cols[contextMenu!.c].name
+                desc = true
+                page = 1
+              })
+            "
+          >
+            <ArrowDown />
+            降序排序
+          </button>
+          <button @click="filterSelection">
+            <FilterIcon />
+            按此值筛选
+          </button>
+          <hr />
+        </template>
+        <button @click="cellDetail">
+          <Columns3 />
+          单元格详情
+        </button>
+        <button @click="copyCell">
+          <Copy />
+          复制单元格
+        </button>
+        <button @click="copyRow">
+          <ClipboardPaste />
+          复制整行
+        </button>
+        <button v-if="editable" @click="remove(contextMenu.r)" class="danger">
+          <Trash2 />
+          删除该行
+        </button>
+      </div>
+    </Teleport>
+    <Modal v-if="detail !== undefined" title="单元格详情" :width="620" @close="detail = undefined">
+      <pre class="preview">{{ detail }}</pre>
+      <footer>
+        <button class="btn" @click="copy(detail!)">
+          <Copy />
+          复制
+        </button>
+        <button class="btn primary" @click="detail = undefined">关闭</button>
+      </footer>
+    </Modal>
     <Modal v-if="filtering" title="筛选记录" @close="filtering = false">
       <form @submit.prevent="setFilter(filterDraft)">
         <div class="filters">
@@ -659,7 +781,13 @@ watch(
         </table>
       </div>
     </Modal>
-    <Modal v-if="preview" title="提交变更" :width="550" :busy="t.busy" @close="preview = false">
+    <Modal
+      v-if="preview"
+      :title="protectedTarget ? '生产环境保护 · 核对写入目标' : '提交变更'"
+      :width="550"
+      :busy="t.busy"
+      @close="preview = false"
+    >
       <p class="sub">
         {{ label(t.id, t.db) }} / {{ table?.schema }}.{{ table?.name }} · {{ drafts.size }} 条变更
       </p>
@@ -683,7 +811,9 @@ watch(
       <div v-if="error" class="failure">{{ error }}</div>
       <footer>
         <button class="btn" :disabled="t.busy" @click="preview = false">取消</button>
-        <button class="btn primary" :disabled="t.busy" @click="commit">确认提交</button>
+        <button class="btn primary" :disabled="t.busy" @click="commit">
+          {{ protectedTarget ? '确认生产写入' : '确认提交' }}
+        </button>
       </footer>
     </Modal>
   </section>

@@ -11,6 +11,9 @@ use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Either, MySqlPool, PgPool, Row, TypeInfo,
 };
 use std::time::Duration;
+mod catalog;
+mod editor;
+pub use editor::{Editor, Query};
 
 #[derive(Clone)]
 pub enum Database {
@@ -40,12 +43,21 @@ pub enum Request {
         desc: bool,
         filter: Option<Filter>,
     },
-    Query {
-        sql: String,
-        confirmed: bool,
+    Query(Query),
+    Transaction {
+        token: String,
+        op: String,
         schema: Option<String>,
     },
+    Catalog {
+        schema: String,
+    },
+    Ddl {
+        table: Table,
+    },
     Commit {
+        #[serde(default)]
+        production: bool,
         table: Table,
         changes: Vec<Change>,
     },
@@ -136,12 +148,18 @@ fn err(e: impl std::fmt::Display) -> String {
 
 impl Database {
     pub async fn open(p: &Profile, password: &str, name: &str) -> Output<Self> {
-        let timeout = Duration::from_secs(10);
+        let timeout = Duration::from_secs(p.timeout());
+        let idle = Duration::from_secs(if p.idle_timeout == 0 {
+            600
+        } else {
+            p.idle_timeout
+        });
+        let port = p.local_port.unwrap_or(p.port);
         match p.kind {
             Kind::Mysql => {
                 let mut opts = MySqlConnectOptions::new()
                     .host(&p.host)
-                    .port(p.port)
+                    .port(port)
                     .username(&p.user)
                     .password(password)
                     .charset("utf8mb4")
@@ -151,12 +169,24 @@ impl Database {
                         MySqlSslMode::Disabled
                     })
                     .disable_statement_logging();
+                if p.local_port.is_some() {
+                    opts = opts.host("127.0.0.1").tls_sni_servername(&p.host);
+                }
+                if p.tls {
+                    if !p.ca.is_empty() {
+                        opts = opts.ssl_ca(&p.ca);
+                    }
+                    if !p.cert.is_empty() {
+                        opts = opts.ssl_client_cert(&p.cert).ssl_client_key(&p.key);
+                    }
+                }
                 if !name.is_empty() {
                     opts = opts.database(name);
                 }
                 MySqlPoolOptions::new()
                     .max_connections(4)
                     .acquire_timeout(timeout)
+                    .idle_timeout(idle)
                     .connect_with(opts)
                     .await
                     .map(Self::My)
@@ -168,9 +198,9 @@ impl Database {
                         "环境变量 PGHOSTADDR 会覆盖目标主机，请清除该变量后重启 Helios".into(),
                     );
                 }
-                let opts = PgConnectOptions::new_without_pgpass()
+                let mut opts = PgConnectOptions::new_without_pgpass()
                     .host(&p.host)
-                    .port(p.port)
+                    .port(port)
                     .username(&p.user)
                     .password(password)
                     .database(if name.is_empty() { "postgres" } else { name })
@@ -180,9 +210,21 @@ impl Database {
                         PgSslMode::Disable
                     })
                     .disable_statement_logging();
+                if p.local_port.is_some() {
+                    opts = opts.hostaddr(std::net::Ipv4Addr::LOCALHOST);
+                }
+                if p.tls {
+                    if !p.ca.is_empty() {
+                        opts = opts.ssl_root_cert(&p.ca);
+                    }
+                    if !p.cert.is_empty() {
+                        opts = opts.ssl_client_cert(&p.cert).ssl_client_key(&p.key);
+                    }
+                }
                 PgPoolOptions::new()
                     .max_connections(4)
                     .acquire_timeout(timeout)
+                    .idle_timeout(idle)
                     .connect_with(opts)
                     .await
                     .map(Self::Pg)
@@ -203,75 +245,32 @@ impl Database {
         }
     }
 
-    // SQL from the editor always gets a disposable session. Even a failed
-    // statement or SET/USE cannot change the context of a later grid edit.
-    async fn read(
-        &self,
-        sql: String,
-        limit: usize,
-        editor: Option<(bool, Option<String>)>,
-    ) -> Output<Grid> {
-        let mut out = Grid {
+    async fn read(&self, sql: String, limit: usize) -> Output<Grid> {
+        let mut result = Grid {
             sql: sql.clone(),
-            ..Default::default()
+            ..Grid::default()
         };
-        macro_rules! stream {
-            ($pool:expr, $begin:literal, $cell:ident) => {{
-                let mut conn = $pool.acquire().await.map_err(err)?;
-                if let Some((confirmed, schema)) = editor {
-                    conn.close_on_drop();
-                    if let Some(namespace) = schema.filter(|s| !s.is_empty() && self.kind() == Kind::Postgres) {
-                        sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), false)")
-                            .bind(namespace).execute(&mut *conn).await.map_err(err)?;
+        macro_rules! collect {
+            ($pool:expr,$cell:ident) => {{
+                let mut rows = sqlx::raw_sql(AssertSqlSafe(sql)).fetch($pool);
+                while let Some(row) = rows.try_next().await.map_err(err)? {
+                    if result.rows.len() >= limit {
+                        result.truncated = true;
+                        break;
                     }
-                    if !confirmed {
-                        sqlx::query($begin).execute(&mut *conn).await.map_err(err)?;
-                    }
-                }
-                let mut results = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut *conn);
-                let mut next = true;
-                while let Some(item) = results.try_next().await.map_err(err)? {
-                    match item {
-                        Either::Left(done) => {
-                            if next {
-                                out.affected += done.rows_affected();
-                            }
-                            next = true;
-                        }
-                        Either::Right(row) => {
-                            if next {
-                                out.columns = row
-                                    .columns()
-                                    .iter()
-                                    .map(|c| Column {
-                                        name: c.name().to_owned(),
-                                        ty: c.type_info().name().to_owned(),
-                                        ..Default::default()
-                                    })
-                                    .collect();
-                                out.rows.clear();
-                                out.truncated = false;
-                                next = false;
-                            }
-                            if out.rows.len() >= limit {
-                                out.truncated = true;
-                                continue;
-                            }
-                            let mut values = Vec::with_capacity(row.len());
-                            for i in 0..row.len() {
-                                values.push($cell(&row, i)?);
-                            }
-                            out.rows.push(values);
-                        }
-                    }
+                    result.rows.push(
+                        (0..row.len())
+                            .map(|i| $cell(&row, i))
+                            .collect::<Output<_>>()?,
+                    );
                 }
             }};
         }
         match self {
-            Self::My(p) => stream!(p, "START TRANSACTION READ ONLY", mysql_cell),
-            Self::Pg(p) => stream!(p, "BEGIN READ ONLY", pg_cell),
+            Self::My(p) => collect!(p, mysql_cell),
+            Self::Pg(p) => collect!(p, pg_cell),
         }
-        Ok(out)
+        Ok(result)
     }
 
     async fn columns(&self, table: &Table, with_comments: bool) -> Output<ObjectColumns> {
@@ -307,7 +306,7 @@ impl Database {
                  LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=t.oid AND d.adnum=a.attnum
                  WHERE a.attnum>0 AND NOT a.attisdropped AND n.nspname={schema} AND t.relname={name} ORDER BY a.attnum")
         };
-        let result = self.read(sql, 4096, None).await?;
+        let result = self.read(sql, 4096).await?;
         let comment = result
             .rows
             .first()
@@ -456,23 +455,13 @@ impl Database {
                     WHERE {column}={value} ORDER BY table_name"
                 )
             }
-            Request::Columns { table } => {
-                return Ok(json!(self.columns(&table, false).await?.cols))
-            }
+            Request::Columns { table } => return Ok(json!(self.columns(&table, true).await?.cols)),
             Request::LineageMetadata { table } => {
                 return Ok(json!(self.lineage_metadata(&table).await?))
             }
-            Request::Query {
-                sql,
-                confirmed,
-                schema,
-            } => {
-                if sql.trim().is_empty() {
-                    return Err("请输入 SQL".into());
-                }
-                let grid = self.read(sql, 1000, Some((confirmed, schema))).await?;
-                return Ok(json!(grid));
-            }
+            Request::Query(_) | Request::Transaction { .. } => return Err("请使用查询会话".into()),
+            Request::Catalog { schema } => return self.catalog(&schema).await,
+            Request::Ddl { table } => return self.ddl(&table).await,
             Request::Page {
                 table,
                 page,
@@ -521,12 +510,12 @@ impl Database {
                 let n = size.clamp(1, 1000);
                 let offset = u64::from(page.saturating_sub(1)) * u64::from(n);
                 sql += &format!(" LIMIT {} OFFSET {offset}", n + 1);
-                let mut data = self.read(sql, n as usize, None).await?;
+                let mut data = self.read(sql, n as usize).await?;
                 data.columns = cols;
                 data.reason = reason;
                 return Ok(json!(data));
             }
-            Request::Commit { table, changes } => {
+            Request::Commit { table, changes, .. } => {
                 let ObjectColumns { cols, reason, .. } = self.columns(&table, false).await?;
                 if !reason.is_empty() {
                     return Err(reason);
@@ -539,7 +528,7 @@ impl Database {
                 return Ok(Value::Null);
             }
         };
-        let rows = self.read(list, 50_000, None).await?;
+        let rows = self.read(list, 50_000).await?;
         if rows.truncated {
             return Err("对象超过 50000 个，无法完整加载".into());
         }

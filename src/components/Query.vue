@@ -16,13 +16,31 @@ import {
   closeBrackets,
   closeBracketsKeymap,
   autocompletion,
+  type CompletionContext,
+  type CompletionSource,
   completionKeymap,
 } from '@codemirror/autocomplete'
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
 import { sqlTheme } from '../sqlTheme'
-import { sql, MySQL, PostgreSQL, SQLite } from '@codemirror/lang-sql'
+import {
+  sql,
+  MySQL,
+  PostgreSQL,
+  SQLite,
+  schemaCompletionSource,
+  type SQLNamespace,
+} from '@codemirror/lang-sql'
 import {
   Play,
+  Square,
+  FolderOpen,
+  FileDown,
+  Workflow,
+  ListChecks,
+  PlayCircle,
+  Check,
+  Undo2,
+  GitBranch,
   Save,
   AlignLeft,
   ChevronDown,
@@ -49,8 +67,17 @@ import {
   resize,
   copy,
   inspectLineage,
+  defaultDatabase,
+  setDefaultTarget,
+  refreshTables,
+  openScript,
+  recover,
 } from '../work'
-import { message, run } from '../api'
+import { message, run, cancelQuery, saveText } from '../api'
+import { hasProduction, isProduction } from '../connections'
+import { catalog, completionSchema } from '../catalog'
+import ExecutionPlan from './ExecutionPlan.vue'
+import ExportGrid from './ExportGrid.vue'
 import { demoId, type Grid, type Tab } from '../types'
 import DataGrid from './DataGrid.vue'
 import Engine from './Engine.vue'
@@ -62,8 +89,17 @@ const editor = ref<HTMLDivElement>(),
   wrap = ref<HTMLElement>(),
   height = ref(49),
   resultOpen = ref(true)
-const result = ref<Grid>(),
-  ms = ref(0),
+const results = ref<Grid[]>([]),
+  selected = ref(0),
+  plan = ref(false),
+  showPlan = ref(false),
+  task = ref(''),
+  stopping = ref(false)
+const omitted = ref(0)
+const result = computed(() => results.value[selected.value])
+const runningTx = computed(() => !!t.transaction)
+const locked = computed(() => runningTx.value || t.busy)
+const ms = ref(0),
   error = ref(''),
   saving = ref(false),
   fileName = ref('')
@@ -74,14 +110,14 @@ const dialect = computed(() =>
 )
 const schemas = ref<string[]>([])
 watch(
-  () => [t.id, t.db, w.revision],
+  () => [t.id, t.db, w.revision, w.online.has(t.id)],
   async (_, __, onCleanup) => {
     let stale = false
     onCleanup(() => {
       stale = true
     })
     schemas.value = []
-    if (profile.value?.kind !== 'postgres' || !t.db) return
+    if (profile.value?.kind !== 'postgres' || !t.db || !w.online.has(t.id)) return
     try {
       const list = await run<string[][]>(t.id, t.db, { action: 'schemas' })
       if (!stale) schemas.value = list.map((row) => row[0])
@@ -94,7 +130,7 @@ watch(
 function switchSchema(e: Event) {
   t.schema = (e.target as HTMLSelectElement).value
   choose(t.id, t.db, t.schema)
-  result.value = undefined
+  resetResult()
   error.value = ''
 }
 let cm: EditorView
@@ -110,6 +146,132 @@ function analyzeSelection() {
   const sel = cm.state.selection.main
   void inspectLineage(t, sel.empty ? t.sql : cm.state.sliceDoc(sel.from, sel.to))
 }
+function selectResult(i: number, asPlan = false) {
+  selected.value = i
+  showPlan.value = asPlan
+  resultOpen.value = true
+}
+function resetResult() {
+  omitted.value = 0
+  results.value = []
+  selected.value = 0
+  plan.value = showPlan.value = false
+}
+watch(() => t.resultVersion, resetResult)
+const production = computed(() => isProduction(profile.value, t.db))
+function language() {
+  const current = dialect.value
+  const p = profile.value
+  const db = t.db,
+    revision = w.revision,
+    schema = t.id === demoId ? 'main' : p?.kind === 'mysql' ? db : t.schema || ''
+  let previous = '',
+    source: CompletionSource | undefined
+  const metadata = async (context: CompletionContext) => {
+    if (!p || !w.online.has(p.id) || (!db && p.kind === 'mysql') || w.module !== 'database') return null
+    // Only load another PG namespace after a qualified reference, never
+    // fetch the columns of every schema as a side effect of opening a tab.
+    const text = context.state.doc.toString()
+    const prefixes = new Set(Array.from(text.matchAll(/(?:^|[^\w])"?([\w$]+)"?\s*\./gu), (m) => m[1]))
+    const other = schemas.value.filter((s) => s !== schema && prefixes.has(s)).slice(0, 4)
+    const refs = Array.from(
+      text.matchAll(/\b(?:from|join)\s+(?:(?:["`]?[\w$]+["`]?)\.)?["`]?([\w$]+)["`]?/gi),
+      (m) => m[1],
+    )
+    const defaultTable = refs.length === 1 ? refs[0] : undefined
+    const key = JSON.stringify([other, defaultTable, schemas.value])
+    try {
+      if (!source || previous !== key) {
+        const [base, ...extra] = await Promise.all([schema, ...other].map((name) => catalog(p, db, name)))
+        if (
+          context.aborted ||
+          t.id !== p.id ||
+          db !== t.db ||
+          revision !== w.revision ||
+          !w.online.has(p.id)
+        )
+          return null
+        const namespace: Record<string, SQLNamespace> = { ...completionSchema(base, schema).schema }
+        other.forEach((name, i) => Object.assign(namespace, completionSchema(extra[i], name).schema))
+        source = schemaCompletionSource({
+          dialect: current,
+          schema: namespace,
+          defaultSchema: schema || undefined,
+          defaultTable,
+          schemas: schemas.value.map((label) => ({ label, type: 'namespace' })),
+        })
+        previous = key
+      }
+      return source(context)
+    } catch {
+      return null
+    }
+  }
+  return [
+    sql({ dialect: current, upperCaseKeywords: true }),
+    current.language.data.of({ autocomplete: metadata }),
+  ]
+}
+watch(
+  () => [t.id, t.db, t.schema, w.revision, w.online.has(t.id)],
+  () => {
+    if (cm) cm.dispatch({ effects: lang.reconfigure(language()) })
+  },
+)
+async function saveScript() {
+  if (!t.sql.trim()) return notify('请先输入 SQL')
+  const content = t.sql
+  try {
+    const name = t.title.replace(/\.sql$/i, '') + '.sql'
+    if (await saveText(name, content)) {
+      t.title = name
+      t.file = true
+      t.dirty = t.sql !== content
+      notify('SQL 文件已保存')
+    }
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
+async function transact(op: 'begin' | 'commit' | 'rollback') {
+  if (t.busy || !w.online.has(t.id)) return
+  const target = label(t.id, t.db, t.schema)
+  if (
+    op !== 'begin' &&
+    !(await ask(
+      (op === 'commit' ? '提交' : '回滚') + '当前事务？',
+      target + ' · 仅作用于当前查询页。',
+      op === 'commit' ? '确认提交' : '确认回滚',
+      undefined,
+      true,
+    ))
+  )
+    return
+  t.busy = true
+  const token = t.transaction || uid()
+  try {
+    await run(t.id, t.db, { action: 'transaction', op, token, schema: t.schema })
+    t.transaction = op === 'begin' ? token : undefined
+    if (op === 'commit') refreshTables(t.id, t.db)
+    notify(op === 'begin' ? '已开启手动事务' : op === 'commit' ? '事务已提交' : '事务已回滚')
+  } catch (e) {
+    t.transaction = undefined
+    notify(message(e), true)
+  } finally {
+    t.busy = false
+  }
+}
+async function stopQuery() {
+  if (!task.value || stopping.value) return
+  stopping.value = true
+  try {
+    await cancelQuery(t.id, task.value)
+  } catch (e) {
+    notify(message(e), true)
+  } finally {
+    stopping.value = false
+  }
+}
 function needsConfirmation(text: string) {
   // Only a single ordinary read can run without a prompt. The backend also
   // executes unconfirmed editor reads in a read-only transaction.
@@ -119,18 +281,45 @@ function needsConfirmation(text: string) {
     text,
   )
 }
-async function execute() {
+async function execute(mode: 'current' | 'all' | 'plan' = 'current') {
   if (t.busy) return
-  const text = currentSql()
+  let text = mode === 'all' ? t.sql.trim() : currentSql()
   if (!text) return notify('请先输入 SQL')
   if (!w.online.has(t.id)) return notify('请先连接并选择目标数据库', true)
-  const confirmed = needsConfirmation(text)
+  const src = text.replace(/;\s*$/, '').trim()
+  if (mode === 'plan') {
+    if (
+      !/^(select|with)\b/i.test(src) ||
+      src.includes(';') ||
+      /\b(insert|update|delete|into|merge|call|create|drop|set_config|nextval)\b|\/\*!/i.test(src)
+    )
+      return notify('执行计划仅支持单条只读 SELECT 或 WITH 查询', true)
+    text =
+      (t.id === demoId
+        ? 'EXPLAIN QUERY PLAN '
+        : profile.value?.kind === 'mysql'
+          ? 'EXPLAIN FORMAT=JSON '
+          : 'EXPLAIN (FORMAT JSON) ') + src
+  }
+  const confirmed = mode !== 'plan' && needsConfirmation(text)
+  const protectedTarget = hasProduction(profile.value)
+  if (
+    profile.value?.readOnly &&
+    /^\s*(insert|update|delete|drop|truncate|alter|create|replace|merge|call|copy|grant|revoke|set)\b/i.test(
+      text,
+    )
+  )
+    return notify('只读连接禁止写入', true)
   if (
     confirmed &&
     !(await ask(
-      '确认执行 SQL？',
-      '目标为 ' + label(t.id, t.db, t.schema) + '。此操作可能更改数据或表结构。',
-      '确认执行',
+      protectedTarget ? '确认生产环境操作？' : '确认执行 SQL？',
+      '目标为 ' +
+        label(t.id, t.db, t.schema) +
+        '。' +
+        (protectedTarget ? '此连接包含生产数据库，请逐项核对写入目标。' : '此操作可能更改数据或表结构。') +
+        (t.transaction ? ' 变更将保留在当前事务中。' : ''),
+      protectedTarget ? '确认生产操作' : '确认执行',
       text,
       true,
     ))
@@ -139,19 +328,42 @@ async function execute() {
   t.busy = true
   error.value = ''
   resultOpen.value = true
+  task.value = uid()
   const start = performance.now()
   try {
-    result.value = await run<Grid>(t.id, t.db, { action: 'query', sql: text, confirmed, schema: t.schema })
-    if (confirmed) {
-      for (const other of w.tabs)
-        if (other.table && other.id === t.id && other.db === t.db && !other.dirty) other.refresh++
+    const data = await run<Grid | { sets: Grid[]; omitted?: number }>(t.id, t.db, {
+      action: 'query',
+      sql: text,
+      confirmed,
+      schema: t.schema,
+      task: task.value,
+      transaction: t.transaction,
+      production: protectedTarget && confirmed,
+    })
+    omitted.value = 'sets' in data ? (data.omitted ?? 0) : 0
+    const sets = 'sets' in data ? data.sets : [data]
+    results.value = sets.map((g) => ({ ...g, sql: g.sql || text }))
+    plan.value = showPlan.value = mode === 'plan'
+    selected.value = 0
+    if (confirmed && !t.transaction) {
+      refreshTables(t.id, t.db)
       if (/\b(create|alter|drop|rename)\b/i.test(text)) w.revision++
     }
   } catch (e) {
     error.value = message(e)
-    result.value = undefined
+    if (t.transaction) {
+      try {
+        await run(t.id, t.db, { action: 'transaction', op: 'rollback', token: t.transaction })
+      } catch {
+        /* The backend retires failed sessions. */
+      }
+      t.transaction = undefined
+      error.value += '\n已退出手动事务，未提交变更不会自动重试。'
+    }
+    resetResult()
   } finally {
     t.busy = false
+    task.value = ''
     ms.value = Math.round(performance.now() - start)
     w.history.unshift({
       key: uid(),
@@ -160,11 +372,12 @@ async function execute() {
       db: t.db,
       schema: t.schema,
       sql: text,
+      date: new Date().toLocaleDateString('sv-SE'),
       time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       ms: ms.value,
       error: error.value,
     })
-    if (w.history.length > 100) w.history.pop()
+    if (w.history.length > 500) w.history.length = 500
   }
 }
 function save() {
@@ -200,20 +413,18 @@ function split(e: PointerEvent) {
 }
 function switchConnection(e: Event) {
   t.id = (e.target as HTMLSelectElement).value
-  t.db =
-    profile.value?.database ||
-    (profile.value?.kind === 'postgres' ? 'postgres' : (w.databases[t.id]?.[0] ?? ''))
-  t.schema = ''
+  t.db = defaultDatabase(profile.value)
+  t.schema = profile.value?.schema ?? ''
   choose(t.id, t.db)
-  cm.dispatch({ effects: lang.reconfigure(sql({ dialect: dialect.value, upperCaseKeywords: true })) })
-  result.value = undefined
+
+  resetResult()
   error.value = ''
 }
 function switchDb(e: Event) {
   t.db = (e.target as HTMLSelectElement).value
   t.schema = ''
   choose(t.id, t.db)
-  result.value = undefined
+  resetResult()
   error.value = ''
 }
 defineExpose({ execute, save })
@@ -235,10 +446,24 @@ onMounted(() => {
         highlightActiveLineGutter(),
         highlightSelectionMatches(),
         autocompletion(),
-        lang.of(sql({ dialect: dialect.value, upperCaseKeywords: true })),
+        lang.of(language()),
         syntaxHighlighting(sqlTheme),
         Prec.highest(
           keymap.of([
+            {
+              key: 'Mod-Shift-s',
+              run: () => {
+                void saveScript()
+                return true
+              },
+            },
+            {
+              key: 'Mod-Shift-Enter',
+              run: () => {
+                void execute('all')
+                return true
+              },
+            },
             {
               key: 'Mod-Enter',
               run: () => {
@@ -249,7 +474,8 @@ onMounted(() => {
             {
               key: 'Mod-s',
               run: () => {
-                save()
+                if (t.file) void saveScript()
+                else save()
                 return true
               },
             },
@@ -285,17 +511,40 @@ watch(
   },
   { flush: 'post' },
 )
-onBeforeUnmount(() => cm?.destroy())
+onBeforeUnmount(() => {
+  cm?.destroy()
+})
 </script>
 <template>
-  <section ref="wrap" class="query">
+  <section
+    ref="wrap"
+    class="query"
+    :class="{ production }"
+    :data-env="production ? '生产环境 · ' + profile?.name : ''"
+  >
     <div class="bar editor-tools">
-      <button title="运行选中内容或当前语句 (⌘↵)" class="icon play" :disabled="t.busy" @click="execute">
-        <LoaderCircle v-if="t.busy" class="spin" />
-        <Play v-else />
+      <button v-if="task" class="icon stop" title="停止执行" :disabled="stopping" @click="stopQuery">
+        <Square />
+      </button>
+      <button
+        v-else
+        title="运行选中内容或当前语句 (⌘↵)"
+        class="icon play"
+        :disabled="t.busy"
+        @click="execute()"
+      >
+        <Play />
+      </button>
+      <button title="执行全部 SQL" class="icon green" :disabled="t.busy" @click="execute('all')">
+        <PlayCircle />
+      </button>
+      <button title="查看执行计划" class="icon violet" :disabled="t.busy" @click="execute('plan')">
+        <Workflow />
       </button>
       <button title="格式化 SQL" class="icon amber" @click="format"><AlignLeft /></button>
       <button title="收藏到 SQL 库 (⌘S)" class="icon blue" @click="save"><Save /></button>
+      <button class="icon blue" title="打开 SQL 文件" @click="openScript"><FolderOpen /></button>
+      <button class="icon cyan" title="另存为 SQL 文件" @click="saveScript"><FileDown /></button>
       <button title="打开 SQL 库" class="icon cyan" @click="w.panel = 'library'"><BookMarked /></button>
       <button
         class="icon violet"
@@ -305,7 +554,27 @@ onBeforeUnmount(() => cm?.destroy())
       >
         <Network />
       </button>
+      <button
+        v-if="!t.transaction"
+        title="开启手动事务"
+        class="icon"
+        :disabled="!w.online.has(t.id) || t.busy"
+        @click="transact('begin')"
+      >
+        <GitBranch />
+      </button>
+      <template v-else>
+        <button title="提交事务" class="icon green" :disabled="t.busy" @click="transact('commit')">
+          <Check />
+        </button>
+        <button title="回滚事务" class="icon amber" :disabled="t.busy" @click="transact('rollback')">
+          <Undo2 />
+        </button>
+      </template>
       <span class="grow" />
+      <span class="env-tag" v-if="production">生产</span>
+      <span class="tag sub" v-if="profile?.readOnly">只读</span>
+      <button v-if="profile && !w.online.has(t.id)" class="link" @click="recover(profile)">连接</button>
       <div class="picker">
         <Engine v-if="profile" :kind="t.id === demoId ? demoId : profile.kind" />
         <span class="name">{{ profile?.name || '选择连接' }}</span>
@@ -314,28 +583,44 @@ onBeforeUnmount(() => cm?.destroy())
           v-if="online.length"
           aria-label="选择连接"
           :value="t.id"
-          :disabled="t.busy"
+          :disabled="locked"
           @change="switchConnection"
         >
           <option disabled value="">选择连接</option>
+          <option v-if="profile && !w.online.has(t.id)" :value="t.id">{{ profile.name }}</option>
           <option v-for="p in online" :key="p.id" :value="p.id">{{ p.name }}</option>
         </select>
-        <button v-else class="overlay" aria-label="新建连接" @click="w.connection = {}" />
+        <button v-else-if="!profile" class="overlay" aria-label="新建连接" @click="w.connection = {}" />
       </div>
       <div class="picker sub" v-if="t.id">
         <Database />
         <span class="name">{{ t.db || '选择数据库' }}</span>
         <ChevronDown />
-        <select aria-label="选择数据库" :value="t.db" :disabled="t.busy" @change="switchDb">
+        <select aria-label="选择数据库" :value="t.db" :disabled="locked" @change="switchDb">
           <option v-if="!t.db" value="">选择数据库</option>
           <option v-for="db in w.databases[t.id]" :key="db">{{ db }}</option>
         </select>
       </div>
+      <button
+        v-if="
+          profile &&
+          t.id !== demoId &&
+          w.online.has(t.id) &&
+          t.db &&
+          (t.db !== profile.database || (t.schema ?? '') !== (profile.schema ?? ''))
+        "
+        :disabled="locked"
+        class="sub set-default"
+        title="设为默认数据库和模式"
+        @click="setDefaultTarget(profile, t.db, t.schema)"
+      >
+        设为默认
+      </button>
       <div class="picker sub" v-if="profile?.kind === 'postgres'">
         <Layers />
         <span class="name">{{ t.schema || '默认模式' }}</span>
         <ChevronDown />
-        <select aria-label="选择模式" :value="t.schema || ''" :disabled="t.busy" @change="switchSchema">
+        <select aria-label="选择模式" :value="t.schema || ''" :disabled="locked" @change="switchSchema">
           <option value="">默认模式</option>
           <option v-for="item in schemas" :key="item">{{ item }}</option>
         </select>
@@ -344,10 +629,32 @@ onBeforeUnmount(() => cm?.destroy())
     <div ref="editor" class="editor" :style="resultOpen ? { height: height + '%' } : { flex: '1' }" />
     <div class="bar result-bar">
       <i class="handle y" v-if="resultOpen" @pointerdown="split" />
-      <span class="sub">数据表</span>
+      <span class="sub">{{ t.transaction ? '手动事务' : '数据表' }}</span>
       <i class="divider" />
-      <strong>执行结果</strong>
+      <span v-if="omitted" class="amber" title="仅保留前 512 组执行结果">另有 {{ omitted }} 组未显示</span>
+      <div class="result-tabs">
+        <strong v-if="!results.length">执行结果</strong>
+        <button
+          v-for="(g, i) of results"
+          :key="i"
+          :class="{ current: selected === i && !showPlan }"
+          :title="g.columns.length ? g.rows.length + ' 行' : g.affected + ' 行受影响'"
+          @click="selectResult(i)"
+        >
+          结果 {{ i + 1 }}
+          <small v-if="results.length > 1">{{ g.columns.length ? g.rows.length : g.affected }}</small>
+        </button>
+      </div>
+      <button v-if="plan" :class="{ current: showPlan }" @click="selectResult(0, true)">
+        <Workflow />
+        执行计划
+      </button>
+      <button v-if="results.length > 1" title="执行摘要" @click="selectResult(-1)">
+        <ListChecks />
+        摘要
+      </button>
       <span class="grow" />
+      <ExportGrid v-if="result?.columns.length" :grid="result" :name="t.title" />
       <button
         v-if="result?.rows.length"
         title="复制结果"
@@ -380,7 +687,28 @@ onBeforeUnmount(() => cm?.destroy())
         </p>
         <pre>{{ error }}</pre>
       </div>
-      <DataGrid v-else-if="result" :tab="t" :result="result" :query-ms="ms" />
+      <ExecutionPlan v-else-if="showPlan && result" :grid="result" />
+      <div v-else-if="selected === -1" class="summary">
+        <table class="info">
+          <thead>
+            <tr>
+              <th>语句</th>
+              <th>类型</th>
+              <th>返回行</th>
+              <th>影响行</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(g, i) of results" :key="i" @click="selected = i">
+              <td>#{{ i + 1 }}</td>
+              <td>{{ g.columns.length ? '查询结果' : '执行完成' }}</td>
+              <td>{{ g.rows.length }}{{ g.truncated ? '+' : '' }}</td>
+              <td>{{ g.affected }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <DataGrid v-else-if="result" :key="selected" :tab="t" :result="result" :query-ms="ms" />
       <div v-else class="center sub">
         <SquareTerminal />
         按 ⌘↵ 执行选中内容或当前语句

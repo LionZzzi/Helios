@@ -59,7 +59,7 @@ const annotations: Record<string, DemoComment> = {
   categories: ['商品分类', { id: '分类编号', name: '分类名称' }],
 }
 
-const dbReady = init({ locateFile: () => wasmUrl }).then((SQL) => {
+let dbReady = init({ locateFile: () => wasmUrl }).then((SQL) => {
   const db = new SQL.Database()
   db.run(`
     PRAGMA foreign_keys=ON;
@@ -236,31 +236,83 @@ function apply(db: Database, table: string, changes: Change[]) {
     throw e
   }
 }
-function query(db: Database, sql: string, confirmed: boolean): Grid {
-  const result: Grid = { columns: [], rows: [], affected: 0, truncated: false, sql, reason: '查询结果只读' }
+function query(db: Database, sql: string, confirmed: boolean) {
+  const sets: Grid[] = []
   if (!confirmed) db.run('PRAGMA query_only=ON')
   try {
     for (const statement of db.iterateStatements(sql)) {
       const fields = statement.getColumnNames()
-      if (fields.length) {
-        result.columns = fields.map((name) => ({ name, ty: '' }))
-        result.rows = []
-        result.truncated = false
+      const result: Grid = {
+        columns: fields.map((name) => ({ name, ty: '' })),
+        rows: [],
+        truncated: false,
+        affected: 0,
+        sql: '',
+        reason: '查询结果只读',
       }
       while (statement.step()) {
         if (result.rows.length < 1000) result.rows.push(statement.get().map(cell))
         else result.truncated = true
       }
-      if (!fields.length) result.affected += db.getRowsModified()
+      if (!fields.length) result.affected = db.getRowsModified()
+      sets.push(result)
     }
   } finally {
     if (!confirmed) db.run('PRAGMA query_only=OFF')
   }
-  return result
+  if (!sets.length) throw Error('未找到可执行的 SQL')
+  return { sets }
+}
+const txs = new Map<string, { db: Database; version: number }>()
+let version = 0
+async function clone(bytes: Uint8Array) {
+  const SQL = await init({ locateFile: () => wasmUrl })
+  const db = new SQL.Database(bytes)
+  db.run('PRAGMA foreign_keys=ON')
+  return db
+}
+function snapshot(db: Database) {
+  const bytes = db.export()
+  db.run('PRAGMA foreign_keys=ON')
+  return bytes
 }
 async function handle(r: Request) {
   const db = await dbReady
   switch (r.action) {
+    case 'transaction': {
+      if (r.op === 'begin') {
+        txs.set(r.token, { db: await clone(snapshot(db)), version })
+        return
+      }
+      const tx = txs.get(r.token)
+      if (!tx) throw Error('事务已结束')
+      txs.delete(r.token)
+      if (r.op === 'rollback' || tx.version !== version) {
+        tx.db.close()
+        if (r.op === 'commit') throw Error('演示库数据已有变化，事务已回滚')
+      } else {
+        version++
+        dbReady = Promise.resolve(tx.db)
+        db.close()
+      }
+      return
+    }
+    case 'catalog':
+      return (
+        db.exec(
+          "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'",
+        )[0]?.values ?? []
+      ).flatMap(([s]) => {
+        const { columns, comment } = lineageMetadata(db, { schema: 'main', name: String(s) })
+        return columns.map((c) => [s, c.name, c.ty, c.comment, comment])
+      })
+    case 'ddl':
+      return (
+        db.exec("SELECT sql FROM sqlite_master WHERE name=? AND type IN ('table','view')", [
+          r.table.name,
+        ])[0]?.values[0]?.[0] + ';'
+      )
+
     case 'databases':
       return [[demoName]]
     case 'schemas':
@@ -272,21 +324,48 @@ async function handle(r: Request) {
         )[0]?.values ?? []
       )
     case 'columns':
-      return schema(db, r.table.name)
+      return lineageMetadata(db, r.table).columns
     case 'lineageMetadata':
       return lineageMetadata(db, r.table)
     case 'page':
       return page(db, r)
     case 'query':
+      if (r.transaction) {
+        const tx = txs.get(r.transaction)
+        if (!tx) throw Error('事务已结束')
+        try {
+          if (/(?:^|;)\s*(?:BEGIN|END|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(r.sql))
+            throw Error('请使用工具栏提交或回滚')
+          return query(tx.db, r.sql, r.confirmed)
+        } catch (e) {
+          tx.db.close()
+          txs.delete(r.transaction)
+          throw e
+        }
+      }
+      if (r.confirmed) version++
       return query(db, r.sql, r.confirmed)
     case 'commit':
+      version++
       return apply(db, r.table.name, r.changes)
   }
 }
-self.onmessage = async ({ data: { key, request } }) => {
-  try {
-    self.postMessage({ key, value: await handle(request) })
-  } catch (e) {
-    self.postMessage({ key, error: e instanceof Error ? e.message : String(e) })
-  }
+let queue = Promise.resolve()
+self.onmessage = ({ data: { key, request, restore } }) => {
+  queue = queue.then(async () => {
+    try {
+      if (restore) {
+        ;(await dbReady).close()
+        dbReady = clone(restore)
+      }
+      const value = await handle(request)
+      const changed =
+        request.action === 'commit' ||
+        (request.action === 'transaction' && request.op === 'commit') ||
+        (request.action === 'query' && request.confirmed && !request.transaction)
+      self.postMessage({ key, value, backup: changed ? snapshot(await dbReady) : undefined })
+    } catch (e) {
+      self.postMessage({ key, error: e instanceof Error ? e.message : String(e) })
+    }
+  })
 }

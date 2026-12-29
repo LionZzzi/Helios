@@ -2,7 +2,7 @@
 .strip,
 .tab {
   display: flex;
-  height: 37px;
+  height: 34px;
   flex: none;
 }
 .tabs {
@@ -119,7 +119,7 @@
   overflow: hidden;
 }
 .editor .cm-editor {
-  font: 16px/1.5 var(--mono);
+  font: 15px/1.48 var(--mono);
   height: 100%;
   background: var(--surface);
   color: var(--fg);
@@ -191,7 +191,7 @@
 .query .result-bar {
   position: relative;
   padding-inline: 14px 7px;
-  height: 39px;
+  height: 36px;
   border-top: 1px solid var(--line);
   gap: 10px;
   color: var(--sub);
@@ -321,7 +321,7 @@ table {
 }
 .data td,
 .data th {
-  height: 27px;
+  height: 25px;
   position: relative;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -560,4 +560,123 @@ table {
   .query .picker > svg:first-child {
     display: none;
   }
+}
+
+.editor-tools {
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 2px;
+  padding-inline: 8px;
+}
+.editor-tools button.icon {
+  width: 24px;
+}
+.editor-tools .icon svg {
+  width: 15px;
+  height: 15px;
+}
+.editor-tools .stop {
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+  color: var(--red);
+}
+.editor-tools .stop svg {
+  fill: currentColor;
+  width: 12px;
+  height: 12px;
+}
+.editor-tools .picker {
+  min-width: 70px;
+}
+.query .result-bar {
+  gap: 5px;
+  font-weight: 500;
+  padding-inline: 10px;
+}
+.result-tabs {
+  display: flex;
+  align-items: center;
+  overflow: auto;
+  scrollbar-width: none;
+  min-width: 52px;
+  gap: 3px;
+  flex-shrink: 1;
+}
+.result-bar button {
+  height: 24px;
+  padding-inline: 6px;
+  gap: 4px;
+  font-size: 11.5px;
+  flex: none;
+}
+.result-bar button.current {
+  background: var(--primary);
+  color: var(--contrast);
+  font-weight: 600;
+}
+.result-bar button small {
+  font-size: 10px;
+  opacity: 0.78;
+}
+.summary {
+  overflow: auto;
+  flex: 1;
+}
+.summary tbody tr:hover {
+  cursor: pointer;
+  background: var(--hover);
+}
+@container (max-width: 720px) {
+  .query .editor-tools {
+    display: flex;
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: 3px;
+  }
+  .editor-tools > .grow {
+    flex: 1 0 100%;
+    height: 0;
+  }
+  .query .editor-tools .picker {
+    max-width: none;
+    flex: 1;
+  }
+  .result-bar .sub,
+  .result-bar i.divider,
+  .result-bar .export-label {
+    display: none;
+  }
+  .query .result-bar {
+    padding-inline: 4px;
+    gap: 1px;
+  }
+}
+@container (max-width: 490px) {
+  .query .result-bar button {
+    padding-inline: 4px;
+  }
+  .result-bar button svg {
+    width: 12px;
+  }
+  .grid-head .export-label {
+    display: none;
+  }
+}
+
+.editor-tools .set-default {
+  font-size: 11px;
+  padding-inline: 4px;
+}
+.editor-tools > .picker .name {
+  min-width: 0;
+}
+@container (max-width:850px) {
+  .editor-tools > .set-default {
+    display: none;
+  }
+}
+.query .result-tabs {
+  overscroll-behavior-inline: contain;
+}
+.query .result-tabs button:focus-visible {
+  outline-offset: -1px;
 }

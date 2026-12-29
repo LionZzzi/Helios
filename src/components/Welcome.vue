@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import {
   Database,
   ShieldCheck,
@@ -17,9 +17,7 @@ import { w, open, sample, newQuery, quickQuery, openSnippet, profileFor } from '
 import { demoId, type Snippet } from '../types'
 import { displayName, subtitle } from '../profileDisplay'
 import Engine from './Engine.vue'
-import ImportConnections from './ImportConnections.vue'
 
-const importing = ref(false)
 const stats = computed(() => [
   { icon: Database, label: '连接', value: w.profiles.length },
   { icon: ShieldCheck, label: '已连接', value: w.profiles.filter((p) => w.online.has(p.id)).length },
@@ -95,7 +93,7 @@ function source(item: Snippet) {
               <History />
               历史
             </button>
-            <button @click="importing = true">
+            <button @click="w.importing = true">
               <Download />
               导入连接
             </button>
@@ -144,7 +142,6 @@ function source(item: Snippet) {
         <button title="打开 SQL 库 (⌘⇧L)" @click="w.panel = 'library'">SQL 库</button>
       </div>
     </div>
-    <ImportConnections v-if="importing" @close="importing = false" />
   </section>
 </template>
 

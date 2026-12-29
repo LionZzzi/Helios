@@ -9,6 +9,12 @@ const SERVICE: &str = "app.helios.database";
 // Bind a keychain entry to an endpoint. Editing the host must never send the old
 // secret to a different server, including after a TLS downgrade.
 fn account(p: &Profile) -> String {
+    if p.ssh.is_some() || (p.tls && (!p.ca.is_empty() || !p.cert.is_empty())) {
+        return serde_json::to_string(&(
+            &p.id, p.kind, &p.host, p.port, &p.user, p.tls, &p.ssh, &p.ca, &p.cert, &p.key,
+        ))
+        .unwrap();
+    }
     serde_json::to_string(&(&p.id, p.kind, &p.host, p.port, &p.user, p.tls)).unwrap()
 }
 

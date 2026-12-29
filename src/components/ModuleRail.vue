@@ -82,7 +82,7 @@ watch(
   flex-direction: column;
   gap: 4px;
   padding: 8px 0;
-  border-radius: 9px;
+  border-radius: 8px;
   font-size: 11px;
   line-height: 14px;
   font-weight: 500;
@@ -91,8 +91,8 @@ watch(
   padding-block: 11px;
 }
 .module svg {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
 }
 .module[aria-current] {
   color: color-mix(in srgb, var(--blue) 86%, var(--fg));

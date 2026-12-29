@@ -163,7 +163,9 @@ export function fieldGraph(nodes: DiagramNode[]) {
       return ''
     return field.expression
   }
-  return { rows, links, find, up, down, label: (row: FieldRow) => labels.get(row)!, expression }
+  const label = (row: FieldRow) => labels.get(row)!
+  const columnLabel = (row: FieldRow) => label(row).slice(objectName(byId.get(row.nodeId)!).length + 1)
+  return { rows, links, find, up, down, label, columnLabel, expression }
 }
 
 export function traceField(graph: FieldGraph, start: FieldRow) {

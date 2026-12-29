@@ -1,5 +1,18 @@
 import { computed, reactive, shallowRef, watch } from 'vue'
-import { connect, disconnect, run, saveSecret, message } from './api'
+import {
+  connect,
+  disconnect,
+  run,
+  saveSecret,
+  message,
+  ping,
+  reconnect,
+  desktop,
+  openSql,
+  lastActivity,
+} from './api'
+import { forgetCatalog } from './catalog'
+import { groupedPaths } from './connections'
 import {
   demoId,
   demoName,
@@ -11,6 +24,7 @@ import {
   type Snippet,
   type Log,
   type Kind,
+  type ServerInfo,
 } from './types'
 
 function stored<T>(key: string, fallback: T): T {
@@ -45,7 +59,14 @@ export const w = reactive({
   profiles: stored<Profile[]>('profiles', []),
   recentIds: stored<string[]>('recentIds', []),
   library: stored<Snippet[]>('library', []),
-  history: [] as Log[],
+  history: stored<Log[]>('history', []),
+  keepHistory: stored('keepHistory', true),
+  keepDrafts: stored('keepDrafts', true),
+  groups: stored<string[]>('groups', []),
+  folded: stored<string[]>('folded', []),
+  importing: false,
+  servers: {} as Record<string, ServerInfo>,
+  lost: new Set<string>(),
   dark: stored('dark', false),
   moduleLabels: stored('moduleLabels', true),
   lineageFlow: stored<boolean | null>('lineageFlow', null),
@@ -65,7 +86,13 @@ export const w = reactive({
   busy: new Set<string>(),
   databases: {} as Record<string, string[]>,
   revision: 0,
-  connection: null as null | { profile?: Profile; login?: boolean; openQuery?: boolean },
+  connection: null as null | {
+    profile?: Profile
+    login?: boolean
+    openQuery?: boolean
+    copy?: boolean
+    group?: string
+  },
   confirm: null as null | Confirmation,
   toast: '',
   isError: false,
@@ -74,6 +101,10 @@ for (const k of [
   'profiles',
   'recentIds',
   'library',
+  'groups',
+  'folded',
+  'keepHistory',
+  'keepDrafts',
   'dark',
   'moduleLabels',
   'lineageFlow',
@@ -92,6 +123,98 @@ for (const k of [
     { deep: true },
   )
 }
+const sessionTabs = stored<{ tabs: Tab[]; current: string }>('workspace', { tabs: [], current: '' })
+if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
+  w.tabs = sessionTabs.tabs
+    .filter(
+      (t) =>
+        t &&
+        typeof t.sql === 'string' &&
+        t.id !== demoId &&
+        (t.type === 'query' || (t.type === 'table' && t.table && w.profiles.some((p) => p.id === t.id))),
+    )
+    .map((t) => ({
+      key: t.key,
+      id: w.profiles.some((p) => p.id === t.id) ? t.id : '',
+      type: t.type,
+      table: t.table,
+      db: t.db,
+      schema: t.schema,
+      title: t.title,
+      sql: t.sql,
+      file: t.file,
+      dirty: t.type === 'query' && t.dirty,
+      busy: false,
+      refresh: 0,
+    }))
+  const selected = w.tabs.find((t) => t.key === sessionTabs.current) ?? w.tabs[0]
+  if (selected) {
+    w.current = selected.key
+    w.chosen = selected.id
+    w.db = selected.db
+    w.schema = selected.schema ?? ''
+  }
+}
+function persistSession() {
+  if (!w.keepDrafts) {
+    localStorage.removeItem('helios.workspace')
+    return true
+  }
+  const tabs = w.tabs
+    .filter((t) => t.id !== demoId)
+    .map(({ key, id, type, title, db, schema, sql, dirty, file, table }) => ({
+      key,
+      id,
+      type,
+      title,
+      db,
+      schema,
+      sql,
+      dirty,
+      file,
+      table,
+    }))
+  try {
+    localStorage.setItem('helios.workspace', JSON.stringify({ tabs, current: w.current }))
+    return true
+  } catch {
+    notify('本机空间不足，查询草稿未能保存，请另存为 SQL 文件', true)
+    return false
+  }
+}
+let draftTimer: number
+watch(
+  () => [w.tabs, w.current],
+  () => {
+    clearTimeout(draftTimer)
+    draftTimer = window.setTimeout(persistSession, 180)
+  },
+  { deep: true },
+)
+watch(
+  () => w.keepDrafts,
+  () => persistSession(),
+)
+window.addEventListener('pagehide', persistSession)
+export function flushDrafts() {
+  clearTimeout(draftTimer)
+  return persistSession()
+}
+watch(
+  () => [w.keepHistory, w.history],
+  () => {
+    try {
+      if (w.keepHistory) localStorage.setItem('helios.history', JSON.stringify(w.history))
+      else localStorage.removeItem('helios.history')
+    } catch {
+      notify('存储空间不足，历史记录未保存', true)
+    }
+  },
+  { deep: true },
+)
+export const allGroups = computed(() =>
+  groupedPaths([...w.groups, ...w.profiles.map((p) => p.group ?? '')]),
+)
 watch(
   () => w.dark,
   (dark) => document.documentElement.classList.toggle('dark', dark),
@@ -120,6 +243,7 @@ export function ask(title: string, detail: string, accept: string, code?: string
     }
   })
 }
+watch(() => [w.revision, ...w.online], forgetCatalog, { flush: 'sync' })
 export const profiles = computed(() => (w.online.has(demoId) ? [...w.profiles, sample] : w.profiles))
 export const active = computed(() => w.tabs.find((t) => t.key === w.current))
 export const profileFor = (id: string) => profiles.value.find((p) => p.id === id)
@@ -144,7 +268,7 @@ export const label = (id: string, db: string, schema?: string) => {
 export function choose(id: string, db?: string, schema?: string) {
   w.schema = profileFor(id)?.kind === 'postgres' ? (schema ?? '') : ''
   w.chosen = id
-  w.db = db ?? profileFor(id)?.database ?? ''
+  w.db = db ?? defaultDatabase(profileFor(id))
   if (id && id !== demoId && w.online.has(id) && w.recentIds[0] !== id) {
     w.recentIds = [id, ...w.recentIds.filter((key) => key !== id)].slice(0, 5)
   }
@@ -160,23 +284,23 @@ function add(t: Tab) {
 function tab(id: string, db: string, title: string): Tab {
   return { id, db, title, key: uid(), sql: '', type: 'query', dirty: false, busy: false, refresh: 0 }
 }
-let counter = 0
+let counter = w.tabs.reduce((last, t) => Math.max(last, Number(/^查询 (\d+)$/.exec(t.title)?.[1] ?? 0)), 0)
 export function newQuery(
   sql = '',
   id = w.chosen,
   db = w.db,
   initialRun = false,
-  schema = id === w.chosen && db === w.db ? w.schema : '',
+  schema = id === w.chosen && db === w.db ? w.schema : (profileFor(id)?.schema ?? ''),
   title?: string,
 ) {
-  if (!w.online.has(id)) {
+  if (!profileFor(id)) {
     id = ''
     db = ''
   }
   add({
     ...tab(id, db, title ?? '查询 ' + ++counter),
     sql,
-    initialRun,
+    initialRun: initialRun && w.online.has(id),
     schema: profileFor(id)?.kind === 'postgres' ? schema : '',
   })
 }
@@ -194,6 +318,7 @@ export function openSnippet(s: Snippet) {
 }
 export async function closeTab(t: Tab) {
   if (t.busy) return notify('操作进行中，请稍后关闭')
+  if (t.transaction && !(await rollbackTab(t))) return
   if (
     t.dirty &&
     !(await ask(
@@ -216,11 +341,24 @@ export async function closeTab(t: Tab) {
 }
 export async function reloadDbs(p: Profile) {
   const rows = await run<string[][]>(p.id, '', { action: 'databases' })
-  w.databases[p.id] = rows.map((r) => r[0])
+  w.databases[p.id] = rows
+    .map((r) => r[0])
+    .filter((db) => !p.visibleDatabases?.length || p.visibleDatabases.includes(db) || db === p.database)
 }
-function defaultDatabase(p: Profile) {
+export function setDefaultTarget(p: Profile, db: string, schema = '') {
+  if (p.id === demoId) return
+  p.database = db
+  p.schema = p.kind === 'postgres' ? schema : ''
+  choose(p.id, db, p.schema)
+  notify('新查询将使用 ' + db + (p.schema ? '.' + p.schema : ''))
+}
+export function defaultDatabase(p?: Profile) {
+  if (!p) return ''
   if (p.database) return p.database
-  if (p.kind === 'postgres') return 'postgres'
+  if (p.kind === 'postgres')
+    return p.visibleDatabases?.length && !p.visibleDatabases.includes('postgres')
+      ? (w.databases[p.id]?.[0] ?? 'postgres')
+      : 'postgres'
   return (
     w.databases[p.id]?.find(
       (name) => !['sys', 'mysql', 'information_schema', 'performance_schema'].includes(name),
@@ -235,7 +373,7 @@ export async function start(p: Profile, password?: string | null) {
   }
   w.busy.add(p.id)
   try {
-    if (p.id !== demoId) await connect(p, password ?? null)
+    if (p.id !== demoId) w.servers[p.id] = await connect(p, password ?? null)
     try {
       await reloadDbs(p)
     } catch (e) {
@@ -243,7 +381,10 @@ export async function start(p: Profile, password?: string | null) {
       throw e
     }
     w.online.add(p.id)
-    choose(p.id, defaultDatabase(p))
+    retries.delete(p.id)
+    w.lost.delete(p.id)
+    choose(p.id, defaultDatabase(p), p.schema)
+    refreshTables(p.id)
     w.sidebar = true
   } finally {
     w.busy.delete(p.id)
@@ -270,34 +411,49 @@ export async function open(p: Profile) {
 // previously selected. Continue after sign-in only when it succeeds.
 export async function quickQuery(p: Profile) {
   if (w.busy.has(p.id)) return
+  if (w.lost.has(p.id)) {
+    await recover(p)
+    if (!w.online.has(p.id)) return
+  }
   if (w.online.has(p.id)) {
-    newQuery('', p.id, defaultDatabase(p), false, '')
+    newQuery('', p.id, defaultDatabase(p), false, p.schema ?? '')
   } else if (!p.remember) {
     w.connection = { profile: p, login: true, openQuery: true }
   } else {
     try {
       await start(p)
-      newQuery('', p.id, defaultDatabase(p), false, '')
+      newQuery('', p.id, defaultDatabase(p), false, p.schema ?? '')
     } catch (e) {
       notify(message(e), true)
     }
   }
 }
-export async function stop(id: string) {
+export async function stop(id: string, keepQueries = false) {
   const related = w.tabs.filter((t) => t.id === id)
   if (related.some((t) => t.busy)) {
     notify('请等待执行完成')
     return false
   }
-  if (related.some((t) => t.dirty) || id === demoId) {
+  if (related.some((t) => t.transaction || (t.dirty && (!keepQueries || t.table))) || id === demoId) {
     const note =
-      id === demoId ? '演示数据和未保存的修改会被重置。' : '连接相关的标签页将关闭，未保存的修改会被丢弃。'
+      id === demoId
+        ? '演示数据和未保存的修改会被重置。'
+        : keepQueries
+          ? '未提交的事务和表格变更将回滚，SQL 草稿保留。'
+          : '连接相关的标签页将关闭，未保存的修改将丢弃，未提交的事务将回滚。'
     if (!(await ask('确认断开连接？', note, '断开连接', undefined, true))) return false
   }
   try {
     w.busy.add(id)
     await disconnect(id)
-    w.tabs = w.tabs.filter((t) => t.id !== id)
+    w.tabs = w.tabs.filter((t) => t.id !== id || (keepQueries && t.type === 'query'))
+    for (const t of w.tabs)
+      if (t.id === id) {
+        t.transaction = undefined
+        t.resultVersion = (t.resultVersion ?? 0) + 1
+      }
+    w.lost.delete(id)
+    delete w.servers[id]
     if (!active.value) w.current = w.tabs.at(-1)?.key ?? ''
     if (w.chosen === id)
       choose(active.value?.id ?? '', active.value?.db, active.value?.schema ?? active.value?.table?.schema)
@@ -323,7 +479,13 @@ export async function remove(p: Profile) {
     ))
   )
     return
-  if (w.online.has(p.id) && !(await stop(p.id))) return
+  if ((w.online.has(p.id) || w.lost.has(p.id)) && !(await stop(p.id, true))) return
+  for (const t of w.tabs)
+    if (t.id === p.id) {
+      t.id = ''
+      t.db = ''
+      t.schema = ''
+    }
   try {
     await saveSecret(p)
     w.profiles = w.profiles.filter((i) => i.id !== p.id)
@@ -360,4 +522,106 @@ export async function copy(text: string, row?: RowCopy) {
     if (row) notify('已复制整行，仅可在本表内粘贴')
     else notify('无法访问剪贴板', true)
   }
+}
+
+export function refreshTables(id: string, db?: string) {
+  for (const t of w.tabs)
+    if (t.id === id && (!db || db === t.db) && t.table && !t.dirty && !t.busy) t.refresh++
+}
+export async function openScript() {
+  try {
+    const result = await openSql()
+    if (result) {
+      newQuery(result.sql, w.chosen, w.db, false, w.schema, result.name)
+      if (active.value) active.value.file = true
+    }
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
+export async function rollbackTab(t: Tab) {
+  if (!t.transaction) return true
+  if (!(await ask('回滚当前事务？', '关闭前会回滚当前查询页的整个事务。', '回滚', undefined, true)))
+    return false
+  try {
+    await run(t.id, t.db, { action: 'transaction', token: t.transaction, op: 'rollback' })
+    t.transaction = undefined
+    return true
+  } catch (e) {
+    t.transaction = undefined
+    notify(message(e), true)
+    return false
+  }
+}
+const checking = new Set<string>()
+const retries = new Map<string, number>()
+export async function recover(p: Profile, manual = true) {
+  const id = p.id
+  if (id === demoId || w.busy.has(id)) return
+  if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction))) {
+    if (manual) notify('请先结束当前查询或事务', true)
+    return
+  }
+  if (!w.online.has(id) && !w.lost.has(id)) return open(p)
+  w.busy.add(id)
+  try {
+    w.servers[id] = await reconnect(id, !manual)
+    await reloadDbs(p)
+    retries.delete(id)
+    w.lost.delete(id)
+    if (w.online.has(id)) w.revision++
+    w.online.add(id)
+    refreshTables(id)
+    notify(p.name + ' 已重新连接')
+  } catch (e) {
+    w.online.delete(id)
+    w.lost.add(id)
+    retries.set(id, (retries.get(id) ?? 0) + 1)
+    if (manual || retries.get(id) === 1) notify('连接已中断，草稿已保留。' + message(e), true)
+  } finally {
+    w.busy.delete(id)
+  }
+}
+async function probe(id: string) {
+  const p = profileFor(id)
+  if (!p || id === demoId || checking.has(id) || w.busy.has(id) || !w.online.has(id)) return
+  if (w.tabs.some((t) => t.id === id && t.busy)) return
+  checking.add(id)
+  try {
+    await ping(id)
+  } catch {
+    if (!w.online.has(id) || w.busy.has(id)) return
+    if (w.tabs.some((t) => t.id === id && t.transaction)) {
+      notify('连接检查失败，手动事务不会自动重连，请先核对事务状态。', true)
+      return
+    }
+    w.online.delete(id)
+    w.lost.add(id)
+    await recover(p, false)
+  } finally {
+    checking.delete(id)
+  }
+}
+if (desktop) {
+  window.addEventListener('helios-probe', (e) => {
+    setTimeout(() => void probe((e as CustomEvent).detail), 100)
+  })
+  window.setInterval(() => {
+    for (const id of w.online) {
+      const p = profileFor(id)
+      if (!p?.idleDisconnect || id === demoId || w.busy.has(id) || w.confirm || w.connection) continue
+      if (Date.now() - (lastActivity.get(id) ?? Date.now()) < p.idleDisconnect * 1000) continue
+      if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction || (t.table && t.dirty)))) continue
+      void stop(id, true).then((ok) => {
+        if (ok) notify(p.name + ' 已因空闲断开，SQL 标签已保留')
+      })
+    }
+  }, 1000)
+  window.setInterval(() => {
+    for (const id of w.online) void probe(id)
+    for (const id of w.lost) {
+      const p = profileFor(id)
+      if (p && (retries.get(id) ?? 0) < 3) void recover(p, false)
+    }
+  }, 30000)
 }

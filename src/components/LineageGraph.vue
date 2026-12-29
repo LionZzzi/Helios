@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import {
   ChevronLeft,
   ChevronRight,
@@ -8,6 +8,8 @@ import {
   Eye,
   FileOutput,
   KeyRound,
+  ListCollapse,
+  Map as MapIcon,
   Minus,
   Pause,
   Play,
@@ -19,6 +21,8 @@ import { objectName, type DiagramNode, type DiagramEdge, type LabelMode } from '
 import type { Direction, FieldGraph, FieldRow, FieldTrace } from '../lineage/fields'
 import { layoutGraph, nodeHeight, nodeWidth, fieldHeader, fieldHeight } from '../lineage/layout'
 import { w } from '../work'
+import { useViewport } from '../lineage/viewport'
+import LineageMap from './LineageMap.vue'
 
 const props = defineProps<{
   nodes: DiagramNode[]
@@ -34,6 +38,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   select: [id: string, row?: FieldRow]
+  browse: [id: string]
   jump: [row: FieldRow, direction: Direction]
 }>()
 const kinds = {
@@ -45,16 +50,29 @@ const kinds = {
   result: { icon: FileOutput, label: '结果集' },
 }
 const marker = useId()
-const canvas = ref<HTMLElement>()
 const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
 const reducedMotion = ref(motionPreference.matches)
 const flowing = computed(() => w.lineageFlow ?? !reducedMotion.value)
 const flowAction = computed(() => (flowing.value ? '关闭连线动画' : '开启连线动画'))
 const fields = computed(() => (props.fieldMode ? props.fieldData : undefined))
-const graph = computed(() =>
+const detailed = computed(() =>
   layoutGraph(props.nodes, props.edges, fields.value, props.isolated ? props.trace : undefined),
 )
-const gliding = ref(false)
+const compact = ref(false)
+const graph = computed(() => (compact.value ? layoutGraph(props.nodes, props.edges) : detailed.value))
+const tracedObjects = computed(() => new Set(Array.from(props.trace?.rows ?? [], (row) => row.nodeId)))
+const tracedEdges = computed(() => {
+  const pairs = new Map<string, Set<string>>()
+  for (const edge of props.trace?.links ?? []) {
+    if (!pairs.has(edge.from)) pairs.set(edge.from, new Set())
+    pairs.get(edge.from)!.add(edge.to)
+  }
+  return pairs
+})
+function related(edge: DiagramEdge) {
+  if (!props.trace) return props.selected === edge.from || props.selected === edge.to
+  return compact.value ? tracedEdges.value.get(edge.from)?.has(edge.to) : props.trace.links.has(edge)
+}
 const nextOnPath = computed(() => {
   const next = new Map<FieldRow, FieldRow>()
   props.path.slice(1).forEach((row, i) => next.set(props.path[i], row))
@@ -123,117 +141,127 @@ const cards = computed(() =>
       title: [name, comment, node.issue, node.origin && '视图上游仅提供表级依赖']
         .filter(Boolean)
         .join('\n'),
-      count: !columns && list.some((field) => field.name === '*') ? null : list.length,
+      count:
+        compact.value && projection
+          ? projection.some((row) => row.name === '*')
+            ? null
+            : projection.length
+          : !columns && list.some((field) => field.name === '*')
+            ? null
+            : list.length,
       sample: sample.join(', '),
     }
   }),
 )
 
-const view = reactive({ x: 0, y: 0, scale: 1 })
-const size = reactive({ width: 0, height: 0 })
-const fitted = computed(() =>
-  Math.min(1, (size.width - 32) / graph.value.width, (size.height - 64) / graph.value.height),
-)
-const minScale = computed(() => Math.min(0.25, fitted.value))
+const {
+  canvas,
+  size,
+  view,
+  fitScale,
+  frame,
+  manual,
+  scaleAt,
+  gliding,
+  wheel,
+  startPan,
+  pan,
+  key,
+  keepVisible,
+} = useViewport(48, fit, zoom, () => {
+  if (compact.value) frame(graph.value)
+  else fit()
+})
+const minScale = computed(() => Math.min(0.25, fitScale(graph.value)))
 const maxScale = 2.5
+const collapseBelow = 0.4
+const canCollapse = computed(() => !!fields.value && !props.isolated)
+const clipped = computed(
+  () =>
+    size.height > 58 &&
+    (view.x < -1 ||
+      view.y < -1 ||
+      view.x + graph.value.width * view.scale > size.width + 1 ||
+      view.y + graph.value.height * view.scale > size.height - 47),
+)
+const hideMap = ref(false)
 
 function fit() {
-  if (fitted.value <= 0) return
-  gliding.value = false
-  view.scale = fitted.value
-  view.x = Math.round((size.width - graph.value.width * view.scale) / 2)
-  const gap = size.height - graph.value.height * view.scale
-  view.y = Math.round(Math.min(gap / 2, gap - 50))
+  if (!size.width) return
+  compact.value = canCollapse.value && fitScale(detailed.value) < collapseBelow
+  frame(graph.value)
 }
-
-function measure() {
-  const el = canvas.value
-  if (!el?.clientWidth || !el.clientHeight) return
-  if (size.width === el.clientWidth && size.height === el.clientHeight) return
-  size.width = el.clientWidth
-  size.height = el.clientHeight
-  fit()
+function collapse() {
+  compact.value = true
+  frame(graph.value)
 }
-const observer = new ResizeObserver(measure)
+function expand(scale = 1, x?: number, y?: number) {
+  const anchor =
+    x == null || y == null
+      ? undefined
+      : graph.value.nodes.find((card) => {
+          const left = view.x + card.x * view.scale
+          const top = view.y + card.y * view.scale
+          return (
+            x >= left &&
+            x <= left + nodeWidth * view.scale &&
+            y >= top &&
+            y <= top + card.height * view.scale
+          )
+        })
+  const id = anchor?.node.id ?? props.activeRow?.nodeId ?? props.selected
+  compact.value = false
+  frame(graph.value, scale)
+  manual()
+  const card = graph.value.nodes.find((item) => item.node.id === id)
+  if (!card) return
+  const row = props.activeRow
+  const offset = row && row.nodeId === id ? fieldHeader + (row.index + 0.5) * fieldHeight : fieldHeader / 2
+  if (anchor) {
+    view.x =
+      Math.max(0, Math.min(size.width - nodeWidth * scale, x! - (nodeWidth * scale) / 2)) - card.x * scale
+    view.y = Math.max(24, Math.min(size.height - 72, y!)) - (card.y + offset) * scale
+  } else keepVisible(card.x, card.y + offset - fieldHeight / 2, nodeWidth, fieldHeight)
+}
+function zoom(scale: number, x?: number, y?: number) {
+  if (compact.value && scale > fitScale(graph.value)) return expand(0.85, x, y)
+  if (canCollapse.value && !compact.value && scale < collapseBelow) return collapse()
+  scaleAt(Math.min(maxScale, Math.max(minScale.value, scale)), x, y)
+}
+function reveal(e: FocusEvent, x: number, y: number, height = nodeHeight) {
+  if ((e.target as HTMLElement).matches(':focus-visible')) keepVisible(x, y, nodeWidth, height)
+}
+function locate(row: FieldRow) {
+  const card = graph.value.nodes.find((v) => v.node.id === row.nodeId)
+  if (!card) return
+  gliding.value = !reducedMotion.value
+  if (compact.value) keepVisible(card.x, card.y, nodeWidth, card.height)
+  else
+    keepVisible(
+      card.x,
+      card.y + fieldHeader + graph.value.positions.get(row)! * fieldHeight,
+      nodeWidth,
+      fieldHeight,
+    )
+}
 onMounted(() => {
-  measure()
-  observer.observe(canvas.value!)
   motionPreference.onchange = (event) => (reducedMotion.value = event.matches)
 })
 onBeforeUnmount(() => {
-  observer.disconnect()
   motionPreference.onchange = null
 })
 watch([() => props.nodes, fields, () => props.isolated], fit)
-
-function zoom(scale: number, x = size.width / 2, y = size.height / 2) {
-  gliding.value = false
-  scale = Math.min(maxScale, Math.max(minScale.value, scale))
-  view.x = x - (x - view.x) * (scale / view.scale)
-  view.y = y - (y - view.y) * (scale / view.scale)
-  view.scale = scale
-}
-function wheel(e: WheelEvent) {
-  const rect = canvas.value!.getBoundingClientRect()
-  const delta = Math.max(-0.4, Math.min(0.4, e.deltaY * (e.deltaMode ? 0.06 : 0.002)))
-  zoom(view.scale * Math.exp(-delta), e.clientX - rect.left, e.clientY - rect.top)
-}
-
-let dx = 0
-let dy = 0
-function startPan(e: PointerEvent) {
-  if (e.button || !e.isPrimary || (e.target as Element).closest('button')) return
-  // In WebKit, pointer capture alone still lets a drag extend the SQL editor's selection.
-  e.preventDefault()
-  gliding.value = false
-  const el = canvas.value!
-  el.focus({ preventScroll: true })
-  el.setPointerCapture(e.pointerId)
-  dx = e.clientX - view.x
-  dy = e.clientY - view.y
-}
-function pan(e: PointerEvent) {
-  if (!canvas.value?.hasPointerCapture(e.pointerId)) return
-  view.x = e.clientX - dx
-  view.y = e.clientY - dy
-}
-function key(e: KeyboardEvent) {
-  if (e.metaKey || e.ctrlKey || e.altKey) return
-  gliding.value = false
-  if (e.key === 'ArrowLeft') view.x += 40
-  else if (e.key === 'ArrowRight') view.x -= 40
-  else if (e.key === 'ArrowUp') view.y += 40
-  else if (e.key === 'ArrowDown') view.y -= 40
-  else if (e.key === '+' || e.key === '=') zoom(view.scale * 1.2)
-  else if (e.key === '-') zoom(view.scale / 1.2)
-  else if (e.key === '0') fit()
-  else return
-  e.preventDefault()
-}
-
-function reveal(e: FocusEvent, x: number, y: number, height = nodeHeight) {
-  if (!(e.target as HTMLElement).matches(':focus-visible')) return
-  keepVisible(x, y, height)
-}
-function keepVisible(x: number, y: number, height: number) {
-  const left = view.x + x * view.scale
-  const top = view.y + y * view.scale
-  if (left < 0 || left + nodeWidth * view.scale > size.width)
-    view.x = size.width / 2 - (x + nodeWidth / 2) * view.scale
-  if (top < 0 || top + height * view.scale > size.height - 48)
-    view.y = (size.height - 48) / 2 - (y + height / 2) * view.scale
-}
 watch(
   () => props.activeRow,
   async (row) => {
     if (!row) return
-    const card = graph.value.nodes.find((v) => v.node.id === row.nodeId)
-    if (!card) return
-    gliding.value = !reducedMotion.value
-    keepVisible(card.x, card.y + fieldHeader + graph.value.positions.get(row)! * fieldHeight, fieldHeight)
+    locate(row)
+    if (document.activeElement?.closest('.flow-canvas')) return
     await nextTick()
     canvas.value
-      ?.querySelector<HTMLElement>('.field-row[aria-pressed="true"]')
+      ?.querySelector<HTMLElement>(
+        compact.value ? '.card[aria-pressed="true"]' : '.field-row[aria-pressed="true"]',
+      )
       ?.focus({ preventScroll: true })
   },
 )
@@ -254,8 +282,9 @@ watch(
     @keydown="key"
   >
     <div
+      v-if="size.width"
       class="scene"
-      :class="{ overview: view.scale < 0.78 }"
+      :class="{ overview: view.scale < 0.78, compact, tracing: trace }"
       :style="{
         '--zoom': view.scale,
         '--header-height': fieldHeader + 'px',
@@ -266,9 +295,14 @@ watch(
       }"
     >
       <svg
+        v-memo="[graph, trace, selected, nextOnPath, flowing]"
         class="wires"
         aria-hidden="true"
-        :class="{ focused: trace || (!fields && selected), tracing: trace, routed: nextOnPath.size }"
+        :class="{
+          focused: trace || (!fields && selected),
+          tracing: trace,
+          routed: !compact && nextOnPath.size,
+        }"
       >
         <defs>
           <marker
@@ -292,12 +326,16 @@ watch(
           class="wire"
           :class="[
             edge.origin,
-            { adjacent: trace ? trace.links.has(edge) : selected === edge.from || selected === edge.to },
+            { adjacent: related(edge) },
             { route: edge.source && nextOnPath.get(edge.source) === edge.target },
           ]"
         >
           <path class="edge" :d :marker-end="`url(#${marker}${edge.origin || 'sql'})`" />
-          <g v-if="flowing" class="flow" :style="{ animationDelay: `${-i * 0.47}s` }">
+          <g
+            v-if="flowing && (!trace || related(edge))"
+            class="flow"
+            :style="{ animationDelay: `${-i * 0.47}s` }"
+          >
             <path class="halo" :d />
             <path :d />
           </g>
@@ -306,11 +344,12 @@ watch(
       <template
         v-for="{ node, x, y, icon, label, name, comment, title, count, sample, rows, position } in cards"
         :key="node.id"
+        v-memo="[cards, selected, labelMode, trace, activeRow]"
       >
         <div
           v-if="rows"
           class="field-card"
-          :class="[node.origin, { selected: selected === node.id }]"
+          :class="[node.origin, { selected: selected === node.id, involved: tracedObjects.has(node.id) }]"
           :style="position"
         >
           <button
@@ -386,13 +425,13 @@ watch(
           v-else
           type="button"
           class="card"
-          :class="node.origin"
+          :class="[node.origin, { involved: tracedObjects.has(node.id) }]"
           :style="position"
           :aria-label="name"
           :aria-pressed="selected === node.id"
           :aria-description="comment || node.issue"
-          :title
-          @click="emit('select', node.id)"
+          :title="compact && count !== 0 ? title + ' · 点击选择字段' : title"
+          @click="compact && count !== 0 ? emit('browse', node.id) : emit('select', node.id)"
           @focus="reveal($event, x, y)"
         >
           <span class="kind">
@@ -412,15 +451,42 @@ watch(
             </template>
           </strong>
           <span class="fields">
-            <span v-if="node.metadata">DB · {{ count }} 个字段</span>
+            <span v-if="compact && count != null">{{ count }} 个字段</span>
+            <span v-else-if="node.metadata">DB · {{ count }} 个字段</span>
             <span v-else-if="count === null">字段未展开</span>
             <span v-else-if="count">{{ count }} 个字段</span>
             <span v-else>未列出字段</span>
-            <span class="sample" :title="sample">{{ sample }}</span>
+            <span v-if="!compact" class="sample" :title="sample">{{ sample }}</span>
           </span>
         </button>
       </template>
     </div>
+    <LineageMap
+      v-if="clipped && !hideMap"
+      :graph
+      :view
+      :size
+      :selected
+      :traced="tracedObjects"
+      :active="activeRow"
+      @move="
+        (x, y) => {
+          manual()
+          view.x = x
+          view.y = y
+        }
+      "
+      @hide="hideMap = true"
+    />
+    <button
+      v-if="clipped && hideMap"
+      class="icon show-map"
+      aria-label="显示小地图"
+      title="显示小地图"
+      @click="hideMap = false"
+    >
+      <MapIcon />
+    </button>
     <div v-if="activeRow && fields" class="controls neighbors" role="group" aria-label="直接关联字段">
       <template v-for="({ label }, key) in directions" :key="key">
         <span v-if="key === 'down'" class="divider" />
@@ -440,6 +506,16 @@ watch(
       </template>
     </div>
     <div class="controls" role="group" aria-label="画布操作">
+      <button
+        v-if="canCollapse"
+        class="icon"
+        aria-label="折叠字段"
+        :aria-pressed="compact"
+        :title="compact ? '展开字段' : '折叠字段，查看全图'"
+        @click="compact ? expand() : collapse()"
+      >
+        <ListCollapse />
+      </button>
       <template v-if="graph.paths.length">
         <button
           type="button"
@@ -463,8 +539,14 @@ watch(
       >
         <Minus />
       </button>
-      <button type="button" class="percent" title="实际大小" aria-label="实际大小" @click="zoom(1)">
-        {{ Math.round(view.scale * 100) }}%
+      <button
+        type="button"
+        class="percent"
+        :title="compact ? '当前为概览，点击按实际大小展开字段' : '实际大小'"
+        aria-label="实际大小"
+        @click="compact ? expand() : zoom(1)"
+      >
+        {{ compact && view.scale >= fitScale(graph) ? '概览' : Math.round(view.scale * 100) + '%' }}
       </button>
       <button
         type="button"
@@ -844,6 +926,40 @@ marker {
 .overview .fields {
   display: none;
 }
+.compact .fields {
+  display: flex;
+  font-size: min(20px, 11px / var(--zoom));
+}
+.compact.overview .kind {
+  display: none;
+}
+.compact .card {
+  gap: 5px;
+}
+.tracing :is(.field-card, .card):not(.involved) {
+  opacity: 0.53;
+}
+.tracing :is(.field-card, .card):hover {
+  opacity: 1;
+}
+.compact .involved {
+  border-color: var(--ink);
+}
+.compact .involved[aria-pressed='true'] {
+  background: var(--select);
+  color: var(--ink);
+}
+.show-map {
+  position: absolute;
+  bottom: 51px;
+  right: 10px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+}
+.controls [aria-pressed='true'] {
+  color: var(--blue);
+  background: var(--select);
+}
 .overview .object {
   font-size: min(26px, 12px / var(--zoom));
 }
@@ -913,6 +1029,16 @@ marker {
   color: inherit;
 }
 @container (max-width: 455px) {
+  .controls {
+    gap: 0;
+    right: 6px;
+  }
+  .controls.neighbors {
+    left: 6px;
+  }
+  .controls .icon {
+    width: 23px;
+  }
   .neighbors button {
     padding-inline: 4px;
     gap: 3px;

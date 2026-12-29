@@ -31,6 +31,9 @@ async fn check_demo() -> Output<()> {
         database: "helios_demo".into(),
         tls: false,
         remember: false,
+        settings: Default::default(),
+        local_port: None,
+        passive: false,
     };
     let password = std::env::var("HELIOS_PG_PASSWORD")
         .ok()
@@ -151,26 +154,34 @@ async fn check_demo() -> Output<()> {
     let second = db.run(orders(2)).await?;
     assert!(order_id(&first) < order_id(&second));
 
-    let query = |sql: &str| Request::Query {
+    let editor = crate::db::Editor::default();
+    let query = |sql: &str| crate::db::Query {
         schema: Some("analytics".into()),
         confirmed: false,
         sql: sql.into(),
+        ..Default::default()
     };
-    let context = db
-        .run(query(
+    let context = editor.execute(std::future::ready(Ok(db.clone())),&profile.database,&profile,query(
             "SELECT current_database(), current_schema(), current_setting('transaction_read_only'),
                     count(*) - count(DISTINCT order_id) FROM order_summary",
         ))
         .await?;
     assert_eq!(
-        context["rows"],
+        context["sets"][0]["rows"],
         json!([["helios_demo", "analytics", "on", "0"]])
     );
     let sql = include_str!("../../scripts/postgres/check_views.sql");
-    let checks = db.run(query(sql)).await?;
+    let checks = editor
+        .execute(
+            std::future::ready(Ok(db.clone())),
+            &profile.database,
+            &profile,
+            query(sql),
+        )
+        .await?;
     db.close().await;
     assert_eq!(
-        checks["rows"],
+        checks["sets"][0]["rows"],
         json!([["0", "0", "0"]]),
         "订单、月报或排名不匹配"
     );

@@ -4,6 +4,13 @@ import { X, Search, FileText, FolderOpen, Trash2, Clock3, Copy, ChevronRight } f
 import { w, ask, copy, newQuery, profileFor, openSnippet } from '../work'
 import { examples, demoId, demoName } from '../types'
 const filter = ref('')
+const date = ref('')
+const target = ref('')
+const logs = computed(() =>
+  w.history.filter(
+    (h) => (!date.value || date.value === h.date) && (!target.value || target.value === h.id) && match(h),
+  ),
+)
 const collapsed = ref(false)
 const history = computed(() => w.panel === 'history')
 const match = (s: { title: string; sql: string }) =>
@@ -27,18 +34,37 @@ async function remove(key: string) {
       <Search />
       <input v-model="filter" placeholder="搜索…" aria-label="搜索 SQL" />
     </div>
+    <div v-if="history" class="history-preferences">
+      <div class="line">
+        <select aria-label="筛选连接" v-model="target">
+          <option value="">所有连接</option>
+          <option v-for="p in w.profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </select>
+        <input type="date" v-model="date" aria-label="执行日期" />
+      </div>
+      <label class="remember" title="本机保留最近 500 次执行记录。关闭后移除本机历史，仅保留本次会话。">
+        <input type="checkbox" v-model="w.keepHistory" />
+        在本机保留历史
+        <span class="grow" />
+        {{ logs.length }} 条
+      </label>
+      <label class="remember" title="仅保存 SQL 和目标信息，关闭后删除本机草稿快照。">
+        <input type="checkbox" v-model="w.keepDrafts" />
+        重启时恢复标签和 SQL 草稿
+      </label>
+    </div>
     <div class="scroll">
       <template v-if="history">
         <div
           class="hist"
-          v-for="h in w.history.filter(match)"
+          v-for="h in logs"
           :key="h.key"
           :title="h.error || h.sql"
           @click="newQuery(h.sql, h.id, h.db, false, h.schema ?? '')"
         >
           <div class="line">
             <Clock3 />
-            {{ h.time }}
+            {{ h.date }} {{ h.time }}
             <span class="grow" />
             <span :class="h.error ? 'danger' : 'green'">{{ h.error ? '失败' : h.ms + ' ms' }}</span>
             <button title="复制 SQL" class="icon" @click.stop="copy(h.sql)"><Copy /></button>
@@ -46,7 +72,7 @@ async function remove(key: string) {
           <code>{{ h.sql }}</code>
           <small>{{ h.title }}</small>
         </div>
-        <p v-if="!w.history.filter(match).length" class="tree-empty">本次会话暂无匹配的执行记录</p>
+        <p v-if="!logs.length" class="tree-empty">暂无匹配的执行记录</p>
       </template>
       <template v-else>
         <template v-if="w.online.has(demoId)">
@@ -90,3 +116,22 @@ async function remove(key: string) {
     </div>
   </aside>
 </template>
+
+<style scoped>
+.history-preferences {
+  padding: 3px 9px 9px;
+  border-bottom: 1px solid var(--line);
+}
+.history-preferences select,
+.history-preferences .line input {
+  height: 27px;
+  font-size: 11px;
+  padding: 0 4px;
+  appearance: auto;
+  flex: 1;
+  min-width: 0;
+}
+.history-preferences label {
+  margin-top: 9px;
+}
+</style>

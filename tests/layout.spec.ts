@@ -32,6 +32,25 @@ async function expectGaps(...panels: Locator[]) {
   }
 }
 
+test('顶栏与模块栏之间没有分割线，连接面板和工作区等距排列', async ({ page }) => {
+  const { nav, connections, workspace } = layout(page)
+  const toolbar = page.getByRole('banner')
+  await expect(toolbar).toHaveCSS('border-bottom-width', '0px')
+  const header = await box(toolbar)
+  const rail = await box(nav)
+  const left = await box(connections.locator('aside'))
+  const detail = await box(workspace)
+  const handle = await box(connections.getByRole('separator'))
+  const gap = detail.x - (left.x + left.width)
+  expect(gap).toBeGreaterThan(0)
+  expect(left.x - (rail.x + rail.width)).toBe(gap)
+  expect(left.y - (header.y + header.height)).toBe(gap)
+  expect(detail.y).toBe(left.y)
+  expect(detail.height).toBe(left.height)
+  expect(handle.x).toBe(left.x + left.width)
+  expect(handle.width).toBe(gap)
+})
+
 test('主模块纵向排列，规划中的模块禁用，紧凑模式刷新后仍保留', async ({ page }) => {
   const { nav, connections, workspace } = layout(page)
   await expectGaps(nav, connections, workspace)

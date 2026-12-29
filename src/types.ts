@@ -1,4 +1,7 @@
 export type Kind = 'mysql' | 'postgres'
+export type Jump = { host: string; port: number; user: string; key: string }
+export type ServerInfo = { version: string; database: string | null }
+export type Catalog = [string, string, string, string | null, string | null][]
 export type Profile = {
   id: string
   name: string
@@ -10,6 +13,22 @@ export type Profile = {
   tls: boolean
   remember: boolean
   color: string
+  note?: string
+  group?: string
+  pinned?: boolean
+  schema?: string
+  ca?: string
+  cert?: string
+  key?: string
+  ssh?: Jump
+  connectTimeout?: number
+  queryTimeout?: number
+  idleTimeout?: number
+  idleDisconnect?: number
+  readOnly?: boolean
+  production?: boolean
+  productionDatabases?: string[]
+  visibleDatabases?: string[]
 }
 export type Table = { schema: string; name: string }
 export type Cell = string | null
@@ -50,8 +69,19 @@ export type Request =
   | { action: 'objects'; schema: string }
   | { action: 'columns'; table: Table }
   | { action: 'lineageMetadata'; table: Table }
-  | { action: 'commit'; table: Table; changes: Change[] }
-  | { action: 'query'; sql: string; confirmed: boolean; schema?: string }
+  | { action: 'catalog'; schema: string }
+  | { action: 'ddl'; table: Table }
+  | { action: 'transaction'; token: string; op: 'begin' | 'commit' | 'rollback'; schema?: string }
+  | { action: 'commit'; table: Table; changes: Change[]; production?: boolean }
+  | {
+      action: 'query'
+      sql: string
+      confirmed: boolean
+      schema?: string
+      task?: string
+      production?: boolean
+      transaction?: string
+    }
   | Page
 export type Tab = {
   key: string
@@ -65,6 +95,9 @@ export type Tab = {
   dirty: boolean
   busy: boolean
   initialRun?: boolean
+  transaction?: string
+  file?: boolean
+  resultVersion?: number
   refresh: number
 }
 export type Snippet = {
@@ -77,7 +110,7 @@ export type Snippet = {
   openCount?: number
   lastOpened?: number
 }
-export type Log = Snippet & { time: string; ms: number; error: string }
+export type Log = Snippet & { date?: string; time: string; ms: number; error: string }
 export const demoId = 'offline'
 export const demoName = 'helios_shop'
 export const examples = [

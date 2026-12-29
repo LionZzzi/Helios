@@ -30,6 +30,7 @@ import LineageEditor from './LineageEditor.vue'
 import LineageDetails from './LineageDetails.vue'
 import LineageGraph from './LineageGraph.vue'
 import FieldNavigationBar from './FieldNavigationBar.vue'
+import FieldSearch from './FieldSearch.vue'
 
 const {
   sql,
@@ -69,6 +70,7 @@ const fieldData = computed(() =>
 )
 const fields = computed(() => (fieldMode.value ? fieldData.value : undefined))
 const nav = useFieldNavigation(fields, selected)
+const finder = ref<InstanceType<typeof FieldSearch>>()
 function followSource(id: string, column: string) {
   nav.select(id, fields.value?.find(id, column))
 }
@@ -294,7 +296,9 @@ function manageConnections() {
           {{ profile?.name }} / {{ database
           }}{{ profile?.kind === 'postgres' ? ' / ' + (schema.trim() || 'public') : '' }}
         </span>
-        <FieldNavigationBar v-if="fields" :fields :nav />
+        <FieldNavigationBar v-if="fields" :fields :nav>
+          <FieldSearch ref="finder" :fields :nodes @select="nav.select" />
+        </FieldNavigationBar>
       </div>
       <div v-if="notes.length" class="notes">
         <details>
@@ -309,7 +313,7 @@ function manageConnections() {
           </div>
         </details>
       </div>
-      <template v-if="result">
+      <div v-if="result" class="split">
         <LineageGraph
           :nodes
           :edges
@@ -321,6 +325,7 @@ function manageConnections() {
           :trace="nav.trace"
           :path="nav.path"
           :isolated="nav.isolated"
+          @browse="finder?.open($event)"
           @select="nav.select"
           @jump="nav.jump"
         />
@@ -331,11 +336,15 @@ function manageConnections() {
           :nodes
           :edges
           :active-row="nav.active"
+          :fields
+          :trace="nav.trace"
+          :root="nav.root"
+          @inspect="nav.inspect"
           :related="nav.isolated ? nav.trace?.rows : undefined"
           :enhanced="showSupplement"
           @select="followSource"
         />
-      </template>
+      </div>
       <div class="empty" v-else-if="parsing">
         <LoaderCircle class="spin" />
         正在本地解析…
@@ -501,6 +510,12 @@ kbd {
 }
 .lineage-output {
   container-type: inline-size;
+}
+.split {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
 }
 .graph-head {
   padding-right: 14px;

@@ -2,7 +2,7 @@ import { computed, proxyRefs, ref, shallowRef, watch, type ComputedRef, type Ref
 import { traceField, type Direction, type FieldGraph, type FieldRow } from './fields'
 
 export type Route = FieldRow[]
-type Visit = { row: FieldRow; path: Route }
+type Visit = { row: FieldRow; path: Route; root: FieldRow }
 type Choice = { direction: Direction; far: boolean; routes: Route[] }
 
 // Return one shortest route per reachable endpoint. Do not enumerate every branch
@@ -50,8 +50,10 @@ export function useFieldNavigation(fields: ComputedRef<FieldGraph | undefined>, 
   const visit = computed(() => history.value[cursor.value] as Visit | undefined)
   const active = computed(() => visit.value?.row)
   const path = computed(() => visit.value?.path ?? [])
+  // Inspecting a step keeps all arms of the original trace in both panes.
+  const root = computed(() => visit.value?.root)
   const trace = computed(() =>
-    fields.value && active.value ? traceField(fields.value, active.value) : undefined,
+    fields.value && root.value ? traceField(fields.value, root.value) : undefined,
   )
   const isolated = ref(false)
   const choice = shallowRef<Choice>()
@@ -79,13 +81,17 @@ export function useFieldNavigation(fields: ComputedRef<FieldGraph | undefined>, 
     history.value = []
   })
 
-  function record(row: FieldRow, route: Route) {
-    if (row === active.value || !fields.value) return
-    if (!active.value && history.value.at(-1)?.row === row) return move(-1)
+  function record(row: FieldRow, route: Route, anchor = row) {
+    if ((row === active.value && anchor === root.value) || !fields.value) return
+    const last = history.value.at(-1)
+    if (!active.value && last?.row === row && last.root === anchor) return move(-1)
     const path = route === visit.value?.path ? route : fieldPath(fields.value, route)
-    history.value = [...history.value.slice(0, cursor.value + 1), { row, path }]
+    history.value = [...history.value.slice(0, cursor.value + 1), { row, path, root: anchor }]
     cursor.value = history.value.length - 1
     selected.value = row.nodeId
+  }
+  function inspect(row: FieldRow) {
+    if (trace.value?.rows.has(row)) record(row, path.value.includes(row) ? path.value : [row], root.value)
   }
   function move(offset: -1 | 1) {
     const other = history.value[cursor.value + offset]
@@ -142,6 +148,8 @@ export function useFieldNavigation(fields: ComputedRef<FieldGraph | undefined>, 
   }
   return proxyRefs({
     active,
+    root,
+    inspect,
     trace,
     path,
     isolated,
