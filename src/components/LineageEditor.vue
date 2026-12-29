@@ -74,13 +74,6 @@ onMounted(() => {
         syntaxHighlighting(sqlTheme),
         keymap.of([
           {
-            key: 'Mod-Shift-l',
-            run(editor) {
-              emit('locate', editor.state.selection.main.head)
-              return true
-            },
-          },
-          {
             key: 'Mod-Enter',
             run: () => {
               emit('analyze')

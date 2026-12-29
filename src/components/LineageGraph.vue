@@ -124,8 +124,8 @@ const nextOnPath = computed(() => {
   return next
 })
 const directions = {
-  up: { label: '上游', shortcut: '⌥←', icon: ChevronLeft },
-  down: { label: '下游', shortcut: '⌥→', icon: ChevronRight },
+  up: { label: '上游', icon: ChevronLeft },
+  down: { label: '下游', icon: ChevronRight },
 }
 const counts = computed(() => {
   const row = props.activeRow
@@ -136,13 +136,13 @@ const counts = computed(() => {
 })
 function jumpTitle(row: FieldRow, direction: Direction) {
   const targets = fields.value![direction].get(row)
-  const { label, shortcut } = directions[direction]
+  const { label } = directions[direction]
   if (!targets)
     return unknown(row, direction)
       ? '存在条件影响或未核实关系，查看来源与计算'
       : '当前范围没有已确认的直接' + label
   const info = targets.length === 1 ? ' · ' + fields.value!.label(targets[0]) : '，点击选择'
-  return label + ' ' + targets.length + ' 个字段' + info + ' (' + shortcut + ')'
+  return label + ' ' + targets.length + ' 个字段' + info
 }
 function fieldTitle(row: FieldRow) {
   const note = row.comment

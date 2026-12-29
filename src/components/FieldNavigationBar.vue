@@ -9,7 +9,6 @@ import {
   Funnel,
   SquareFunction,
   X,
-  Keyboard,
   ArrowUpRight,
 } from '@lucide/vue'
 import type { FieldGraph, FieldRow } from '../lineage/fields'
@@ -27,8 +26,7 @@ watch(trail, (el) => {
 })
 onBeforeUnmount(() => resizeTrail.disconnect())
 const stepsButton = ref<HTMLButtonElement>()
-const keysButton = ref<HTMLButtonElement>()
-const panel = ref<'steps' | 'keys'>()
+const showSteps = ref(false)
 const search = ref('')
 const title = computed(() => {
   const choice = props.nav.choice
@@ -46,20 +44,13 @@ const other = computed(() => {
   const path = new Set(props.nav.path)
   return [...(props.nav.trace?.rows ?? [])].filter((row) => !path.has(row))
 })
-const shortcuts = [
-  ['搜索字段', '⌘ F'],
-  ['上游 / 下游', '⌥ ← / →'],
-  ['最初上游 / 最终下游', '⌥ ⇧ ← / →'],
-  ['后退 / 前进', '⌘ [ / ]'],
-  ['清除高亮或关闭浮层', 'Esc'],
-]
 watch(
   () => props.nav.choice,
   () => (search.value = ''),
 )
 watch(
   () => props.fields,
-  () => (panel.value = undefined),
+  () => (showSteps.value = false),
 )
 watch(
   () => props.nav.active,
@@ -74,26 +65,18 @@ function choose(route: Route) {
   if (choice) props.nav.follow(route, choice.direction)
 }
 async function dismiss() {
-  const trigger =
-    panel.value === 'steps'
-      ? stepsButton.value
-      : panel.value === 'keys'
-        ? keysButton.value
-        : trail.value?.querySelector<HTMLButtonElement>('[aria-current]')
-  panel.value = undefined
+  const trigger = showSteps.value
+    ? stepsButton.value
+    : trail.value?.querySelector<HTMLButtonElement>('[aria-current]')
+  showSteps.value = false
   props.nav.choice = undefined
   await nextTick()
   trigger?.focus({ preventScroll: true })
 }
 function visit(row: FieldRow) {
-  if (panel.value && row === props.nav.active) return dismiss()
-  panel.value = undefined
+  if (showSteps.value && row === props.nav.active) return dismiss()
+  showSteps.value = false
   props.nav.select(row.nodeId, row)
-}
-// WebKit can leave mouse-activated buttons unfocused. Keep shortcuts local to the graph.
-function focusControl(event: MouseEvent) {
-  if (document.activeElement === document.body)
-    (event.target as Element).closest('button')?.focus({ preventScroll: true })
 }
 function optionKeys(e: KeyboardEvent) {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
@@ -107,11 +90,10 @@ function optionKeys(e: KeyboardEvent) {
 </script>
 
 <template>
-  <div class="tools" role="group" aria-label="字段操作" @click="focusControl">
+  <div class="tools" role="group" aria-label="字段操作">
     <button
       aria-label="最初上游"
-      title="跳到最初上游 (⌥⇧←)"
-      aria-keyshortcuts="Alt+Shift+ArrowLeft"
+      title="跳到最初上游"
       :disabled="!nav.ends.up.length"
       @click="nav.active && nav.jump(nav.active, 'up', true)"
     >
@@ -120,8 +102,7 @@ function optionKeys(e: KeyboardEvent) {
     </button>
     <button
       aria-label="最终下游"
-      title="跳到最终下游 (⌥⇧→)"
-      aria-keyshortcuts="Alt+Shift+ArrowRight"
+      title="跳到最终下游"
       :disabled="!nav.ends.down.length"
       @click="nav.active && nav.jump(nav.active, 'down', true)"
     >
@@ -144,33 +125,19 @@ function optionKeys(e: KeyboardEvent) {
       aria-label="沿途表达式"
       title="查看沿途表达式"
       :disabled="!nav.active"
-      @click="panel = 'steps'"
+      @click="showSteps = true"
     >
       <SquareFunction />
       <span>沿途表达式</span>
     </button>
   </div>
-  <div class="navigation" @click="focusControl">
+  <div class="navigation">
     <slot />
     <i class="divider" />
-    <button
-      class="icon"
-      aria-label="后退"
-      title="后退 (⌘[)"
-      aria-keyshortcuts="Meta+["
-      :disabled="!nav.canBack"
-      @click="nav.move(-1)"
-    >
+    <button class="icon" aria-label="后退" title="后退" :disabled="!nav.canBack" @click="nav.move(-1)">
       <ArrowLeft />
     </button>
-    <button
-      class="icon"
-      aria-label="前进"
-      title="前进 (⌘])"
-      aria-keyshortcuts="Meta+]"
-      :disabled="!nav.canForward"
-      @click="nav.move(1)"
-    >
+    <button class="icon" aria-label="前进" title="前进" :disabled="!nav.canForward" @click="nav.move(1)">
       <ArrowRight />
     </button>
     <i class="divider" />
@@ -188,26 +155,11 @@ function optionKeys(e: KeyboardEvent) {
       </template>
     </nav>
     <span v-else class="name hint">
-      {{ fields.links.length ? '点击字段追踪路径，或按 ⌘F 搜索' : emptyHint || '暂无可确认的字段关系' }}
+      {{ fields.links.length ? '点击字段追踪路径' : emptyHint || '暂无可确认的字段关系' }}
     </span>
-    <button
-      v-if="nav.active"
-      class="link clear"
-      aria-label="清除高亮"
-      title="清除高亮 (Esc)"
-      @click="nav.clear"
-    >
+    <button v-if="nav.active" class="link clear" aria-label="清除高亮" title="清除高亮" @click="nav.clear">
       <X />
       <span>清除高亮</span>
-    </button>
-    <button
-      ref="keysButton"
-      class="icon"
-      title="字段导航快捷键"
-      aria-label="字段导航快捷键"
-      @click="panel = 'keys'"
-    >
-      <Keyboard />
     </button>
   </div>
 
@@ -246,7 +198,7 @@ function optionKeys(e: KeyboardEvent) {
       </div>
     </div>
   </Modal>
-  <Modal v-if="panel === 'steps'" title="沿途表达式" :width="540" @close="dismiss">
+  <Modal v-if="showSteps" title="沿途表达式" :width="540" @close="dismiss">
     <div class="steps">
       <template v-for="(row, i) in [...nav.path, ...other]" :key="i">
         <strong v-if="i === nav.path.length" class="branches">其他关联字段</strong>
@@ -268,12 +220,6 @@ function optionKeys(e: KeyboardEvent) {
       </template>
     </div>
   </Modal>
-  <Modal v-if="panel === 'keys'" title="字段导航快捷键" :width="340" @close="dismiss">
-    <div class="keys" v-for="[action, shortcut] in shortcuts" :key="action">
-      {{ action }}
-      <kbd>{{ shortcut }}</kbd>
-    </div>
-  </Modal>
 </template>
 
 <style scoped>
@@ -281,8 +227,7 @@ function optionKeys(e: KeyboardEvent) {
 .navigation,
 .trail,
 .caption,
-.step,
-.keys {
+.step {
   display: flex;
   align-items: center;
 }
@@ -347,12 +292,9 @@ function optionKeys(e: KeyboardEvent) {
 .caption code {
   font-family: var(--mono);
 }
-.caption,
-.keys {
+.caption {
   justify-content: space-between;
   gap: 10px;
-}
-.caption {
   padding-bottom: 10px;
   font-size: 12px;
 }
@@ -429,13 +371,6 @@ function optionKeys(e: KeyboardEvent) {
   margin-top: 8px;
   border-top: 1px solid var(--line);
   padding: 12px 10px 3px;
-}
-.keys {
-  padding: 8px 0;
-}
-.keys kbd {
-  font: 13px var(--mono);
-  color: var(--sub);
 }
 @container (max-width: 615px) {
   .tools button span,

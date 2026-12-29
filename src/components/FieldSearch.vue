@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Search, ArrowUpRight } from '@lucide/vue'
 import type { FieldGraph, FieldRow } from '../lineage/fields'
 import { objectName, type DiagramNode } from '../lineage/model'
@@ -55,28 +55,6 @@ function allObjects() {
   scope.value = undefined
   input.value?.focus()
 }
-// In WebKit a mouse click can leave focus on the document. Keep Find local to
-// the editor and modal dialogs when either is handling keyboard input.
-function shortcut(e: KeyboardEvent) {
-  if (
-    e.defaultPrevented ||
-    e.isComposing ||
-    e.altKey ||
-    e.shiftKey ||
-    !(e.metaKey || e.ctrlKey) ||
-    e.key.toLowerCase() !== 'f'
-  )
-    return
-  if (
-    document.querySelector('dialog[open]') ||
-    (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]'))
-  )
-    return
-  e.preventDefault()
-  open()
-}
-onMounted(() => window.addEventListener('keydown', shortcut))
-onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
 function pick(row: FieldRow) {
   visible.value = false
   emit('select', row.nodeId, row)
@@ -101,13 +79,7 @@ async function keys(e: KeyboardEvent) {
 defineExpose({ open })
 </script>
 <template>
-  <button
-    class="find"
-    title="搜索字段 (⌘F)"
-    aria-label="搜索字段"
-    aria-keyshortcuts="Meta+f Control+f"
-    @click="open()"
-  >
+  <button class="find" title="搜索字段" aria-label="搜索字段" @click="open()">
     <Search />
     <span>搜索字段</span>
   </button>

@@ -158,18 +158,6 @@ export function useFieldNavigation(fields: ComputedRef<FieldGraph | undefined>, 
     if (routes.length === 1) follow(routes[0], direction)
     else if (routes.length) choice.value = { routes, direction, far }
   }
-  function key(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.isComposing || choice.value) return
-    const left = e.key === 'ArrowLeft'
-    if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === '[' || e.key === ']') && history.value.length)
-      move(e.key === '[' ? -1 : 1)
-    else if (!active.value) return
-    else if (e.key === 'Escape') clear()
-    else if (e.altKey && !e.metaKey && !e.ctrlKey && (left || e.key === 'ArrowRight'))
-      jump(active.value, left ? 'up' : 'down', e.shiftKey)
-    else return
-    e.preventDefault()
-  }
   return proxyRefs({
     active,
     root,
@@ -186,6 +174,5 @@ export function useFieldNavigation(fields: ComputedRef<FieldGraph | undefined>, 
     follow,
     move,
     clear,
-    key,
   })
 }

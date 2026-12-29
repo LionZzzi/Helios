@@ -359,7 +359,7 @@ function manageConnections() {
         </div>
       </aside>
     </SidePanel>
-    <div class="workspace lineage-output" @keydown="nav.key">
+    <div class="workspace lineage-output">
       <div class="bar graph-head" :class="{ enhanced: showSupplement }">
         <button v-if="!editorOpen && !focus" class="icon" title="展开 SQL 面板" @click="editorOpen = true">
           <PanelLeftOpen />

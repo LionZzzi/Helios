@@ -63,7 +63,7 @@ test.afterEach(async ({ page }) => {
   expect((await page.pageErrors()).map((error) => error.message)).toEqual([])
 })
 
-test('悬停可直接跳转，行、路径、快捷键和历史记录联动', async ({ page }) => {
+test('悬停可直接跳转，点击导航按钮时行、路径和历史记录联动', async ({ page }) => {
   const { button, row, trail, details } = await navigate(page)
   await row('paid_orders.amount').hover()
   await expect(button('下游 paid_orders.amount')).toHaveText('1')
@@ -74,28 +74,28 @@ test('悬停可直接跳转，行、路径、快捷键和历史记录联动', as
     'sales.total',
     '查询结果.revenue',
   ])
-  await page.keyboard.press('Alt+ArrowRight')
+  await button('直接下游 1 个字段').click()
   await expect(row('查询结果.revenue')).toBeFocused()
   await expect(details.locator('tr.highlight')).toContainText('sales.total')
-  await page.keyboard.press('Meta+[')
+  await button('后退').click()
   await expect(row('sales.total')).toBeFocused()
-  await page.keyboard.press('Meta+]')
+  await button('前进').click()
   await expect(row('查询结果.revenue')).toBeFocused()
-  await page.keyboard.press('Alt+Shift+ArrowLeft')
+  await button('最初上游').click()
   await expect(row('paid_orders.amount')).toBeFocused()
-  await page.keyboard.press('Alt+Shift+ArrowRight')
+  await button('最终下游').click()
   await expect(row('查询结果.revenue')).toBeFocused()
   await button('后退').click()
   await expect(row('paid_orders.amount')).toBeFocused()
   await button('前进').click()
   await button('上游 查询结果.revenue').click()
-  await page.keyboard.press('Alt+ArrowLeft')
+  await button('直接上游 1 个字段').click()
   await expect(row('paid_orders.amount')).toBeFocused()
   await button('后退').click()
   await button('定位 查询结果.revenue').click()
   await expect(button('前进')).toBeDisabled()
   await expect(row('查询结果.revenue')).toBeFocused()
-  await page.keyboard.press('Escape')
+  await button('清除高亮').click()
   await expect(trail).toHaveCount(0)
 })
 
@@ -181,23 +181,46 @@ test('同名目标按序区分，搜索结果和键盘选择精确到列', async
   await expect(row('查询结果.dest_5')).toBeFocused()
 })
 
-test('关闭面板与过滤后保持快捷键，清除高亮可后退，SQL 编辑器内不触发画布跳转', async ({ page }) => {
-  const { button, row, trail, editor } = await navigate(page)
+test('字段导航没有快捷键按钮或提示，原按键不会改变选中项或打开搜索', async ({ page }) => {
+  const { button, row, trail } = await navigate(page)
+  const output = page.locator('.lineage-output')
+  await expect(button('字段导航快捷键')).toHaveCount(0)
+  await expect(
+    output.locator('[aria-keyshortcuts], [title*="⌘"], [title*="⌥"], [title*="Esc"]'),
+  ).toHaveCount(0)
+  await expect(output).not.toContainText('⌘F')
+  await row('paid_orders.amount').click()
   await row('sales.total').click()
+  await row('查询结果.revenue').click()
+  await button('后退').click()
+  await expect(button('前进')).toBeEnabled()
+  await expect(button('后退')).toBeEnabled()
+  for (const key of [
+    'Alt+ArrowLeft',
+    'Alt+ArrowRight',
+    'Alt+Shift+ArrowLeft',
+    'Alt+Shift+ArrowRight',
+    'Meta+[',
+    'Meta+]',
+    'Control+[',
+    'Control+]',
+    'Escape',
+    'Meta+f',
+    'Control+f',
+  ]) {
+    await row('sales.total').press(key)
+    await expect(row('sales.total')).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+  }
   await button('只看相关').click()
-  await page.keyboard.press('Alt+ArrowRight')
-  await expect(row('查询结果.revenue')).toBeFocused()
   await button('沿途表达式').click()
   await page.keyboard.press('Escape')
-  await page.keyboard.press('Alt+ArrowLeft')
-  await expect(row('sales.total')).toBeFocused()
-  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(trail).toBeVisible()
+  await button('清除高亮').click()
   await expect(trail).toHaveCount(0)
   await button('后退').click()
   await expect(row('sales.total')).toBeFocused()
-  await editor.click()
-  await editor.press('Alt+ArrowRight')
-  await expect(row('sales.total')).toHaveAttribute('aria-pressed', 'true')
 })
 
 test('长路径平滑定位保留缩放，系统减弱动态效果时立即完成', async ({ page }) => {
@@ -358,7 +381,7 @@ test('全局搜索支持字段备注、表备注和同名输出，取消搜索�
   )
   await button('补充元数据').click()
   await row('orders.amount').click()
-  await page.keyboard.press('Meta+f')
+  await button('搜索字段').click()
   const input = page.getByRole('textbox', { name: '搜索表名、字段名或备注' })
   await input.fill('订单明细 订单金额')
   const options = page.getByRole('listbox', { name: '匹配字段' }).getByRole('option')
