@@ -16,7 +16,7 @@ import type { FieldGraph, FieldRow } from '../lineage/fields'
 import type { FieldNavigation, Route } from '../lineage/navigation'
 import Modal from './Modal.vue'
 
-const props = defineProps<{ fields: FieldGraph; nav: FieldNavigation }>()
+const props = defineProps<{ fields: FieldGraph; nav: FieldNavigation; emptyHint?: string }>()
 const trail = ref<HTMLElement>()
 const resizeTrail = new ResizeObserver(() =>
   trail.value?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
@@ -188,7 +188,7 @@ function optionKeys(e: KeyboardEvent) {
       </template>
     </nav>
     <span v-else class="name hint">
-      {{ fields.links.length ? '点击字段追踪路径，或按 ⌘F 搜索' : '暂无可确认的字段关系' }}
+      {{ fields.links.length ? '点击字段追踪路径，或按 ⌘F 搜索' : emptyHint || '暂无可确认的字段关系' }}
     </span>
     <button
       v-if="nav.active"

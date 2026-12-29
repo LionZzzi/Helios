@@ -98,7 +98,8 @@ const detailed = computed(() =>
     props.vertical,
   ),
 )
-const compact = ref(false)
+const collapseMode = ref<'auto' | 'manual'>()
+const compact = computed(() => !!collapseMode.value)
 const graph = computed(() =>
   compact.value
     ? layoutGraph(display.value.nodes, display.value.edges, undefined, undefined, undefined, props.vertical)
@@ -169,10 +170,10 @@ function previewLabel(name: string, comment?: string) {
 const cards = computed(() =>
   graph.value.nodes.map(({ node, x, y, rows, height }) => {
     const columns = node.metadata?.columns
-    const list = columns ?? node.fields
     const comment = node.metadata?.comment?.trim()
     const name = objectName(node)
     const projection = props.fieldData?.rows.get(node.id)
+    const list = projection ?? node.fields
     const fieldSummary = columns
       ? columns.slice(0, 2).map((col) => previewLabel(col.name, col.comment?.trim()))
       : projection
@@ -192,6 +193,8 @@ const cards = computed(() =>
           : '写入目标'
         : kinds[kind].label,
       name,
+      qualifier: [node.database, node.schema].filter(Boolean).join('.'),
+      subject: node.name + (node.version ? ' · ' + node.version : ''),
       comment,
       title: [
         name,
@@ -203,11 +206,9 @@ const cards = computed(() =>
         .filter(Boolean)
         .join('\n'),
       count:
-        compact.value && projection
-          ? projection.some((row) => row.name === '*')
-            ? null
-            : projection.length
-          : !columns && list.some((field) => field.name === '*')
+        columns && !compact.value
+          ? columns.length
+          : list.some((field) => field.name === '*')
             ? null
             : list.length,
       fieldSummary: fieldSummary.join(', '),
@@ -230,7 +231,7 @@ const {
   key,
   keepVisible,
 } = useViewport(48, fit, zoom, () => {
-  if (compact.value) frame(graph.value)
+  if (collapseMode.value === 'manual') frame(graph.value)
   else fit()
 })
 const minScale = computed(() => Math.min(0.25, fitScale(graph.value)))
@@ -259,14 +260,14 @@ function unknown(row: FieldRow, direction: Direction) {
 
 function fit() {
   if (!size.width) return
-  compact.value = canCollapse.value && fitScale(detailed.value) < collapseBelow
+  collapseMode.value = canCollapse.value && fitScale(detailed.value) < collapseBelow ? 'auto' : undefined
   const scale = fitScale(graph.value)
   frame(graph.value, !compact.value && props.activeRow ? Math.max(0.72, scale) : scale)
   if (props.activeRow) locate(props.activeRow)
   gliding.value = false
 }
 function collapse() {
-  compact.value = true
+  collapseMode.value = 'manual'
   frame(graph.value)
 }
 function expand(scale = 1, x?: number, y?: number) {
@@ -284,7 +285,7 @@ function expand(scale = 1, x?: number, y?: number) {
           )
         })
   const id = anchor?.node.id ?? props.activeRow?.nodeId ?? props.selected
-  compact.value = false
+  collapseMode.value = undefined
   frame(graph.value, scale)
   manual()
   const card = graph.value.nodes.find((item) => item.node.id === id)
@@ -452,6 +453,8 @@ watch(
           icon,
           label,
           name,
+          qualifier,
+          subject,
           comment,
           title,
           count,
@@ -480,7 +483,11 @@ watch(
           >
             <component :is="icon" aria-hidden="true" />
             <span class="heading">
-              <strong class="name">{{ labelMode === 'comment' && comment ? comment : name }}</strong>
+              <strong v-if="labelMode === 'comment' && comment" class="name">{{ comment }}</strong>
+              <strong v-else class="field-name" :class="{ wrapped: labelMode !== 'both' || !comment }">
+                <span v-if="qualifier" class="name schema">{{ qualifier }}.</span>
+                <span class="name">{{ subject }}</span>
+              </strong>
               <small v-if="labelMode === 'both' && comment" class="name remark">{{ comment }}</small>
             </span>
             <small class="kind-label" :class="{ amber: node.issue }">
@@ -572,10 +579,8 @@ watch(
           <strong class="object">
             <span v-if="labelMode === 'comment' && comment">{{ comment }}</span>
             <template v-else>
-              <span v-if="node.schema || node.database" class="schema">
-                {{ [node.database, node.schema].filter(Boolean).join('.') }}.
-              </span>
-              <span>{{ node.name }}{{ node.version ? ' · ' + node.version : '' }}</span>
+              <span v-if="qualifier" class="schema">{{ qualifier }}.</span>
+              <span>{{ subject }}</span>
               <span v-if="labelMode === 'both' && comment" class="remark">{{ comment }}</span>
             </template>
           </strong>
@@ -842,6 +847,18 @@ marker {
 .field-head strong {
   font-size: 1.08em;
 }
+.field-name {
+  display: flex;
+  min-width: 0;
+  line-height: 1.05;
+}
+.field-name.wrapped {
+  flex-wrap: wrap;
+}
+.field-name .schema {
+  color: var(--sub);
+  font-weight: 500;
+}
 .heading {
   display: grid;
   min-width: 0;
@@ -1049,8 +1066,13 @@ marker {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.object .schema {
+.object .schema,
+.field-name .schema {
   flex-shrink: 4;
+}
+.overview .object .schema + span {
+  flex-shrink: 0;
+  max-width: 100%;
 }
 .object .remark {
   margin-left: 7px;

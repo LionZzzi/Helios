@@ -421,22 +421,11 @@ async function localRefresh(p: Profile, n: Node) {
   await expand(p, n)
 }
 function lineage(p: Profile, n: Node, dependencies = false) {
-  const sql = dependencies ? '' : 'SELECT * FROM ' + pathOf(p, n)
   void inspectLineage(
-    {
-      key: '',
-      id: p.id,
-      db: n.db,
-      schema: n.schema,
-      title: n.label,
-      sql,
-      type: 'query',
-      refresh: 0,
-      dirty: false,
-      busy: false,
-    },
-    sql,
-    dependencies ? { schema: n.schema, name: n.label } : undefined,
+    { id: p.id, db: n.db, schema: n.schema },
+    dependencies
+      ? { mode: 'dependencies', object: { schema: n.schema, name: n.label } }
+      : { mode: 'upstream', sql: 'SELECT * FROM ' + pathOf(p, n), definitions: n.kind !== 'table' },
   )
 }
 </script>
@@ -604,7 +593,10 @@ function lineage(p: Profile, n: Node, dependencies = false) {
               <Network />
               查看依赖与影响
             </button>
-            <button @click="lineage(menu.p, menu.n)" title="生成 SELECT * 并在本地分析">
+            <button
+              @click="lineage(menu.p, menu.n)"
+              title="读取字段和可见视图定义，追踪上游来源，不执行生成的 SQL"
+            >
               <Network />
               分析血缘
             </button>

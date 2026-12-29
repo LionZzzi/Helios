@@ -63,14 +63,22 @@ const showFlow = computed(
         props.trace.rows.size < 12 &&
         [...props.trace.rows].some((r) => (props.fields?.up.get(r)?.length ?? 0) > 1))),
 )
-const influences = computed(
-  () =>
-    props.fields?.influences.filter((i) =>
-      props.activeRow
-        ? i.source === props.activeRow || i.targets.includes(props.activeRow)
-        : i.targets.some((r) => r.nodeId === props.node.id),
-    ) ?? [],
-)
+const influences = computed(() => {
+  const seen = new Set<string>()
+  return (
+    props.fields?.influences.filter(({ source, targets, condition }) => {
+      const relevant = props.activeRow
+        ? source === props.activeRow || targets.includes(props.activeRow)
+        : targets.some((r) => r.nodeId === props.node.id)
+      // A view predicate can affect every projected column. Keep distinct SQL jump locations.
+      if (!relevant || condition.range) return relevant
+      const key = JSON.stringify([source.nodeId, source.index, condition.role])
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    }) ?? []
+  )
+})
 function openTab(section: typeof tab.value) {
   tab.value = section
   collapsed.value = false

@@ -1,16 +1,20 @@
 import type { Page } from '@playwright/test'
-import type { Request } from '../src/types'
+import type { Kind, Request } from '../src/types'
 
 // Intercept desktop commands in the isolated Playwright page only.
-export async function connectTestSession(page: Page, run: (request: Request) => unknown) {
+export async function connectTestSession(
+  page: Page,
+  run: (request: Request) => unknown,
+  kind: Kind = 'mysql',
+) {
   await page.exposeFunction('runTestCommand', run)
-  await page.addInitScript(() => {
+  await page.addInitScript((kind) => {
     const profile = {
-      id: 'test-mysql',
+      id: 'test-' + kind,
       name: '测试连接',
-      kind: 'mysql',
+      kind,
       host: 'db.test',
-      port: 3306,
+      port: kind === 'postgres' ? 5432 : 3306,
       user: 'tester',
       database: 'main',
       remember: true,
@@ -26,7 +30,8 @@ export async function connectTestSession(page: Page, run: (request: Request) => 
         invoke: async (command: string, args: { request: Request }) => {
           if (command.startsWith('plugin:') || ['ping', 'disconnect', 'save_secret'].includes(command))
             return
-          if (command === 'connect') return { version: '8.4', database: profile.database }
+          if (command === 'connect')
+            return { version: kind === 'postgres' ? '18' : '8.4', database: profile.database }
           if (command !== 'run') throw Error(command)
           if (args.request.action === 'databases') return [[profile.database]]
           if (args.request.action === 'catalog') return []
@@ -34,7 +39,7 @@ export async function connectTestSession(page: Page, run: (request: Request) => 
         },
       },
     })
-  })
+  }, kind)
   await page.goto('/')
   await page.locator('.tree-row.root').click()
   await page.locator('.root .online').waitFor()

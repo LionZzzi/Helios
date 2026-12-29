@@ -178,6 +178,17 @@ function followSource(id: string, column: string) {
   nav.select(id, fields.value?.find(id, column))
 }
 const issues = computed(() => supplement.value?.nodes.filter((n) => n.issue) ?? [])
+const emptyFieldHint = computed(() => {
+  if (loading.value) return '正在读取字段和视图依赖…'
+  if (fields.value?.links.length || !physical.value) return
+  const wildcard = nodes.value.some((n) =>
+    n.fields.some((f) => f.name === '*' && f.sources.length === 1 && f.sources[0].column === '*'),
+  )
+  if (!wildcard) return
+  if (showSupplement.value) return issues.value.length ? '未能展开 *，请检查对象和读取权限' : undefined
+  if (supplement.value) return '点击「显示补充」查看 * 对应的字段'
+  return profile.value ? '点击「补充元数据」展开 * 对应的字段' : '连接数据库并补充元数据后可展开 *'
+})
 const relationCount = computed(() => {
   if (!fields.value) return edges.value.length + ' 条关系'
   const uncertain = fields.value.links.filter((e) => e.unverified).length
@@ -363,7 +374,7 @@ function manageConnections() {
             字段血缘
           </button>
         </div>
-        <small v-if="result" class="counts">
+        <small v-if="result && !loading" class="counts">
           <template v-if="nav.isolated && nav.trace">
             {{ nav.trace.rows.size }} 个字段 · {{ nav.trace.links.size }} 条字段关系
           </template>
@@ -407,6 +418,10 @@ function manageConnections() {
           >
             显示补充
           </button>
+        </div>
+        <div v-else-if="loading && !objectMode" class="static-key" role="status">
+          <LoaderCircle class="spin" />
+          正在补充元数据…
         </div>
         <div v-else-if="!objectMode && !runtime" class="static-key">
           <Unplug />
@@ -464,7 +479,7 @@ function manageConnections() {
           {{ profile?.name }} / {{ database
           }}{{ profile?.kind === 'postgres' ? ' / ' + (schema.trim() || 'public') : '' }}
         </span>
-        <FieldNavigationBar v-if="fields" :fields :nav>
+        <FieldNavigationBar v-if="fields" :fields :nav :empty-hint="emptyFieldHint">
           <FieldSearch ref="finder" :fields :nodes @select="nav.select" />
         </FieldNavigationBar>
       </div>

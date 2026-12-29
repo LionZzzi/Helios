@@ -135,7 +135,7 @@ function currentSql() {
 }
 function analyzeSelection() {
   const sel = cm.state.selection.main
-  void inspectLineage(t, sel.empty ? t.sql : cm.state.sliceDoc(sel.from, sel.to))
+  void inspectLineage(t, { mode: 'sql', sql: sel.empty ? t.sql : cm.state.sliceDoc(sel.from, sel.to) })
 }
 function selectResult(i: number, asPlan = false) {
   selected.value = i

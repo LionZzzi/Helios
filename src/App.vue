@@ -182,7 +182,7 @@ onBeforeUnmount(() => {
       <button
         v-if="active?.type === 'query'"
         :disabled="!active.sql.trim()"
-        @click="inspectLineage(active, active.sql)"
+        @click="inspectLineage(active, { mode: 'sql', sql: active.sql })"
       >
         <FileInput />
         从当前查询导入

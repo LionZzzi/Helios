@@ -40,6 +40,10 @@ type Confirmation = {
   danger?: boolean
   answer: (yes: boolean) => void
 }
+type LineageSource =
+  | { mode: 'sql'; sql: string }
+  | { mode: 'upstream'; sql: string; definitions: boolean }
+  | { mode: 'dependencies'; object: Table }
 export const w = reactive({
   profiles: stored<Profile[]>('profiles', []),
   recentIds: stored<string[]>('recentIds', []),
@@ -57,8 +61,7 @@ export const w = reactive({
   lineageFlow: stored<boolean | null>('lineageFlow', null),
   module: 'database' as 'database' | 'lineage',
   lineageInput: null as null | {
-    object?: Table
-    sql: string
+    source: LineageSource
     dialect: Kind
     id: string
     db: string
@@ -248,13 +251,12 @@ watch(() => [w.revision, ...w.online], forgetCatalog, { flush: 'sync' })
 export const profiles = computed(() => w.profiles)
 export const active = computed(() => w.tabs.find((t) => t.key === w.current))
 export const profileFor = (id: string) => profiles.value.find((p) => p.id === id)
-export async function inspectLineage(t: Tab, sql: string, object?: Table) {
-  if (!object && !sql.trim()) return notify('请先输入 SQL')
+export async function inspectLineage(t: Pick<Tab, 'id' | 'db' | 'schema'>, source: LineageSource) {
+  if (source.mode !== 'dependencies' && !source.sql.trim()) return notify('请先输入 SQL')
   if (w.lineageDirty && !(await ask('替换血缘分析中的 SQL？', '血缘面板中编辑的内容将被替换。', '替换')))
     return
   w.lineageInput = {
-    object,
-    sql,
+    source,
     dialect: profileFor(t.id)?.kind ?? 'mysql',
     id: t.id,
     db: t.db,

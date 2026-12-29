@@ -32,8 +32,11 @@ export function useLineage() {
   let job: Worker | undefined
   let timer: number | undefined
   let request: AbortController | undefined
+  let supplementAfterParse = false
 
   function resetCatalog() {
+    // Changing the target while the worker is running also cancels the pending tree lookup.
+    supplementAfterParse = false
     request?.abort()
     request = undefined
     loading.value = false
@@ -66,7 +69,7 @@ export function useLineage() {
       ''
     )
   }
-  function analyze() {
+  function analyzeSql(fromTree = false) {
     invalidate()
     if (!sql.value.trim()) return
     if (sql.value.length > 250000) {
@@ -83,12 +86,16 @@ export function useLineage() {
       return
     }
     job = worker
+    supplementAfterParse = fromTree
     function finish(data?: LineageResult, reason = '') {
       if (job !== worker) return
+      const source =
+        supplementAfterParse && data?.nodes.find((n) => n.kind === 'table' || n.kind === 'view')
       invalidate()
       result.value = data
-      if (data) selected.value = output(data)
+      if (data) selected.value = source ? source.id : output(data)
       error.value = reason
+      if (source) void supplementFromDatabase()
     }
     worker.onmessage = ({ data }) => finish(data.result, data.error)
     worker.onerror = (e) => {
@@ -108,7 +115,7 @@ export function useLineage() {
       ) || ''
     schema.value = preferredSchema || 'public'
   }
-  // Preselecting a live session is local only. No catalog call until the user requests one.
+  // Preselecting a live session alone never requests catalog data.
   watch(
     available,
     (list) => {
@@ -126,22 +133,29 @@ export function useLineage() {
     () => w.lineageInput,
     (input) => {
       if (!input) return
-      sql.value = input.sql
+      const { source } = input
+      sql.value = source.mode === 'dependencies' ? '' : source.sql
       dialect.value = input.dialect
       if (w.online.has(input.id)) setConnection(input.id, input.db, input.schema)
       w.lineageDirty = false
       w.lineageInput = null
-      if (input.object) {
+      // Never follow a fallback connection or database if the tree target disappeared.
+      const sameTarget = profile.value?.id === input.id && database.value === input.db
+      if (source.mode === 'dependencies') {
         invalidate()
         objectMode.value = true
         selected.value = 'root'
         result.value = {
-          nodes: [{ id: 'root', kind: 'table', ...input.object, fields: [] }],
+          nodes: [{ id: 'root', kind: 'table', ...source.object, fields: [] }],
           edges: [],
           warnings: [],
         }
-        void supplementFromDatabase()
-      } else analyze()
+        if (sameTarget) void supplementFromDatabase()
+        else catalogError.value = '原连接或数据库已不可用，请重新选择。'
+      } else {
+        if (source.mode === 'upstream') definitions.value = source.definitions
+        analyzeSql(source.mode === 'upstream' && sameTarget)
+      }
     },
     { immediate: true },
   )
@@ -207,7 +221,7 @@ export function useLineage() {
     current,
     physical,
     matched,
-    analyze,
+    analyze: () => analyzeSql(),
     clearInput,
     supplementFromDatabase,
     resetCatalog,
