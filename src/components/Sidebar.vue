@@ -420,8 +420,8 @@ async function localRefresh(p: Profile, n: Node) {
   n.fields = undefined
   await expand(p, n)
 }
-function lineage(p: Profile, n: Node) {
-  const sql = 'SELECT * FROM ' + pathOf(p, n)
+function lineage(p: Profile, n: Node, dependencies = false) {
+  const sql = dependencies ? '' : 'SELECT * FROM ' + pathOf(p, n)
   void inspectLineage(
     {
       key: '',
@@ -436,6 +436,7 @@ function lineage(p: Profile, n: Node) {
       busy: false,
     },
     sql,
+    dependencies ? { schema: n.schema, name: n.label } : undefined,
   )
 }
 </script>
@@ -606,7 +607,11 @@ function lineage(p: Profile, n: Node) {
               <FileCode2 />
               查看 DDL
             </button>
-            <button @click="lineage(menu.p, menu.n)">
+            <button @click="lineage(menu.p, menu.n, true)" title="查询可见的上下游视图并解析可读定义">
+              <Network />
+              查看依赖与影响
+            </button>
+            <button @click="lineage(menu.p, menu.n)" title="生成 SELECT * 并在本地分析">
               <Network />
               分析血缘
             </button>

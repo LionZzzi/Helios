@@ -1,7 +1,17 @@
 import mysql from 'node-sql-parser/build/mysql.js'
 import postgresql from 'node-sql-parser/build/postgresql.js'
 import type { AST, Create, Select } from 'node-sql-parser/build/mysql.js'
-import type { LineageDialect, LineageEdge, LineageField, LineageNode, LineageResult } from './model'
+import { positions, statementsOf, type Statement } from './locations'
+import type {
+  Condition,
+  SqlRange,
+  StatementInfo,
+  LineageDialect,
+  LineageEdge,
+  LineageField,
+  LineageNode,
+  LineageResult,
+} from './model'
 
 // 5.4 的两个方言共用类型声明，但视图、标识符和 WITH 的实际结构不同。
 type Relation = { db?: string | null; schema?: string; table?: string; view?: string }
@@ -56,6 +66,9 @@ function addSource(field: LineageField, nodeId: string, column: string) {
 
 function merge(field: LineageField, other: LineageField, separator: string) {
   field.direct = false
+  field.transformation = '合并'
+  if (other.ranges) (field.ranges ??= []).push(...other.ranges)
+  if (other.conditions) (field.conditions ??= []).push(...other.conditions)
   if (other.expression !== field.expression) field.expression += separator + other.expression
   for (const { nodeId, column } of other.sources) addSource(field, nodeId, column)
   if (other.unresolved) field.unresolved = [...new Set([...(field.unresolved ?? []), ...other.unresolved])]
@@ -63,46 +76,99 @@ function merge(field: LineageField, other: LineageField, separator: string) {
 
 export function analyze(sql: string, dialect: LineageDialect): LineageResult {
   const parser = dialect === 'mysql' ? new mysql.Parser() : new postgresql.Parser()
-  const options = { database: dialect === 'mysql' ? 'mysql' : 'postgresql', trimQuery: false }
-  let statements: AST[]
-  try {
-    const ast = parser.astify(sql, options)
-    statements = Array.isArray(ast) ? ast.flat() : [ast]
-  } catch (error) {
-    const at = (error as { location?: { start: { line: number; column: number } } }).location?.start
-    throw new Error(
-      at ? `SQL 解析失败，请检查第 ${at.line} 行第 ${at.column} 列附近` : 'SQL 解析失败，请检查语法或方言',
-    )
+  const options = {
+    database: dialect === 'mysql' ? 'mysql' : 'postgresql',
+    trimQuery: false,
+    parseOptions: { includeLocations: true },
   }
-
+  const statements: { ast: AST; source: Statement; info: StatementInfo }[] = []
+  const diagnostics: StatementInfo[] = []
+  let statementIndex = 0
+  let position: ReturnType<typeof positions>
+  for (const source of statementsOf(sql, dialect)) {
+    const info: StatementInfo = {
+      index: diagnostics.length + 1,
+      line: source.line,
+      operation: source.tokens[0].word.slice(0, 24),
+    }
+    diagnostics.push(info)
+    try {
+      const ast = parser.astify(sql.slice(source.start, source.end), options)
+      const list = Array.isArray(ast) ? ast.flat() : [ast]
+      if (list.length !== 1 || !list[0]) throw Error()
+      info.operation = list[0].type.toUpperCase()
+      statements.push({ ast: list[0], source, info })
+    } catch (error) {
+      const at = (error as { location?: { start: { line: number; column: number } } }).location?.start
+      info.issue = at
+        ? `SQL 解析失败，请检查第 ${source.line + at.line - 1} 行第 ${at.column} 列附近`
+        : 'SQL 解析失败，请检查语法或方言'
+    }
+  }
+  if (!statements.length && diagnostics[0]?.issue) throw Error(diagnostics[0].issue)
   const nodes: LineageNode[] = []
   const edges = new Map<string, LineageEdge>()
   const warnings = new Set<string>()
   const objects = new Map<string, LineageNode>()
   const reads = new Map<LineageNode, Set<string>>()
+  const mentions = new Map<LineageNode, Map<string, SqlRange[]>>()
+  const predecessors = new Map<LineageNode, LineageNode>()
+  const partialUpdates = new Set<LineageNode>()
   let subqueries = 0
 
   function node(kind: LineageNode['kind'], name: string): LineageNode {
-    const item = { kind, name, id: 'n' + (nodes.length + 1), fields: [] }
+    const item: LineageNode = {
+      kind,
+      name,
+      statement: statementIndex,
+      id: 'n' + (nodes.length + 1),
+      fields: [],
+    }
     nodes.push(item)
     return item
   }
 
-  function physical(ref: Relation) {
+  function physical(ref: Relation, write?: LineageNode['write']) {
     const name = ref.table ?? ref.view!
     const database = dialect === 'mysql' || ref.schema ? ref.db : undefined
     const schema = dialect === 'postgres' ? (ref.schema ?? ref.db) : undefined
     const key = JSON.stringify([database, schema, name])
-    let item = objects.get(key)
+    let item = write ? undefined : objects.get(key)
     if (!item) {
       item = node('table', name)
       if (schema) item.schema = schema
       if (database) item.database = database
-      objects.set(key, item)
+      if (!write) objects.set(key, item)
       reads.set(item, new Set())
     }
     if (ref.view) item.kind = 'view'
+    if (write) item.write = write
     return item
+  }
+
+  // Publish only after resolving the statement's reads. A later write must
+  // never become the source of an earlier read (including INSERT ... SELECT).
+  function publish(item: LineageNode) {
+    const key = JSON.stringify([item.database, item.schema, item.name])
+    const before = objects.get(key)
+    if (before) {
+      before.version = before.write ? '第 ' + before.statement + ' 句' : '初始'
+      item.version = '第 ' + statementIndex + ' 句'
+      if (item.write !== 'CREATE') {
+        predecessors.set(item, before)
+        link(before, item)
+      }
+    }
+    objects.set(key, item)
+  }
+  function remember(source: LineageNode, column: string, at?: SqlRange) {
+    reads.get(source)?.add(column)
+    if (!at) return
+    const map = mentions.get(source) ?? new Map<string, SqlRange[]>()
+    const ranges = map.get(column) ?? []
+    ranges.push(at)
+    map.set(column, ranges)
+    mentions.set(source, map)
   }
 
   function link(source: LineageNode, target: LineageNode) {
@@ -140,6 +206,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     }
 
     function branch(stmt: Select) {
+      const projections = position.next()
       const local: Binding[] = []
       const scope = [local, ...outer]
       const aliases = new Set<string>()
@@ -152,21 +219,39 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         return child
       }
 
-      function visit(value: unknown, field?: LineageField, allowAlias = false) {
+      function visit(value: unknown, field?: LineageField, role?: Condition['role']) {
         if (!value || typeof value !== 'object') return
         const ref = value as Relation & { type?: string; ast?: Select; column?: unknown }
         if (ref.ast || ref.type === 'select') {
           const child = subquery(ref.ast ?? (value as Select))
-          if (field && child.fields.length === 1) addSource(field, child.id, child.fields[0].name)
+          if (child.fields.length === 1) {
+            const column = child.fields[0].name
+            if (role) ((field ?? target).conditions ??= []).push({ nodeId: child.id, column, role })
+            else if (field) addSource(field, child.id, column)
+          }
           return
         }
         if (ref.type !== 'column_ref') {
-          for (const child of Object.values(value)) visit(child, field, allowAlias)
+          for (const [key, child] of Object.entries(value)) {
+            if (key === 'loc') continue
+            const usage =
+              key === 'over' || ref.type === 'window'
+                ? 'WINDOW'
+                : (ref.type === 'when' && key === 'cond') || (ref.type === 'case' && key === 'expr')
+                  ? 'CASE'
+                  : role
+            visit(child, field, usage)
+          }
           return
         }
         const column = identifier(ref.column)
         const qualifier = [ref.db, ref.schema, ref.table].map(identifier).filter(Boolean).join('.')
-        if (allowAlias && !qualifier && aliases.has(column.toLowerCase())) return
+        if (
+          (role === 'ORDER BY' || role === 'GROUP BY' || role === 'HAVING') &&
+          !qualifier &&
+          aliases.has(column.toLowerCase())
+        )
+          return
         const matches = resolve(scope, qualifier)
         const shared =
           !qualifier && (column === '*' || (matches === local && local.length === 2 && using.has(column)))
@@ -185,8 +270,12 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
           const source = match.node
           if (!source) continue
           if (!local.includes(match)) link(source, target)
-          reads.get(source)?.add(column)
-          if (field) addSource(field, source.id, column)
+          const range = position.reference(ref, column, qualifier, field?.ranges?.[0], role?.split(' ')[0])
+          remember(source, column, range)
+          if (role) {
+            const owner = field ?? target
+            ;(owner.conditions ??= []).push({ nodeId: source.id, column, role, range })
+          } else if (field) addSource(field, source.id, column)
         }
       }
 
@@ -213,32 +302,51 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
               [input.schema, input.table].filter(Boolean).join('.'),
               [input.db, input.schema, input.table].filter(Boolean).join('.'),
             ]
+        if (source) (target.inputIds ??= []).push(source.id)
         local.push({ names: names.filter((name): name is string => !!name), node: source })
-        visit(input.on)
+        visit(input.on, undefined, 'JOIN')
         for (const key of input.using ?? []) {
           using.add(identifier(key))
           if (local.length !== 2) warnings.add('多表 USING 的左侧来源不确定')
           for (const { node } of local.length === 2 ? local : local.slice(-1))
-            if (node) reads.get(node)?.add(identifier(key))
+            if (node) {
+              const column = identifier(key)
+              const range = position.reference(key, column, '', undefined, 'USING')
+              remember(node, column, range)
+              ;(target.conditions ??= []).push({ nodeId: node.id, column, role: 'JOIN', range })
+            }
         }
       }
 
-      const fields = stmt.columns.map(({ expr, as }) => {
+      const fields = stmt.columns.map(({ expr, as }, i) => {
         const alias = identifier(as)
         if (alias) aliases.add(alias.toLowerCase())
         const field: LineageField = { name: '', expression: '', sources: [] }
+        if (projections[i]) field.ranges = [projections[i]]
         visit(expr, field)
         // A single input is not sufficient: SUM(x), CASE and casts change its meaning.
         if (expr.type === 'column_ref' && !('array_index' in expr) && !expr.collate) field.direct = true
         field.expression = expression(expr)
         field.name = alias || (expr.type === 'column_ref' && identifier(expr.column)) || field.expression
+        field.transformation = field.direct
+          ? alias && alias !== identifier(expr.column)
+            ? '改名'
+            : '直传'
+          : /^COUNT\s*\(\s*\*\s*\)/i.test(field.expression)
+            ? '行数统计'
+            : expr.type === 'aggr_func'
+              ? '聚合'
+              : '计算'
         return field
       })
-      visit([stmt.where, stmt.window, stmt.distinct])
-      visit([stmt.groupby, stmt.having], undefined, true)
+      visit(stmt.where, undefined, 'WHERE')
+      visit(stmt.window, undefined, 'WINDOW')
+      visit(stmt.distinct, undefined, 'DISTINCT')
+      visit(stmt.groupby, undefined, 'GROUP BY')
+      visit(stmt.having, undefined, 'HAVING')
       // UNION 末尾的 ORDER BY 引用合并后的输出列。
       if ((stmt === select && !unions.length) || stmt.parentheses_symbol)
-        visit(stmt.orderby, undefined, true)
+        visit(stmt.orderby, undefined, 'ORDER BY')
       for (const { body, operator } of unions) combine(fields, branch(body), operator)
       return fields
     }
@@ -256,45 +364,113 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     }
     const fields = branch(select)
     for (let part = select; part._next; part = part._next) combine(fields, branch(part._next), part.set_op)
-    const previous = new Map(target.fields.map((field) => [field.name, field]))
     let wildcard = false
     fields.forEach((field, i) => {
       if (field.name === '*') wildcard = true
       if (!wildcard && names[i]) field.name = identifier(names[i])
-      const existing = previous.get(field.name)
-      if (existing) merge(existing, field, '\n')
-      else target.fields.push(field)
+      target.fields.push(field)
     })
     if (names.length && (wildcard || names.length > fields.length))
       warnings.add('部分目标字段无法按位置映射')
   }
 
-  const multipleResults = statements.filter((stmt) => stmt.type === 'select').length > 1
+  const multipleResults = statements.filter(({ ast }) => ast.type === 'select').length > 1
   let resultIndex = 0
-  for (const stmt of statements) {
+  for (const { ast: stmt, source, info } of statements) {
+    statementIndex = info.index
+    position = positions(source)
     if (stmt.type === 'select') {
       query(stmt, node('result', multipleResults ? '查询结果 ' + ++resultIndex : '查询结果'))
       if ('into' in stmt && (stmt.into as { position?: string })?.position)
-        warnings.add('暂不支持 SELECT INTO 的写入目标')
+        info.issue = '暂不支持 SELECT INTO 的写入目标'
     } else if (stmt.type === 'insert' && stmt.values?.type === 'select') {
-      query(stmt.values, physical(stmt.table[0]), stmt.columns ?? [])
+      const target = physical(stmt.table[0], 'INSERT')
+      query(stmt.values, target, stmt.columns ?? [])
+      publish(target)
       if (!stmt.columns?.length) warnings.add('INSERT 未指定目标列，字段名称沿用 SELECT 的输出')
       if (stmt.returning || stmt.on_duplicate_update || ('conflict' in stmt && stmt.conflict))
-        warnings.add('INSERT 仅分析 SELECT 部分')
+        info.issue = 'INSERT 仅分析 SELECT 部分'
     } else if (stmt.type === 'create') {
       const { view, select, table, query_expr, columns } = stmt as CreateAs
       const dest = view ?? (Array.isArray(table) ? table[0] : table)
       const body = select ?? query_expr
-      if (dest && body?.type === 'select') query(body, physical(dest), columns ?? [])
-      else warnings.add(`已跳过不支持的 CREATE ${stmt.keyword.toUpperCase()} 语句`)
-    } else warnings.add(`已跳过不支持的 ${stmt.type.toUpperCase()} 语句`)
+      if (dest && body?.type === 'select') {
+        const target = physical(dest, 'CREATE')
+        query(body, target, columns ?? [])
+        publish(target)
+      } else info.issue = `已跳过不支持的 CREATE ${stmt.keyword.toUpperCase()} 语句`
+    } else if (stmt.type === 'update' || stmt.type === 'delete') {
+      const dml = stmt as unknown as {
+        table: Input[]
+        from?: Input[]
+        set?: { column: unknown; value: unknown; table?: string }[]
+        where: unknown
+        with?: unknown
+        returning?: unknown
+        using?: unknown
+        limit?: unknown
+      }
+      const deleting = stmt.type === 'delete'
+      const from = deleting ? dml.from : [...dml.table, ...(dml.from ?? [])]
+      const base = from?.[0]
+      if (
+        !base?.table ||
+        dml.table.length !== 1 ||
+        dml.using ||
+        (deleting && from?.length !== 1) ||
+        (!deleting &&
+          !dml.set?.every((c) => identifier(c.column) && (!c.table || c.table === (base.as || base.table))))
+      ) {
+        info.issue = '已跳过复杂的 ' + info.operation + ' 写入'
+        continue
+      }
+      const target = physical(base, deleting ? 'DELETE' : 'UPDATE')
+      if (!deleting && (dml.where || dml.from?.length || dml.limit)) partialUpdates.add(target)
+      const columns = deleting ? [] : dml.set!.map((c) => ({ expr: c.value, as: identifier(c.column) }))
+      query(
+        { type: 'select', with: dml.with, from, columns, where: dml.where } as unknown as Select,
+        target,
+      )
+      publish(target)
+      if (dml.returning) info.issue = '未展开 RETURNING 的输出'
+      if (!deleting && dialect === 'mysql' && columns.length > 1)
+        warnings.add('多个 UPDATE 赋值按语句前的列值分析，请核对顺序')
+    } else info.issue = `已跳过不支持的 ${info.operation} 语句`
   }
-  if (!nodes.length) throw new Error('未找到可分析的 SELECT 查询')
+  for (const info of diagnostics)
+    if (info.issue) warnings.add(`第 ${info.index} 句 · ${info.issue}，后续依赖可能不完整`)
+  if (!nodes.length) throw new Error([...warnings].join('\n') || '未找到可分析的 SELECT 查询')
 
-  // 脚本中的目标表可能再次被读取，保留之前的写入映射。
+  // Work backwards to carry unmodified columns and previous rows forward.
+  for (const [item, previous] of [...predecessors].reverse()) {
+    const fields = new Map(item.fields.map((f) => [f.name, f]))
+    const keep = new Set([...reads.get(item)!, ...previous.fields.map((f) => f.name)])
+    if (item.write === 'INSERT' || partialUpdates.has(item)) for (const f of item.fields) keep.add(f.name)
+    for (const name of keep) {
+      if (name === '*') continue
+      let field = fields.get(name)
+      if (field && item.write === 'UPDATE' && !partialUpdates.has(item)) continue
+      if (!field) {
+        field = { name, expression: name, sources: [], direct: true, transformation: '保留原值' }
+        item.fields.push(field)
+      } else {
+        field.direct = false
+        field.transformation = '合并'
+      }
+      remember(previous, name)
+      addSource(field, previous.id, name)
+    }
+  }
   for (const [table, columns] of reads) {
     for (const field of table.fields) columns.delete(field.name)
-    for (const name of columns) table.fields.push({ name, expression: name, sources: [] })
+    for (const name of columns)
+      table.fields.push({ name, expression: name, sources: [], ranges: mentions.get(table)?.get(name) })
   }
-  return { nodes, edges: [...edges.values()], warnings: [...warnings] }
+  for (const [source, refs] of mentions) {
+    for (const field of source.fields) {
+      if (field.sources.length || source.kind === 'cte' || source.kind === 'subquery' || source.write)
+        field.references = refs.get(field.name)
+    }
+  }
+  return { nodes, edges: [...edges.values()], warnings: [...warnings], statements: diagnostics }
 }

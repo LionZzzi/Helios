@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import {
   Table2,
+  Maximize2,
+  Minimize2,
+  ArrowDownUp,
+  ArrowLeftRight,
+  FolderOpen,
+  Filter,
   Columns3,
   Network,
   FileCode2,
@@ -19,21 +25,26 @@ import {
   Info,
   Unplug,
 } from '@lucide/vue'
-import { ask, w } from '../work'
+import { openSql, message } from '../api'
+import { ask, w, notify } from '../work'
 import { demoId } from '../types'
 import { sampleSql, useLineage } from '../lineage/useLineage'
-import { labelModes, objectName, type LabelMode } from '../lineage/model'
-import { fieldGraph } from '../lineage/fields'
+import { labelModes, objectName, type LabelMode, type SqlRange, type LineageResult } from '../lineage/model'
+import { fieldGraph, type FieldRow } from '../lineage/fields'
 import { useFieldNavigation } from '../lineage/navigation'
 import SidePanel from './SidePanel.vue'
 import LineageEditor from './LineageEditor.vue'
 import LineageDetails from './LineageDetails.vue'
 import LineageGraph from './LineageGraph.vue'
 import FieldNavigationBar from './FieldNavigationBar.vue'
+import LineageFiles from './LineageFiles.vue'
 import FieldSearch from './FieldSearch.vue'
 
 const {
   sql,
+  objectMode,
+  definitions,
+  loadRuns,
   dialect,
   result,
   supplement,
@@ -62,22 +73,131 @@ const {
 } = useLineage()
 const editorWidth = ref(334)
 const editorOpen = ref(true)
+const editor = ref<InstanceType<typeof LineageEditor>>()
+const focus = ref(false)
+const vertical = ref(false)
+const conditions = ref(false)
+const depth = ref(-1)
+const hovered = shallowRef<FieldRow>()
+const preview = shallowRef<FieldRow>()
+const runtime = computed(() => nodes.value.some((n) => n.kind === 'job'))
+async function runImport(data: LineageResult) {
+  if (w.lineageDirty && !(await ask('导入运行事件？', '当前面板的 SQL 将被替换。', '导入'))) return
+  fieldMode.value = false
+  loadRuns(data)
+}
+const scope = computed(() =>
+  runtime.value
+    ? '本地运行事件 · 按数据集合并'
+    : objectMode.value
+      ? showSupplement.value
+        ? '当前库 · 可见视图'
+        : '对象 · 尚未检查下游'
+      : showSupplement.value
+        ? '当前脚本与可见上游'
+        : '当前脚本',
+)
+async function appendSql() {
+  try {
+    const file = await openSql()
+    if (!file) return
+    const header = '-- 文件 ' + file.name.replace(/[\r\n]/g, ' ') + '\n'
+    sql.value = (isExample.value || !sql.value.trim() ? '' : sql.value + '\n;\n') + header + file.sql
+    w.lineageDirty = true
+    analyze()
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
+function locate(range: SqlRange) {
+  focus.value = false
+  editorOpen.value = true
+  const from =
+    range.from < 0
+      ? sql.value
+          .split('\n')
+          .slice(0, range.line - 1)
+          .reduce((n, line) => n + line.length + 1, 0)
+      : range.from
+  const to =
+    range.to < 0
+      ? sql.value.indexOf('\n', from) < 0
+        ? sql.value.length
+        : sql.value.indexOf('\n', from)
+      : range.to
+  nextTick(() => editor.value?.mark({ ...range, from, to }))
+}
+
 const fieldMode = ref(false)
 const labelMode = ref<LabelMode>('both')
 // Details also need the confirmed column mappings in an enriched table view.
-const fieldData = computed(() =>
-  result.value && (fieldMode.value || showSupplement.value) ? fieldGraph(nodes.value) : undefined,
-)
+const fieldData = computed(() => (result.value ? fieldGraph(nodes.value, conditions.value) : undefined))
 const fields = computed(() => (fieldMode.value ? fieldData.value : undefined))
 const nav = useFieldNavigation(fields, selected)
+const mark = computed(() => (hovered.value ?? nav.active)?.ranges?.[0])
+const index = computed(() =>
+  [...(fieldData.value?.rows.values() ?? [])]
+    .flatMap((rows) =>
+      rows.flatMap((row) =>
+        [...(row.ranges ?? []), ...(row.references ?? [])].map((range) => ({ range, row })),
+      ),
+    )
+    .sort((a, b) => a.range.to - a.range.from - (b.range.to - b.range.from)),
+)
+function atOffset(pos?: number) {
+  if (pos === undefined) return
+  return index.value.find(({ range }) => range.from <= pos && pos < range.to)?.row
+}
+function fromEditor(pos: number) {
+  const row = atOffset(pos)
+  if (!row) return
+  fieldMode.value = true
+  nextTick(() => nav.select(row.nodeId, row))
+}
+function pick(id: string, row?: FieldRow) {
+  if (row && !fieldMode.value) {
+    fieldMode.value = true
+    nextTick(() => nav.select(id, row))
+  } else nav.select(id, row)
+}
+function edge(id: string, row?: FieldRow) {
+  pick(id, row)
+  const range =
+    row?.ranges?.[0] ??
+    nodes.value.find((n) => n.id === id)?.fields.find((f) => f.ranges?.length)?.ranges?.[0]
+  if (range) locate(range)
+}
+watch(fieldData, () => {
+  hovered.value = undefined
+  preview.value = undefined
+})
+watch(result, () => {
+  focus.value = false
+  depth.value = -1
+})
 const finder = ref<InstanceType<typeof FieldSearch>>()
 function followSource(id: string, column: string) {
   nav.select(id, fields.value?.find(id, column))
 }
 const isExample = computed(() => sql.value === sampleSql)
 const issues = computed(() => supplement.value?.nodes.filter((n) => n.issue) ?? [])
+const relationCount = computed(() => {
+  if (!fields.value) return edges.value.length + ' 条关系'
+  const uncertain = fields.value.links.filter((e) => e.unverified).length
+  return (
+    fields.value.links.length -
+    uncertain +
+    ' 条字段关系' +
+    (uncertain ? ' · ' + uncertain + ' 条未核实' : '')
+  )
+})
+const mismatches = computed(() =>
+  [...(fieldData.value?.rows.values() ?? [])].flat().filter((r) => r.issue === '目录未匹配'),
+)
 const notes = computed(() => [
-  ...(result.value?.warnings ?? []).map((text) => 'SQL 静态 · ' + text),
+  ...(fieldData.value?.clipped ? ['条件连线过多，仅绘制前 4000 条，影响分析仍可查看其余条件'] : []),
+  ...mismatches.value.map((row) => '目录未匹配 · ' + fieldData.value!.label(row) + '，仅保留 SQL 引用'),
+  ...(result.value?.warnings ?? []).map((text) => (runtime.value ? '运行事件 · ' : 'SQL 静态 · ') + text),
   ...(showSupplement.value
     ? [
         ...(supplement.value?.warnings ?? []),
@@ -104,7 +224,7 @@ function manageConnections() {
 <template>
   <section class="lineage" aria-label="血缘工作区">
     <SidePanel
-      v-show="editorOpen"
+      v-show="editorOpen && !focus"
       id="lineage-input"
       class="input-side"
       label="SQL 输入"
@@ -113,9 +233,11 @@ function manageConnections() {
       <aside aria-label="分析设置">
         <div class="bar input-head">
           <FileCode2 class="blue" />
-          <strong>{{ isExample ? '示例 SQL' : '输入 SQL' }}</strong>
+          <strong>
+            {{ runtime ? '运行事件' : objectMode ? '对象依赖' : isExample ? '示例 SQL' : '输入 SQL' }}
+          </strong>
           <span class="grow" />
-          <div class="drop dialect">
+          <div v-if="!runtime && !objectMode" class="drop dialect">
             <select aria-label="SQL 方言" v-model="dialect">
               <option value="mysql">MySQL</option>
               <option value="postgres">PostgreSQL</option>
@@ -124,17 +246,34 @@ function manageConnections() {
           </div>
           <button class="icon" title="收起 SQL 面板" @click="editorOpen = false"><PanelLeftClose /></button>
         </div>
+        <div v-if="runtime" class="object-mode">
+          <strong>OpenLineage · {{ nodes.filter((n) => n.kind === 'job').length }} 次运行</strong>
+          <p>仅展示本次导入的运行记录，按命名空间和数据集名称汇总。选择作业查看运行时间。</p>
+          <button class="link" @click="loadSample">返回 SQL 示例</button>
+        </div>
+        <div v-else-if="objectMode" class="object-mode">
+          <Database />
+          <strong>{{ nodes[0] && objectName(nodes[0]) }}</strong>
+          <p>查询可见的上下游视图，按可读定义核对列映射。未检查外部任务和报表。</p>
+          <button class="link" @click="loadSample">返回 SQL 示例</button>
+        </div>
         <LineageEditor
+          v-else
+          ref="editor"
+          :highlight="mark"
+          @locate="fromEditor"
+          @preview="preview = atOffset($event)"
           v-model="sql"
           :dialect
           @analyze="analyze"
           @edit="w.lineageDirty = !!sql.trim() && !isExample"
         />
-        <div class="actions">
+        <div v-if="!objectMode && !runtime" class="actions">
           <button title="载入示例 SQL" @click="loadSample">
             <FlaskConical />
             示例
           </button>
+          <button class="icon" title="追加 SQL 文件并分析" @click="appendSql"><FolderOpen /></button>
           <button class="icon" title="清空 SQL" :disabled="!sql" @click="reset"><Eraser /></button>
           <span class="grow" />
           <button
@@ -150,11 +289,11 @@ function manageConnections() {
             <kbd>⌘↵</kbd>
           </button>
         </div>
-        <div class="privacy">
+        <div v-if="!runtime && !objectMode" class="privacy">
           <ShieldCheck />
           本地解析，不执行 SQL
         </div>
-        <div class="catalog">
+        <div v-if="!runtime" class="catalog">
           <div class="line">
             <Database class="green" />
             <strong>数据库补充</strong>
@@ -193,16 +332,25 @@ function manageConnections() {
                 title="未指定模式的对象按此模式查找"
               />
             </div>
+            <label
+              v-if="!objectMode"
+              class="definitions"
+              title="补充元数据时读取可见视图的定义并在本地解析"
+            >
+              <input type="checkbox" v-model="definitions" :disabled="loading" @change="resetCatalog" />
+              解析视图定义
+            </label>
             <button v-if="loading" class="btn" @click="resetCatalog">
               <LoaderCircle class="spin" />
               停止补充
             </button>
             <button v-else class="btn" :disabled="!database || !physical" @click="supplementFromDatabase">
               <Layers />
-              {{ supplement ? '刷新元数据' : '补充元数据' }}
+              {{ objectMode ? '刷新视图依赖' : supplement ? '刷新元数据' : '补充元数据' }}
             </button>
             <small v-if="supplement" role="status" class="summary">
-              已匹配 {{ matched }} 个对象{{ issues.length ? '，' + issues.length + ' 个未匹配' : '' }}
+              已匹配 {{ matched }} 个对象{{ issues.length ? '，' + issues.length + ' 个未匹配' : ''
+              }}{{ mismatches.length ? ' · ' + mismatches.length + ' 个字段未匹配' : '' }}
             </small>
             <small v-else-if="result && !physical">SQL 未引用可查询的表或视图。</small>
             <small v-else>只读取字段、备注和视图依赖，不读取数据行。</small>
@@ -220,7 +368,7 @@ function manageConnections() {
     </SidePanel>
     <div class="workspace lineage-output" @keydown="nav.key">
       <div class="bar graph-head" :class="{ enhanced: showSupplement }">
-        <button v-if="!editorOpen" class="icon" title="展开 SQL 面板" @click="editorOpen = true">
+        <button v-if="!editorOpen && !focus" class="icon" title="展开 SQL 面板" @click="editorOpen = true">
           <PanelLeftOpen />
         </button>
         <div class="segments modes" role="group" aria-label="血缘层级">
@@ -239,7 +387,7 @@ function manageConnections() {
           </template>
           <template v-else>
             {{ nodes.length }} 个对象 ·
-            {{ fields ? fields.links.length + ' 条字段关系' : edges.length + ' 条关系' }}
+            {{ relationCount }}
           </template>
         </small>
         <span class="grow" />
@@ -262,7 +410,7 @@ function manageConnections() {
             <ChevronDown />
           </div>
         </template>
-        <div v-if="supplement" class="segments" role="group" aria-label="元数据显示">
+        <div v-if="supplement && !objectMode" class="segments" role="group" aria-label="元数据显示">
           <button
             :class="{ on: !showSupplement }"
             :aria-pressed="!showSupplement"
@@ -278,20 +426,57 @@ function manageConnections() {
             显示补充
           </button>
         </div>
-        <div v-else class="static-key">
+        <div v-else-if="!objectMode && !runtime" class="static-key">
           <Unplug />
           无需连接
         </div>
+        <LineageFiles :nodes :edges :graph="fieldData" :field-mode :vertical :scope @runs="runImport" />
+        <button
+          class="icon"
+          :title="focus ? '退出专注模式' : '专注看图'"
+          :aria-pressed="focus"
+          @click="focus = !focus"
+        >
+          <Minimize2 v-if="focus" />
+          <Maximize2 v-else />
+        </button>
       </div>
       <div v-if="result" class="legend" :class="{ navigating: fields }">
-        <span>
+        <span v-if="!objectMode">
           <i />
-          SQL 静态
+          {{ runtime ? '运行事件' : 'SQL 静态' }}
         </span>
+        <span v-if="objectMode && !showSupplement">{{ loading ? '检查视图依赖中…' : '尚未检查依赖' }}</span>
         <span v-if="showSupplement" class="catalog-key">
           <i />
           数据库补充
         </span>
+        <button
+          class="legend-control"
+          v-if="fields"
+          title="显示间接影响条件的连线"
+          aria-label="影响条件"
+          :aria-pressed="conditions"
+          @click="conditions = !conditions"
+        >
+          <Filter />
+          <b>影响条件</b>
+        </button>
+        <select v-model="depth" class="depth" aria-label="图谱层数" title="以选中节点为中心显示邻居">
+          <option :value="-1">自动层级</option>
+          <option :value="1">一层</option>
+          <option :value="2">两层</option>
+          <option :value="3">三层</option>
+          <option :value="0">全部</option>
+        </select>
+        <button
+          class="icon legend-control"
+          :title="vertical ? '横向布局' : '纵向布局'"
+          @click="vertical = !vertical"
+        >
+          <ArrowDownUp v-if="!vertical" />
+          <ArrowLeftRight v-else />
+        </button>
         <span v-if="showSupplement" class="name target">
           {{ profile?.name }} / {{ database
           }}{{ profile?.kind === 'postgres' ? ' / ' + (schema.trim() || 'public') : '' }}
@@ -320,6 +505,12 @@ function manageConnections() {
           :selected
           :field-data
           :field-mode
+          :depth
+          :vertical
+          :preview
+          @depth="depth = $event"
+          @preview="hovered = $event"
+          @edge="edge"
           :label-mode
           :active-row="nav.active"
           :trace="nav.trace"
@@ -331,6 +522,17 @@ function manageConnections() {
         />
         <LineageDetails
           v-if="current"
+          :key="objectMode ? 1 : runtime ? 2 : 0"
+          v-show="!focus"
+          :object-mode
+          :scope
+          :target="
+            objectMode && profile ? { id: connection, db: database, kind: profile.kind, schema } : undefined
+          "
+          :reports="notes"
+          :statements="result.statements"
+          @pick="pick"
+          @locate="locate"
           :node="current"
           :rows="fieldData?.rows.get(current.id)"
           :nodes
@@ -680,6 +882,118 @@ kbd {
   }
   .privacy {
     padding: 0 12px 6px;
+  }
+}
+.object-mode {
+  padding: 20px 14px;
+  flex: 1;
+  font-size: 13px;
+  overflow: auto;
+}
+.object-mode svg {
+  width: 16px;
+  margin-right: 6px;
+  vertical-align: middle;
+  color: var(--blue);
+}
+.object-mode p {
+  color: var(--sub);
+  line-height: 1.65;
+}
+.definitions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.definitions input {
+  appearance: auto;
+  accent-color: var(--blue);
+  height: 14px;
+  width: 14px;
+  padding: 0;
+  flex: none;
+  margin: 0;
+}
+.legend {
+  gap: 10px;
+  padding-block: 4px;
+}
+.depth {
+  width: 84px;
+  appearance: auto;
+}
+.legend-control,
+.depth {
+  font-size: 11px;
+  height: 24px;
+  color: var(--sub);
+  gap: 4px;
+  padding: 0 5px;
+}
+.legend-control b {
+  font-weight: 500;
+}
+.legend-control svg {
+  width: 13px;
+}
+.legend-control[aria-pressed='true'] {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 11%, transparent);
+}
+@container (max-width:875px) {
+  .enhanced .counts {
+    display: none;
+  }
+  .legend-control b {
+    display: none;
+  }
+}
+@container (max-width:680px) {
+  .compact-labels {
+    display: flex;
+  }
+  .labels {
+    display: none;
+  }
+  .counts {
+    display: none;
+  }
+  .legend {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .legend i {
+    width: 11px;
+  }
+  .target {
+    display: none !important;
+  }
+  .graph-head {
+    gap: 4px;
+  }
+}
+@container (max-width:515px) {
+  .graph-head {
+    padding-inline: 4px;
+  }
+  .graph-head .segments button {
+    font-size: 11px;
+    padding-inline: 3px;
+  }
+  .legend {
+    font-size: 10px;
+  }
+  .depth {
+    width: 65px;
+  }
+  .compact-labels select {
+    width: 81px;
+    padding-inline: 3px 15px;
+    font-size: 11px;
+  }
+  .compact-labels svg {
+    right: 2px;
   }
 }
 </style>

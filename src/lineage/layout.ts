@@ -9,7 +9,7 @@ export const fieldCenter = (index: number) => fieldHeader + (index + 0.5) * fiel
 const standard = { width: nodeWidth, gutter: 68, gap: 32, header: fieldHeader, row: fieldHeight }
 export const flowSize = { width: 168, gutter: 52, gap: 12, header: 22, row: 24 }
 
-type Wire = DiagramEdge & { source?: FieldRow; target?: FieldRow }
+type Wire = DiagramEdge & { source?: FieldRow; target?: FieldRow; unverified?: boolean; role?: string }
 
 type Vertex = {
   node: DiagramNode
@@ -29,6 +29,7 @@ export function layoutGraph(
   fields?: FieldGraph,
   only?: FieldTrace,
   size = standard,
+  vertical = false,
 ) {
   const { width: nodeWidth, gap, header, row: rowHeight } = size
   const columnStep = nodeWidth + size.gutter
@@ -91,8 +92,8 @@ export function layoutGraph(
   const detours = links.filter(({ from, to }) => from.level !== to.level + 1)
   const top = detours.length ? 20 + 10 * detours.length : 0
   const side = detours.some(({ from, to }) => from.level <= to.level) ? 32 : 0
-  const width = 2 * side + (columns - 1) * columnStep + nodeWidth
-  const height = top + (heights.length ? Math.max(...heights) : nodeHeight)
+  let width = 2 * side + (columns - 1) * columnStep + nodeWidth
+  let height = top + (heights.length ? Math.max(...heights) : nodeHeight)
 
   // Order sources by the destination ports, without reordering SQL output columns.
   layers.forEach((layer, level) => {
@@ -119,8 +120,33 @@ export function layoutGraph(
     return 8 + ((nodeHeight - 16) * (peers.indexOf(other) + 1)) / (peers.length + 1)
   }
 
+  if (vertical) {
+    width = Math.max(...layers.map((layer) => layer.length)) * columnStep - size.gutter + 60
+    height = 0
+    for (const layer of [...layers].reverse()) {
+      const start = (width - layer.length * columnStep + size.gutter) / 2
+      layer.forEach((v, i) => {
+        v.x = start + i * columnStep
+        v.y = height
+      })
+      height += Math.max(...layer.map((v) => v.height)) + 64
+    }
+    height -= 64
+  }
   let lane = 4
   const paths = links.map(({ edge, from, to }) => {
+    if (vertical) {
+      const x = from.x + nodeWidth / 2,
+        end = to.x + nodeWidth / 2
+      const y = from.y + from.height,
+        target = to.y - 4
+      const mid = (y + target) / 2
+      const d =
+        edge.source && edge.target
+          ? `M${from.x + nodeWidth} ${from.y + center(edge.source)} h16 V${mid} H${to.x - 16} V${to.y + center(edge.target)} h13`
+          : `M${x} ${y} C${x} ${mid} ${end} ${mid} ${end} ${target}`
+      return { edge, d }
+    }
     const x = from.x + nodeWidth
     const y = from.y + (edge.source ? center(edge.source) : port(from.outputs, to))
     const end = to.x - 3
@@ -137,4 +163,30 @@ export function layoutGraph(
     return { edge, d }
   })
   return { width, height, nodes: layers.reverse().flat(), paths, positions }
+}
+
+// Limit only the rendered neighborhood. Search, navigation, analysis and
+// exports continue to use the complete graph.
+export function neighborhood(
+  nodes: DiagramNode[],
+  edges: DiagramEdge[],
+  focus: string,
+  depth: number,
+  perLayer: number,
+) {
+  const ids = new Set([focus])
+  let layer = [focus]
+  for (let i = 0; i < depth && layer.length; i++) {
+    const next = new Set<string>()
+    for (const edge of edges) {
+      if (layer.includes(edge.from) && !ids.has(edge.to)) next.add(edge.to)
+      if (layer.includes(edge.to) && !ids.has(edge.from)) next.add(edge.from)
+    }
+    layer = [...next].slice(0, perLayer)
+    for (const id of layer) ids.add(id)
+  }
+  return {
+    nodes: nodes.filter((node) => ids.has(node.id)),
+    edges: edges.filter((e) => ids.has(e.from) && ids.has(e.to)),
+  }
 }

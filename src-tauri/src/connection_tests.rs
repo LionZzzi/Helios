@@ -102,6 +102,46 @@ async fn exercise(mysql: bool) -> Output<()> {
         "CREATE TABLE {table} (id INT PRIMARY KEY, val VARCHAR(64))"
     ))
     .await?;
+    let view = format!("{table}_consumer");
+    exec(&format!(
+        "CREATE VIEW {view} AS SELECT id, val AS label FROM {table}"
+    ))
+    .await?;
+    let object = |object: &str| db::Table {
+        schema: schema.clone(),
+        name: object.to_owned(),
+    };
+    let downstream = s
+        .handle(
+            name.clone(),
+            Request::ViewConsumers {
+                table: object(&table),
+            },
+        )
+        .await?;
+    assert_eq!(downstream, json!([{"schema":schema,"name":view}]));
+    let definition = s
+        .handle(
+            name.clone(),
+            Request::ViewDefinition {
+                table: object(&view),
+            },
+        )
+        .await?;
+    assert!(definition.as_str().unwrap().contains("label"));
+    let upstream = s
+        .handle(
+            name.clone(),
+            Request::LineageMetadata {
+                table: object(&view),
+            },
+        )
+        .await?;
+    assert_eq!(
+        upstream["dependencies"],
+        json!([{"schema":schema,"name":table}])
+    );
+    exec(&format!("DROP VIEW {view}")).await?;
     let count = format!("SELECT count(*) FROM {table}");
     let plan = read(&format!(
         "{} {count}",

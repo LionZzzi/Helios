@@ -68,6 +68,7 @@ export type Request =
   | { action: 'databases' | 'schemas' }
   | { action: 'objects'; schema: string }
   | { action: 'columns'; table: Table }
+  | { action: 'viewDefinition' | 'viewConsumers'; table: Table }
   | { action: 'lineageMetadata'; table: Table }
   | { action: 'catalog'; schema: string }
   | { action: 'ddl'; table: Table }

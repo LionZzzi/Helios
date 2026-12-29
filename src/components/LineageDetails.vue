@@ -3,7 +3,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ChevronDown,
   ChevronUp,
-  Columns3,
   KeyRound,
   CornerUpLeft,
   Workflow,
@@ -14,9 +13,13 @@ import {
 } from '@lucide/vue'
 import type { FieldGraph, FieldTrace, FieldRow } from '../lineage/fields'
 import { resize } from '../work'
+import type { Target } from '../lineage/enrich'
+import LineageImpact from './LineageImpact.vue'
 import FieldFlow from './FieldFlow.vue'
 import {
   objectName,
+  type StatementInfo,
+  type SqlRange,
   type DiagramNode,
   type DiagramEdge,
   type FieldSource,
@@ -34,14 +37,46 @@ const props = defineProps<{
   trace?: FieldTrace
   related?: Set<FieldRow>
   enhanced: boolean
+  scope: string
+  reports: string[]
+  statements?: StatementInfo[]
+  objectMode: boolean
+  target?: Target
 }>()
-const emit = defineEmits<{ select: [id: string, column: string]; inspect: [row: FieldRow] }>()
+const emit = defineEmits<{
+  pick: [id: string, row?: FieldRow]
+  locate: [range: SqlRange]
+  select: [id: string, column: string]
+  inspect: [row: FieldRow]
+}>()
 const collapsed = ref(false)
 const panel = ref<HTMLElement>()
 const flow = ref<InstanceType<typeof FieldFlow>>()
-const showFlow = ref(true)
+const tab = ref<'source' | 'impact' | 'issues'>(props.objectMode ? 'impact' : 'source')
+const flowPreference = ref<boolean>()
+const showFlow = computed(
+  () =>
+    tab.value === 'source' &&
+    (flowPreference.value ??
+      (!!props.trace &&
+        !props.related &&
+        props.trace.rows.size < 12 &&
+        [...props.trace.rows].some((r) => (props.fields?.up.get(r)?.length ?? 0) > 1))),
+)
+const influences = computed(
+  () =>
+    props.fields?.influences.filter((i) =>
+      props.activeRow
+        ? i.source === props.activeRow || i.targets.includes(props.activeRow)
+        : i.targets.some((r) => r.nodeId === props.node.id),
+    ) ?? [],
+)
+function openTab(section: typeof tab.value) {
+  tab.value = section
+  collapsed.value = false
+}
 function toggleFlow() {
-  showFlow.value = !showFlow.value
+  flowPreference.value = !showFlow.value
   collapsed.value = false
 }
 const height = ref<number>()
@@ -87,7 +122,13 @@ const formula = computed(() => {
   const row = props.activeRow
   if (!row || !props.fields) return ''
   return (
-    [row.pending && '来源待定', row.name === '*' && '通配符未展开', props.fields.expression(row)]
+    [
+      row.issue || (row.pending && '来源待定'),
+      (row.tableOnly || row.incompleteDownstream) && '仅表级，字段映射未解析',
+      row.transformation,
+      row.name === '*' && '通配符未展开',
+      props.fields.expression(row),
+    ]
       .filter(Boolean)
       .join(' · ') || '源字段'
   )
@@ -95,7 +136,8 @@ const formula = computed(() => {
 watch(
   () => props.node,
   (node, old) => {
-    catalog.value = !!node.metadata
+    if (props.objectMode && !old) tab.value = 'impact'
+    catalog.value = !!node.metadata && !node.fromView && !node.write
     if (node.id !== old?.id) collapsed.value = false
   },
   { immediate: true },
@@ -211,8 +253,31 @@ function hints(field: LineageField) {
       @keydown.home.prevent="height = undefined"
     />
     <div class="bar detail-head">
+      <div class="segments sections" role="group" aria-label="详情内容">
+        <button
+          :aria-pressed="tab === 'source'"
+          :class="{ on: tab === 'source' }"
+          @click="openTab('source')"
+        >
+          来源与计算
+        </button>
+        <button
+          :aria-pressed="tab === 'impact'"
+          :class="{ on: tab === 'impact' }"
+          @click="openTab('impact')"
+        >
+          影响分析
+        </button>
+        <button
+          :aria-pressed="tab === 'issues'"
+          :class="{ on: tab === 'issues' }"
+          @click="openTab('issues')"
+        >
+          诊断{{ reports.length ? ' · ' + reports.length : '' }}
+        </button>
+      </div>
       <button
-        v-if="activeRow"
+        v-if="activeRow && tab === 'source'"
         class="toggle"
         :aria-pressed="showFlow"
         aria-label="字段流向"
@@ -222,10 +287,7 @@ function hints(field: LineageField) {
         <Workflow />
         字段流向
       </button>
-      <template v-else>
-        <Columns3 class="sub" />
-        <strong>{{ reads ? '字段详情' : '字段血缘' }}</strong>
-      </template>
+
       <span class="name object" :title="[selectedName, formula].filter(Boolean).join('\n')">
         {{ selectedName }}
         <template v-if="formula">· {{ formula }}</template>
@@ -256,18 +318,23 @@ function hints(field: LineageField) {
         </button>
         <button class="icon" title="适应流向图" @click="flow.fit()"><Scan /></button>
       </div>
-      <div v-if="node.metadata && !node.origin" class="segments">
+      <div v-if="tab === 'source' && node.metadata && (!node.origin || node.fromView)" class="segments">
         <button :aria-pressed="!catalog" :class="{ on: !catalog }" @click="catalog = false">
-          SQL 静态
+          {{ node.fromView ? '视图定义' : objectMode ? '引用信息' : 'SQL 静态' }}
         </button>
         <button :aria-pressed="catalog" :class="{ on: catalog }" @click="catalog = true">
           数据库字段 · {{ columns.length }}
         </button>
       </div>
-      <span v-else-if="node.origin || activeRow?.expanded === 'database'" class="green source-key">
+      <span
+        v-else-if="objectMode || node.origin || activeRow?.expanded === 'database'"
+        class="green source-key"
+      >
         数据库补充
       </span>
-      <span v-else class="blue source-key">SQL 静态</span>
+      <span v-else class="blue source-key">
+        {{ node.kind === 'job' || node.kind === 'dataset' ? '运行事件' : 'SQL 静态' }}
+      </span>
       <button class="icon" :title="collapsed ? '展开详情' : '收起详情'" @click="collapsed = !collapsed">
         <ChevronUp v-if="collapsed" />
         <ChevronDown v-else />
@@ -284,114 +351,192 @@ function hints(field: LineageField) {
       :aria-description="root && '追踪 ' + fields.label(root)"
       @inspect="emit('inspect', $event)"
     />
-    <div ref="body" class="body" :key="node.id" v-show="!collapsed">
-      <div v-if="node.issue" class="note amber">数据库未匹配 · {{ node.issue }}</div>
-      <template v-if="catalog && node.metadata">
-        <div class="note object-note" v-if="node.metadata.comment?.trim()">
-          <span class="sub">{{ node.metadata.kind === 'view' ? '视图备注' : '表备注' }}</span>
-          <span class="comment">{{ node.metadata.comment.trim() }}</span>
+    <div ref="body" class="body" :key="node.id + tab" v-show="!collapsed">
+      <LineageImpact
+        v-if="tab === 'impact'"
+        :node
+        :nodes
+        :edges
+        :fields
+        :scope
+        :active="activeRow"
+        :target
+        @pick="(id, row) => emit('pick', id, row)"
+      />
+      <template v-else-if="tab === 'issues'">
+        <div class="note">
+          {{ scope }} · {{ reports.length ? '请核对以下提示' : '未发现解析提示，未检查范围外的依赖' }}
         </div>
-        <div class="note" v-if="node.metadata.kind === 'view'">
-          <CornerUpLeft class="green" />
-          视图上游
-          <span v-if="!node.metadata.dependencies.length">未返回可见的上游对象</span>
-          <code v-for="d in node.metadata.dependencies" :key="JSON.stringify(d)">
-            {{ d.schema }}.{{ d.name }}
-          </code>
+        <div v-for="text of reports" :key="text" class="note amber">{{ text }}</div>
+        <button
+          v-for="s in statements"
+          :key="s.index"
+          class="note statement"
+          @click="emit('locate', { line: s.line, from: -1, to: -1 })"
+        >
+          第 {{ s.index }} 句 · {{ s.operation }} · 第 {{ s.line }} 行 · {{ s.issue ?? '已解析' }}
+        </button>
+      </template>
+      <template v-else>
+        <div class="explanation" v-if="activeRow && !showFlow">
+          <strong>{{ selectedName }}</strong>
+          <span class="badge">{{ activeRow.transformation || '源字段' }}</span>
+          <button
+            v-if="activeRow.ranges?.length"
+            class="source"
+            @click="emit('locate', activeRow.ranges[0])"
+          >
+            第 {{ activeRow.ranges[0].line }} 行
+          </button>
+          <span v-if="activeRow.issue || activeRow.pending" class="amber">
+            {{ activeRow.issue || '来源待定' }} · 不计入已确认关系
+          </span>
+          <span v-if="activeRow.tableOnly || activeRow.incompleteDownstream" class="amber">
+            部分视图仅有表依赖，字段映射未解析
+          </span>
+          <span v-if="activeRow.transformation === '行数统计'">
+            统计当前查询处理后的行数，不依赖单个列值
+          </span>
+          <span v-if="node.fromView" class="green">视图定义</span>
         </div>
-        <table aria-label="数据库字段">
+        <div v-if="!showFlow && influences.length" class="explanation">
+          <span class="sub">影响条件</span>
+          <button
+            class="condition"
+            v-for="({ condition, source }, index) of influences"
+            :key="index"
+            @click="condition.range ? emit('locate', condition.range) : emit('pick', source.nodeId, source)"
+          >
+            {{ condition.role }} · {{ fields!.label(source)
+            }}{{ condition.range ? ' · 第 ' + condition.range.line + ' 行' : '' }}
+          </button>
+        </div>
+        <div class="note" v-if="node.run">作业完成 · {{ node.run.time }} · 运行 ID {{ node.run.id }}</div>
+        <div class="note" v-if="node.write">
+          第 {{ node.statement }} 句 · {{ node.write }}
+          <span v-if="node.write === 'INSERT'">追加写入，脚本开始前的数据来源未知</span>
+          <span v-if="node.write === 'DELETE'">删除会改变保留的行集</span>
+        </div>
+        <div v-if="node.issue" class="note amber">数据库未匹配 · {{ node.issue }}</div>
+        <template v-if="catalog && node.metadata">
+          <div class="note object-note" v-if="node.metadata.comment?.trim()">
+            <span class="sub">{{ node.metadata.kind === 'view' ? '视图备注' : '表备注' }}</span>
+            <span class="comment">{{ node.metadata.comment.trim() }}</span>
+          </div>
+          <div class="note" v-if="node.metadata.kind === 'view'">
+            <CornerUpLeft class="green" />
+            视图上游
+            <span v-if="!node.metadata.dependencies.length">未返回可见的上游对象</span>
+            <code v-for="d in node.metadata.dependencies" :key="JSON.stringify(d)">
+              {{ d.schema }}.{{ d.name }}
+            </code>
+          </div>
+          <table aria-label="数据库字段">
+            <thead>
+              <tr>
+                <th>字段名</th>
+                <th>字段备注</th>
+                <th>数据类型</th>
+                <th>约束</th>
+                <th>允许为空</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="col in columns"
+                :key="col.name"
+                :class="{ highlight: activeRow?.name === col.name }"
+              >
+                <td>
+                  <code>{{ col.name }}</code>
+                </td>
+                <td class="comment">{{ col.comment?.trim() || '—' }}</td>
+                <td>
+                  <code>{{ col.ty || '—' }}</code>
+                </td>
+                <td>
+                  <span v-if="col.pk">
+                    <KeyRound class="amber" />
+                    主键
+                  </span>
+                  <span v-else>{{ col.generated ? '自动生成' : '—' }}</span>
+                </td>
+                <td>{{ col.nullable == null ? '—' : col.nullable ? '是' : '否' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+        <table v-else-if="displayFields.length" aria-label="SQL 静态字段">
           <thead>
             <tr>
-              <th>字段名</th>
-              <th>字段备注</th>
-              <th>数据类型</th>
-              <th>约束</th>
-              <th>允许为空</th>
+              <th>{{ reads ? '引用字段' : '输出字段' }}</th>
+              <th v-if="enhanced">字段备注</th>
+              <th v-if="!reads">直接来源</th>
+              <th>{{ reads ? 'SQL 引用' : '转换表达式' }}</th>
+              <th v-if="enhanced && !reads" class="green">数据库补充 · 源字段</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="col in columns" :key="col.name" :class="{ highlight: activeRow?.name === col.name }">
+            <tr v-for="({ field, row, highlight }, i) in displayFields" :key="i" :class="{ highlight }">
               <td>
-                <code>{{ col.name }}</code>
+                <button v-if="row" class="source" @click="emit('pick', node.id, row)">
+                  {{ field.name }}
+                </button>
+                <code v-else>{{ field.name }}</code>
               </td>
-              <td class="comment">{{ col.comment?.trim() || '—' }}</td>
-              <td>
-                <code>{{ col.ty || '—' }}</code>
+              <td v-if="enhanced">
+                <span class="comment">{{ row?.comment?.text || '—' }}</span>
+                <small
+                  v-if="row?.comment && row.comment.column !== row.column"
+                  class="origin"
+                  :title="row.comment.label"
+                >
+                  沿用源字段备注
+                </small>
               </td>
-              <td>
-                <span v-if="col.pk">
-                  <KeyRound class="amber" />
-                  主键
+              <td v-if="!reads">
+                <button
+                  class="source"
+                  v-for="(from, j) in field.sources"
+                  :key="j"
+                  @click="emit('select', from.nodeId, from.column)"
+                >
+                  {{ sourceLabel(from) }}
+                </button>
+                <span v-for="name in field.unresolved" :key="name" class="amber">
+                  {{ name }} · 来源待定
                 </span>
-                <span v-else>{{ col.generated ? '自动生成' : '—' }}</span>
+                <span v-if="!field.sources.length && !field.unresolved?.length" class="sub">
+                  {{ field.transformation === '行数统计' ? '当前行集' : '—' }}
+                </span>
               </td>
-              <td>{{ col.nullable == null ? '—' : col.nullable ? '是' : '否' }}</td>
+              <td>
+                <small v-if="field.transformation" class="badge">{{ field.transformation }}</small>
+                <code>
+                  {{ reads ? (field.name === '*' ? '全部字段（未展开）' : '显式引用') : field.expression }}
+                </code>
+              </td>
+              <td v-if="enhanced && !reads">
+                {{ hints(field).join('，') || '—' }}
+                <div
+                  v-for="note in row?.sourceComments"
+                  :key="note.label"
+                  class="source-note"
+                  :title="note.label"
+                >
+                  <small class="sub">
+                    来源备注{{
+                      field.sources.length > 1 || row!.sourceComments!.length > 1 ? ' · ' + note.label : ''
+                    }}
+                  </small>
+                  <span class="comment">{{ note.text }}</span>
+                </div>
+              </td>
             </tr>
           </tbody>
         </table>
+        <div v-else class="note sub">没有可单独识别的字段。</div>
       </template>
-      <table v-else-if="displayFields.length" aria-label="SQL 静态字段">
-        <thead>
-          <tr>
-            <th>{{ reads ? '引用字段' : '输出字段' }}</th>
-            <th v-if="enhanced">字段备注</th>
-            <th v-if="!reads">直接来源</th>
-            <th>{{ reads ? 'SQL 引用' : '转换表达式' }}</th>
-            <th v-if="enhanced && !reads" class="green">数据库补充 · 源字段</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="({ field, row, highlight }, i) in displayFields" :key="i" :class="{ highlight }">
-            <td>
-              <code>{{ field.name }}</code>
-            </td>
-            <td v-if="enhanced">
-              <span class="comment">{{ row?.comment?.text || '—' }}</span>
-              <small
-                v-if="row?.comment && row.comment.column !== row.column"
-                class="origin"
-                :title="row.comment.label"
-              >
-                沿用源字段备注
-              </small>
-            </td>
-            <td v-if="!reads">
-              <button
-                class="source"
-                v-for="(from, j) in field.sources"
-                :key="j"
-                @click="emit('select', from.nodeId, from.column)"
-              >
-                {{ sourceLabel(from) }}
-              </button>
-              <span v-for="name in field.unresolved" :key="name" class="amber">{{ name }} · 来源待定</span>
-              <span v-if="!field.sources.length && !field.unresolved?.length" class="sub">—</span>
-            </td>
-            <td>
-              <code>
-                {{ reads ? (field.name === '*' ? '全部字段（未展开）' : '显式引用') : field.expression }}
-              </code>
-            </td>
-            <td v-if="enhanced && !reads">
-              {{ hints(field).join('，') || '—' }}
-              <div
-                v-for="note in row?.sourceComments"
-                :key="note.label"
-                class="source-note"
-                :title="note.label"
-              >
-                <small class="sub">
-                  来源备注{{
-                    field.sources.length > 1 || row!.sourceComments!.length > 1 ? ' · ' + note.label : ''
-                  }}
-                </small>
-                <span class="comment">{{ note.text }}</span>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-      <div v-else class="note sub">SQL 中没有可单独识别的字段。</div>
     </div>
   </section>
 </template>
@@ -626,6 +771,85 @@ td svg {
   .tracing th,
   .tracing td {
     padding-block: 2px;
+  }
+}
+
+.explanation {
+  padding: 6px 13px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.condition,
+.badge {
+  border-radius: 4px;
+  background: var(--stripe);
+  padding: 3px 6px;
+  font-size: 11px;
+  color: var(--sub);
+}
+.condition {
+  color: var(--amber);
+  white-space: normal;
+}
+.badge {
+  display: inline-block;
+  margin-right: 4px;
+}
+.statement {
+  color: var(--blue);
+}
+.sections button {
+  padding-inline: 8px;
+}
+.sections .on {
+  color: var(--blue);
+}
+@container (max-width:780px) {
+  .source-key {
+    display: none;
+  }
+  .sections button {
+    padding-inline: 5px;
+  }
+  .detail-head {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .object {
+    min-width: 0;
+  }
+  .tracing .sections {
+    display: none;
+  }
+}
+@container (max-width:550px) {
+  .detail-head .segments:not(.sections) {
+    max-width: 37%;
+    overflow: auto;
+  }
+  .detail-head {
+    overflow: auto;
+  }
+  .toggle {
+    padding-inline: 4px;
+  }
+  .sections button {
+    padding-inline: 4px;
+  }
+  .object {
+    display: none;
+  }
+}
+@container (max-width:560px) {
+  .body table {
+    min-width: 520px;
+  }
+  .body table:has(th.green) {
+    min-width: 635px;
   }
 }
 </style>

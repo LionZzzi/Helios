@@ -99,8 +99,8 @@ test('保留 PostgreSQL 引号内的名称和相关子查询的作用域', () =>
 })
 
 test('脚本可跳过不支持的语句，语法错误给出中文提示', () => {
-  const { warnings, nodes } = analyze('UPDATE t SET x=1; SELECT `Price` FROM `shop`.`items`;', 'mysql')
-  expect(warnings.join()).toContain('UPDATE')
+  const { warnings, nodes } = analyze('DROP TABLE t; SELECT `Price` FROM `shop`.`items`;', 'mysql')
+  expect(warnings.join()).toContain('DROP')
   expect(nodes.find((n) => n.database === 'shop')!.fields[0].name).toBe('Price')
   expect(() => analyze('SELECT * FROM', 'postgres')).toThrow(/解析失败/)
 })

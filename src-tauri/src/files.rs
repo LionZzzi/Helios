@@ -32,7 +32,7 @@ pub async fn open_sql() -> Output<Option<Value>> {
 #[tauri::command]
 pub async fn save_text(name: String, content: String) -> Output<bool> {
     let extension = match name.rsplit('.').next() {
-        Some(ext @ ("sql" | "csv" | "json" | "tsv")) => ext,
+        Some(ext @ ("sql" | "csv" | "json" | "tsv" | "svg")) => ext,
         _ => return Err("文件格式不受支持".into()),
     };
     let Some(target) = AsyncFileDialog::new()

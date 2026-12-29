@@ -325,6 +325,20 @@ async function handle(r: Request) {
       )
     case 'columns':
       return lineageMetadata(db, r.table).columns
+    case 'viewConsumers':
+    case 'viewDefinition': {
+      if (r.table.schema !== 'main') throw Error('演示库仅支持 main 模式')
+      const views = db.exec("SELECT name, sql FROM main.sqlite_schema WHERE type='view'")[0]?.values ?? []
+      if (r.action === 'viewDefinition') {
+        const definition = views.find(([name]) => name === r.table.name)?.[1]
+        return typeof definition === 'string' && demoViewSources.has(definition)
+          ? definition.replace(/^CREATE VIEW \w+ AS /i, '')
+          : null
+      }
+      return views
+        .filter(([, sql]) => demoViewSources.get(String(sql)) === r.table.name)
+        .map(([name]) => ({ schema: 'main', name }))
+    }
     case 'lineageMetadata':
       return lineageMetadata(db, r.table)
     case 'page':

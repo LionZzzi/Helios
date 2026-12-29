@@ -19,6 +19,8 @@ JOIN customers AS c
 GROUP BY c.city;`
 
 export function useLineage() {
+  const objectMode = ref(false)
+  const definitions = ref(false)
   const sql = ref(sampleSql)
   const dialect = ref<LineageDialect>('mysql')
   const result = shallowRef<LineageResult>()
@@ -54,6 +56,7 @@ export function useLineage() {
     catalogError.value = ''
   }
   function invalidate() {
+    objectMode.value = false
     job?.terminate()
     clearTimeout(timer)
     job = undefined
@@ -141,11 +144,21 @@ export function useLineage() {
       if (w.online.has(input.id)) setConnection(input.id, input.db, input.schema)
       w.lineageDirty = false
       w.lineageInput = null
-      analyze()
+      if (input.object) {
+        invalidate()
+        objectMode.value = true
+        selected.value = 'root'
+        result.value = {
+          nodes: [{ id: 'root', kind: 'table', ...input.object, fields: [] }],
+          edges: [],
+          warnings: [],
+        }
+        void supplementFromDatabase()
+      } else analyze()
     },
     { immediate: true },
   )
-  if (!parsing.value && !error.value) analyze()
+  if (!objectMode.value && !parsing.value && !error.value) analyze()
 
   async function enableDemo() {
     catalogError.value = ''
@@ -165,7 +178,10 @@ export function useLineage() {
     loading.value = true
     const target = { id: active.id, db: database.value, schema: schema.value.trim(), kind: active.kind }
     try {
-      const enriched = await enrich(result.value, target, controller.signal)
+      const enriched = await enrich(result.value, target, controller.signal, {
+        definitions: definitions.value || objectMode.value,
+        downstream: objectMode.value ? 'root' : undefined,
+      })
       if (controller.signal.aborted) return
       supplement.value = enriched
       showSupplement.value = true
@@ -175,9 +191,19 @@ export function useLineage() {
       if (request === controller) loading.value = false
     }
   }
+  function loadRuns(data: LineageResult) {
+    sql.value = ''
+    invalidate()
+    result.value = data
+    selected.value = data.nodes.find((n) => n.kind === 'job')!.id
+    w.lineageDirty = false
+  }
   onBeforeUnmount(invalidate)
   return {
     sql,
+    objectMode,
+    definitions,
+    loadRuns,
     dialect,
     result,
     supplement,

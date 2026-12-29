@@ -1,0 +1,163 @@
+import { expect, test, type Page } from '@playwright/test'
+
+async function workspace(page: Page, sql?: string) {
+  await page.goto('/')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await button('血缘分析').click()
+  const editor = page.getByLabel('血缘 SQL')
+  if (sql) {
+    await editor.click()
+    await editor.press('Meta+a')
+    await page.keyboard.insertText(sql)
+    await button('静态分析').click()
+  }
+  await button('字段血缘').click()
+  const canvas = page.getByLabel('血缘画布')
+  await canvas.waitFor()
+  const details = page.getByLabel('血缘详情')
+  return { editor, button, canvas, details }
+}
+test.afterEach(async ({ page }) => expect((await page.pageErrors()).map((e) => e.message)).toEqual([]))
+
+test('单链只显示一张图，点击 SQL 与字段双向定位，切换静态补充后保留选择', async ({ page }) => {
+  const { editor, button, details } = await workspace(page)
+  const target = button('字段 查询结果.revenue')
+  await target.click()
+  await page.mouse.move(10, 10)
+  await expect(editor.locator('.lineage-mark')).toContainText('SUM(s.total) AS revenue')
+  await expect(details.getByRole('region', { name: '字段流向图' })).toHaveCount(0)
+  await button('连接演示库').click()
+  await button('补充元数据').click()
+  await expect(button('仅看静态')).toBeVisible()
+  await expect(target).toHaveAttribute('aria-pressed', 'true')
+  await button('仅看静态').click()
+  await expect(target).toHaveAttribute('aria-pressed', 'true')
+  await editor.getByText('total', { exact: true }).first().click()
+  await expect(button('字段 sales.total')).toHaveAttribute('aria-pressed', 'true')
+  await button('字段流向').click()
+  await expect(details.getByRole('region', { name: '字段流向图' })).toBeVisible()
+  await button('专注看图').click()
+  await expect(editor).not.toBeVisible()
+  await expect(details).not.toBeVisible()
+  await button('退出专注模式').click()
+  await expect(editor).toBeVisible()
+})
+test('值来源与间接影响分开显示，支持筛选与导出', async ({ page }) => {
+  const { button, canvas, details } = await workspace(
+    page,
+    "SELECT SUM(amount) AS revenue, COUNT(*) AS n FROM orders WHERE status='paid'",
+  )
+  await button('字段 orders.status').click()
+  await expect(details).toContainText('WHERE')
+  await expect(canvas.locator('.wire')).toHaveCount(1)
+  await button('影响条件').click()
+  await expect(canvas.locator('.wire.conditional')).toHaveCount(2)
+  await button('影响分析').click()
+  await expect(details.getByRole('table', { name: '影响清单' })).toContainText('查询结果.revenue')
+  await details.getByLabel('筛选影响对象').fill('revenue')
+  await expect(details.locator('tbody tr')).toHaveCount(1)
+  const downloaded = page.waitForEvent('download')
+  await button('导出 CSV').click()
+  expect((await downloaded).suggestedFilename()).toBe('Helios-impact.csv')
+})
+test('演示库可选择按定义穿透，树上可单独反查可见消费者', async ({ page }) => {
+  const { button, canvas, details } = await workspace(page)
+  await button('连接演示库').click()
+  await page.getByLabel('解析视图定义').check()
+  await button('补充元数据').click()
+  await expect(canvas.locator('.wire.database')).toHaveCount(8)
+  await button('字段 查询结果.revenue').click()
+  await expect(button('字段 main.orders.amount')).toHaveClass(/linked/)
+  await button('数据库连接').click()
+  await page.getByText('orders', { exact: true }).click({ button: 'right' })
+  await button('查看依赖与影响').click()
+  await expect(details.getByRole('table', { name: '影响清单' })).toContainText('main.paid_orders')
+  await expect(canvas.getByRole('button', { name: '查询结果' })).toHaveCount(0)
+  await button('查本地引用').click()
+  await expect(details).toContainText('近期订单')
+  await details.getByRole('button', { name: '近期订单' }).click()
+  await expect(page.getByRole('dialog')).toContainText('FROM orders')
+  await page.keyboard.press('Escape')
+  await details.locator('input[type=file]').setInputFiles([
+    { name: 'sales.sql', mimeType: 'text/plain', buffer: Buffer.from('SELECT amount FROM orders') },
+    { name: 'other.sql', mimeType: 'text/plain', buffer: Buffer.from('SELECT id FROM archive.orders') },
+    { name: 'bad.sql', mimeType: 'text/plain', buffer: Buffer.from('SELECT * FROM') },
+  ])
+  await expect(details).toContainText('sales.sql')
+  await expect(details).not.toContainText('other.sql')
+  await expect(details).toContainText('跳过 1 份')
+})
+test('错误字段的核实状态在画布与诊断里一致', async ({ page }) => {
+  const { button, canvas, details } = await workspace(
+    page,
+    'SELECT o.amunt AS revenue,o.amount AS actual FROM orders o',
+  )
+  await button('连接演示库').click()
+  await button('补充元数据').click()
+  await expect(button('字段 orders.amunt')).toContainText('目录未匹配')
+  await expect(canvas.locator('.wire.uncertain')).toHaveCount(1)
+  await button('字段 查询结果.revenue').click()
+  await expect(button('直接上游 0 个字段')).toBeDisabled()
+  await details.getByRole('button', { name: /诊断/ }).click()
+  await expect(details).toContainText('orders.amunt')
+})
+test('大图分批展开，未展开分支可以通过搜索直接定位', async ({ page }) => {
+  const { button, canvas } = await workspace(
+    page,
+    Array.from({ length: 16 }, (_, i) => 'SELECT amount FROM store_' + i).join(' UNION ALL '),
+  )
+  await expect(canvas.locator('.field-card')).toHaveCount(5)
+  await canvas.getByRole('button', { name: /展开更多/ }).click()
+  await expect(canvas.locator('.field-card,.card')).toHaveCount(9)
+  await button('搜索字段').click()
+  await page.getByRole('textbox', { name: '搜索表名、字段名或备注' }).fill('store_15.amount')
+  await page.getByRole('option', { name: 'store_15.amount' }).click()
+  await expect(button('字段 store_15.amount')).toHaveAttribute('aria-pressed', 'true')
+  await button('纵向布局').click()
+  await expect(button('横向布局')).toBeVisible()
+})
+test('窄窗口保留所选路径和可操作的工具栏', async ({ page }) => {
+  const { button } = await workspace(page)
+  await button('连接演示库').click()
+  await button('补充元数据').click()
+  await button('字段 查询结果.revenue').click()
+  await page.setViewportSize({ width: 880, height: 560 })
+  await expect(button('定位 查询结果.revenue')).toBeInViewport({ ratio: 0.98 })
+  await expect(button('字段 查询结果.revenue')).toBeInViewport({ ratio: 0.98 })
+  await expect(page.locator('.graph-head')).toBeVisible()
+  expect(await page.locator('.graph-head').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBeTruthy()
+})
+test('快照可导出和比较，运行事件导入不会自动连接数据库', async ({ page }) => {
+  const { button } = await workspace(page)
+  await button('血缘导入、导出与对比').click()
+  const downloaded = page.waitForEvent('download')
+  await button('保存快照').click()
+  const file = await downloaded
+  expect(file.suggestedFilename()).toBe('Helios-lineage.json')
+  const svg = page.waitForEvent('download')
+  await button('导出 SVG 图').click()
+  expect((await svg).suggestedFilename()).toBe('Helios-lineage.svg')
+  const input = page.locator('dialog input[type=file]')
+  await input.setInputFiles(await file.path())
+  await expect(page.getByRole('dialog')).toContainText('新增 0 项，移除 0 项')
+  const chooser = page.waitForEvent('filechooser')
+  await button('导入运行事件').click()
+  await (
+    await chooser
+  ).setFiles({
+    name: 'event.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(
+      JSON.stringify({
+        eventType: 'COMPLETE',
+        eventTime: '2026-03-17T00:00:00Z',
+        run: { runId: '123' },
+        job: { name: 'report', namespace: 'jobs' },
+        inputs: [{ name: 'orders', namespace: 'mysql' }],
+        outputs: [{ name: 'sales', namespace: 'bi' }],
+      }),
+    ),
+  })
+  await expect(button('jobs.report')).toBeVisible()
+  await expect(button('bi.sales')).toBeVisible()
+})

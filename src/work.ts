@@ -71,7 +71,14 @@ export const w = reactive({
   moduleLabels: stored('moduleLabels', true),
   lineageFlow: stored<boolean | null>('lineageFlow', null),
   module: 'database' as 'database' | 'lineage',
-  lineageInput: null as null | { sql: string; dialect: Kind; id: string; db: string; schema: string },
+  lineageInput: null as null | {
+    object?: Table
+    sql: string
+    dialect: Kind
+    id: string
+    db: string
+    schema: string
+  },
   lineageDirty: false,
   sidebar: true,
   leftWidth: stored('leftWidth', 232),
@@ -247,11 +254,12 @@ watch(() => [w.revision, ...w.online], forgetCatalog, { flush: 'sync' })
 export const profiles = computed(() => (w.online.has(demoId) ? [...w.profiles, sample] : w.profiles))
 export const active = computed(() => w.tabs.find((t) => t.key === w.current))
 export const profileFor = (id: string) => profiles.value.find((p) => p.id === id)
-export async function inspectLineage(t: Tab, sql: string) {
-  if (!sql.trim()) return notify('请先输入 SQL')
+export async function inspectLineage(t: Tab, sql: string, object?: Table) {
+  if (!object && !sql.trim()) return notify('请先输入 SQL')
   if (w.lineageDirty && !(await ask('替换血缘分析中的 SQL？', '血缘面板中编辑的内容将被替换。', '替换')))
     return
   w.lineageInput = {
+    object,
     sql,
     dialect: profileFor(t.id)?.kind ?? 'mysql',
     id: t.id,

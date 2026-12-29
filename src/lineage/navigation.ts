@@ -16,7 +16,7 @@ export function destinations(graph: FieldGraph, start: FieldRow, direction: Dire
     const next = adjacent.get(row)
     if (next) {
       for (const child of next) if (!parent.has(child)) parent.set(child, row)
-    } else if (row !== start && !(direction === 'up' && row.pending)) {
+    } else if (row !== start && !(direction === 'up' && (row.pending || row.issue || row.tableOnly))) {
       const path: Route = []
       for (let r: FieldRow | undefined = row; r; r = parent.get(r)) path.push(r)
       routes.push(path.reverse())
@@ -74,8 +74,32 @@ export function useFieldNavigation(fields: ComputedRef<FieldGraph | undefined>, 
     history.value = history.value.slice(0, cursor.value + 1)
     cursor.value = history.value.length
   }
-  watch(fields, () => {
+  watch(fields, (graph, old) => {
     choice.value = undefined
+    if (graph && old && active.value) {
+      const restore = (row: FieldRow) => {
+        const match = graph.find(row.nodeId, row.name)
+        return match?.sqlIndex === row.sqlIndex ? match : undefined
+      }
+      const current = restore(active.value)
+      if (current) {
+        const records = history.value.map((item) => {
+          const row = restore(item.row)
+          if (!row) return
+          const path = item.path.map(restore)
+          const complete = path.every((r, i) => r && (!i || graph.down.get(path[i - 1]!)?.includes(r)))
+          return {
+            row,
+            root: complete ? (restore(item.root) ?? row) : row,
+            path: complete ? fieldPath(graph, path as Route) : fieldPath(graph, [row]),
+          }
+        })
+        const next = records.slice(0, cursor.value + 1).filter(Boolean).length - 1
+        history.value = records.filter((r): r is Visit => !!r)
+        cursor.value = next
+        return
+      }
+    }
     isolated.value = false
     cursor.value = -1
     history.value = []

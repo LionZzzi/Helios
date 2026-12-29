@@ -1,18 +1,45 @@
 <script setup lang="ts">
 import { onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Compartment, EditorState } from '@codemirror/state'
-import { EditorView, keymap, lineNumbers, placeholder, highlightActiveLine } from '@codemirror/view'
+import {
+  Decoration,
+  EditorView,
+  keymap,
+  lineNumbers,
+  placeholder,
+  highlightActiveLine,
+} from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { MySQL, PostgreSQL, sql } from '@codemirror/lang-sql'
 import { bracketMatching, syntaxHighlighting } from '@codemirror/language'
 import { sqlTheme } from '../sqlTheme'
-import type { LineageDialect } from '../lineage/model'
+import type { LineageDialect, SqlRange } from '../lineage/model'
 
-const props = defineProps<{ dialect: LineageDialect }>()
-const emit = defineEmits<{ analyze: []; edit: [] }>()
+const props = defineProps<{ dialect: LineageDialect; highlight?: SqlRange }>()
+const emit = defineEmits<{ analyze: []; edit: []; locate: [pos: number]; preview: [pos?: number] }>()
 const text = defineModel<string>({ required: true })
 const root = ref<HTMLDivElement>()
 const lang = new Compartment()
+const marks = new Compartment()
+function mark(range?: SqlRange) {
+  if (!view) return
+  const valid = range && range.from >= 0 && range.to <= view.state.doc.length && range.from < range.to
+  const decorations = valid
+    ? Decoration.set([Decoration.mark({ class: 'lineage-mark' }).range(range.from, range.to)])
+    : Decoration.none
+  view.dispatch({
+    effects: [
+      marks.reconfigure(EditorView.decorations.of(decorations)),
+      ...(valid ? [EditorView.scrollIntoView(range.from, { y: 'nearest' })] : []),
+    ],
+  })
+}
+watch(
+  () => props.highlight,
+  (range) => mark(range),
+  { flush: 'post' },
+)
+defineExpose({ mark })
 const language = () => sql({ dialect: props.dialect === 'postgres' ? PostgreSQL : MySQL })
 let view: EditorView
 
@@ -25,6 +52,20 @@ onMounted(() => {
         EditorView.contentAttributes.of({ 'aria-label': '血缘 SQL', spellcheck: 'false' }),
         placeholder('粘贴或输入 SQL…'),
         lineNumbers(),
+        marks.of([]),
+        EditorView.domEventHandlers({
+          click(e, editor) {
+            if (!editor.state.selection.main.empty) return
+            const pos = editor.posAtCoords(e)
+            if (pos != null) emit('locate', pos)
+          },
+          mousemove(e, editor) {
+            emit('preview', editor.posAtCoords(e) ?? undefined)
+          },
+          mouseleave() {
+            emit('preview')
+          },
+        }),
         history(),
         bracketMatching(),
         highlightActiveLine(),
@@ -32,6 +73,13 @@ onMounted(() => {
         lang.of(language()),
         syntaxHighlighting(sqlTheme),
         keymap.of([
+          {
+            key: 'Mod-Shift-l',
+            run(editor) {
+              emit('locate', editor.state.selection.main.head)
+              return true
+            },
+          },
           {
             key: 'Mod-Enter',
             run: () => {
@@ -92,5 +140,10 @@ onBeforeUnmount(() => view.destroy())
 }
 .lineage-editor :deep(.cm-gutters) {
   background: var(--chrome);
+}
+.lineage-editor :deep(.lineage-mark) {
+  background: color-mix(in srgb, var(--blue) 16%, transparent);
+  border-bottom: 2px solid var(--blue);
+  border-radius: 2px;
 }
 </style>

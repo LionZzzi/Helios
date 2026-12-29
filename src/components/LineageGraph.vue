@@ -19,7 +19,14 @@ import {
 } from '@lucide/vue'
 import { objectName, type DiagramNode, type DiagramEdge, type LabelMode } from '../lineage/model'
 import type { Direction, FieldGraph, FieldRow, FieldTrace } from '../lineage/fields'
-import { layoutGraph, nodeHeight, nodeWidth, fieldHeader, fieldHeight } from '../lineage/layout'
+import {
+  neighborhood,
+  layoutGraph,
+  nodeHeight,
+  nodeWidth,
+  fieldHeader,
+  fieldHeight,
+} from '../lineage/layout'
 import { w } from '../work'
 import { useViewport } from '../lineage/viewport'
 import LineageMap from './LineageMap.vue'
@@ -35,10 +42,16 @@ const props = defineProps<{
   trace?: FieldTrace
   path: FieldRow[]
   isolated: boolean
+  vertical: boolean
+  preview?: FieldRow
+  depth: number
 }>()
 const emit = defineEmits<{
   select: [id: string, row?: FieldRow]
   browse: [id: string]
+  preview: [row?: FieldRow]
+  edge: [id: string, row?: FieldRow]
+  depth: [value: number]
   jump: [row: FieldRow, direction: Direction]
 }>()
 const kinds = {
@@ -48,6 +61,8 @@ const kinds = {
   cte: { icon: Braces, label: 'CTE' },
   subquery: { icon: CodeXml, label: '子查询' },
   result: { icon: FileOutput, label: '结果集' },
+  dataset: { icon: Table2, label: '数据集' },
+  job: { icon: CodeXml, label: '作业' },
 }
 const marker = useId()
 const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -55,11 +70,40 @@ const reducedMotion = ref(motionPreference.matches)
 const flowing = computed(() => w.lineageFlow ?? !reducedMotion.value)
 const flowAction = computed(() => (flowing.value ? '关闭连线动画' : '开启连线动画'))
 const fields = computed(() => (props.fieldMode ? props.fieldData : undefined))
+const perLayer = ref(4)
+const display = computed(() => {
+  const selection =
+    props.isolated && props.trace ? new Set([...props.trace.rows].map((r) => r.nodeId)) : undefined
+  const nodes = selection ? props.nodes.filter((n) => selection.has(n.id)) : props.nodes
+  const edges = selection
+    ? props.edges.filter((e) => selection.has(e.from) && selection.has(e.to))
+    : props.edges
+  const depth = props.depth < 0 ? (nodes.length > 12 ? 1 : 0) : props.depth
+  const section = depth
+    ? neighborhood(nodes, edges, props.selected, depth, perLayer.value)
+    : { nodes, edges }
+  const moreBranches =
+    depth &&
+    section.nodes.length < nodes.length &&
+    neighborhood(nodes, edges, props.selected, depth, nodes.length).nodes.length > section.nodes.length
+  return { ...section, depth, moreBranches, hidden: nodes.length - section.nodes.length }
+})
 const detailed = computed(() =>
-  layoutGraph(props.nodes, props.edges, fields.value, props.isolated ? props.trace : undefined),
+  layoutGraph(
+    display.value.nodes,
+    display.value.edges,
+    fields.value,
+    props.isolated ? props.trace : undefined,
+    undefined,
+    props.vertical,
+  ),
 )
 const compact = ref(false)
-const graph = computed(() => (compact.value ? layoutGraph(props.nodes, props.edges) : detailed.value))
+const graph = computed(() =>
+  compact.value
+    ? layoutGraph(display.value.nodes, display.value.edges, undefined, undefined, undefined, props.vertical)
+    : detailed.value,
+)
 const tracedObjects = computed(() => new Set(Array.from(props.trace?.rows ?? [], (row) => row.nodeId)))
 const tracedEdges = computed(() => {
   const pairs = new Map<string, Set<string>>()
@@ -92,7 +136,10 @@ const counts = computed(() => {
 function jumpTitle(row: FieldRow, direction: Direction) {
   const targets = fields.value![direction].get(row)
   const { label, shortcut } = directions[direction]
-  if (!targets) return '没有已确认的直接' + label
+  if (!targets)
+    return unknown(row, direction)
+      ? '存在条件影响或未核实关系，查看来源与计算'
+      : '当前范围没有已确认的直接' + label
   const info = targets.length === 1 ? ' · ' + fields.value!.label(targets[0]) : '，点击选择'
   return label + ' ' + targets.length + ' 个字段' + info + ' (' + shortcut + ')'
 }
@@ -107,12 +154,15 @@ function fieldTitle(row: FieldRow) {
     note && (inherited ? '沿用 ' + note.label + ' 的备注' : '字段备注') + ' · ' + note.text,
     ...(row.sourceComments ?? []).map((source) => '来源备注 · ' + source.label + ' · ' + source.text),
     fields.value!.expression(row),
+    row.issue,
+    (row.tableOnly || row.incompleteDownstream) && '仅表级依赖，列映射未解析',
+    row.transformation,
     row.pending && '来源待定',
   ]
     .filter(Boolean)
     .join('\n')
 }
-function preview(name: string, comment?: string) {
+function previewLabel(name: string, comment?: string) {
   if (!comment || props.labelMode === 'name') return name
   return props.labelMode === 'comment' ? comment : name + ' ' + comment
 }
@@ -124,9 +174,9 @@ const cards = computed(() =>
     const name = objectName(node)
     const projection = props.fieldData?.rows.get(node.id)
     const sample = columns
-      ? columns.slice(0, 2).map((col) => preview(col.name, col.comment?.trim()))
+      ? columns.slice(0, 2).map((col) => previewLabel(col.name, col.comment?.trim()))
       : projection
-        ? projection.slice(0, 2).map((row) => preview(row.name, row.comment?.text))
+        ? projection.slice(0, 2).map((row) => previewLabel(row.name, row.comment?.text))
         : list.slice(0, 2).map((field) => field.name)
     const kind = node.metadata?.kind ?? (node.kind === 'table' ? 'source' : node.kind)
     return {
@@ -136,9 +186,20 @@ const cards = computed(() =>
       rows,
       position: { left: x + 'px', top: y + 'px', width: nodeWidth + 'px', height: height + 'px' },
       ...kinds[kind],
+      label: node.write
+        ? props.edges.some((e) => e.from === node.id)
+          ? '中间表'
+          : '写入目标'
+        : kinds[kind].label,
       name,
       comment,
-      title: [name, comment, node.issue, node.origin && '视图上游仅提供表级依赖']
+      title: [
+        name,
+        comment,
+        node.issue,
+        node.incompleteDownstream && '部分视图依赖仅提供表级关系',
+        node.write && node.write + ' · 第 ' + node.statement + ' 句',
+      ]
         .filter(Boolean)
         .join('\n'),
       count:
@@ -184,12 +245,25 @@ const clipped = computed(
       view.x + graph.value.width * view.scale > size.width + 1 ||
       view.y + graph.value.height * view.scale > size.height - 47),
 )
-const hideMap = ref(false)
+const hideMap = ref<boolean>()
+const mapClosed = computed(() => hideMap.value ?? (size.width < 560 || size.height < 210))
+function unknown(row: FieldRow, direction: Direction) {
+  return (
+    !!row.issue ||
+    (direction === 'up' ? row.tableOnly || row.pending : row.incompleteDownstream) ||
+    fields.value?.influences.some((i) =>
+      direction === 'down' ? i.source === row : i.targets.includes(row),
+    )
+  )
+}
 
 function fit() {
   if (!size.width) return
   compact.value = canCollapse.value && fitScale(detailed.value) < collapseBelow
-  frame(graph.value)
+  const scale = fitScale(graph.value)
+  frame(graph.value, !compact.value && props.activeRow ? Math.max(0.72, scale) : scale)
+  if (props.activeRow) locate(props.activeRow)
+  gliding.value = false
 }
 function collapse() {
   compact.value = true
@@ -250,13 +324,28 @@ onMounted(() => {
 onBeforeUnmount(() => {
   motionPreference.onchange = null
 })
-watch([() => props.nodes, fields, () => props.isolated], fit)
+watch(
+  () => props.nodes,
+  () => (perLayer.value = 4),
+)
+watch(
+  [() => props.nodes, fields, () => props.isolated, () => props.vertical, () => props.depth, perLayer],
+  fit,
+)
+watch(
+  () => props.selected,
+  () => {
+    if (display.value.hidden || props.depth > 0) fit()
+  },
+)
 watch(
   () => props.activeRow,
-  async (row) => {
+  async (row, old) => {
     if (!row) return
+    if (!compact.value && view.scale < 0.7 && size.width <= 580) frame(graph.value, 0.75)
     locate(row)
-    if (document.activeElement?.closest('.flow-canvas')) return
+    if (old && row.nodeId === old.nodeId && row.name === old.name) gliding.value = false
+    if (document.activeElement?.closest('.flow-canvas,.lineage-editor')) return
     await nextTick()
     canvas.value
       ?.querySelector<HTMLElement>(
@@ -306,7 +395,7 @@ watch(
       >
         <defs>
           <marker
-            v-for="source in ['sql', 'database']"
+            v-for="source in ['sql', 'database', 'uncertain', 'conditional']"
             :key="source"
             :id="marker + source"
             :class="source"
@@ -326,13 +415,27 @@ watch(
           class="wire"
           :class="[
             edge.origin,
+            { uncertain: edge.unverified, conditional: edge.role },
             { adjacent: related(edge) },
             { route: edge.source && nextOnPath.get(edge.source) === edge.target },
           ]"
         >
-          <path class="edge" :d :marker-end="`url(#${marker}${edge.origin || 'sql'})`" />
+          <path class="wire-hit" :d @pointerdown.stop @click.stop="emit('edge', edge.to, edge.target)">
+            <title>
+              {{
+                edge.unverified
+                  ? '目录未核实'
+                  : edge.role || edge.target?.transformation || '查看目标与来源'
+              }}
+            </title>
+          </path>
+          <path
+            class="edge"
+            :d
+            :marker-end="`url(#${marker}${edge.unverified ? 'uncertain' : edge.role ? 'conditional' : edge.origin || 'sql'})`"
+          />
           <g
-            v-if="flowing && (!trace || related(edge))"
+            v-if="flowing && !edge.unverified && (!trace || related(edge))"
             class="flow"
             :style="{ animationDelay: `${-i * 0.47}s` }"
           >
@@ -344,7 +447,7 @@ watch(
       <template
         v-for="{ node, x, y, icon, label, name, comment, title, count, sample, rows, position } in cards"
         :key="node.id"
-        v-memo="[cards, selected, labelMode, trace, activeRow]"
+        v-memo="[cards, selected, labelMode, trace, activeRow, preview]"
       >
         <div
           v-if="rows"
@@ -368,7 +471,13 @@ watch(
               <small v-if="labelMode === 'both' && comment" class="name remark">{{ comment }}</small>
             </span>
             <small class="kind-label" :class="{ amber: node.issue }">
-              {{ node.issue ? '未匹配' : node.origin ? '仅表级' : label }}
+              {{
+                node.issue
+                  ? '未匹配'
+                  : node.origin && node.incompleteDownstream && !node.fromView
+                    ? '仅表级'
+                    : label
+              }}
             </small>
           </button>
           <div
@@ -380,7 +489,13 @@ watch(
             <button
               type="button"
               class="field-row"
-              :class="{ linked: trace?.rows.has(row), output: fields?.down.has(row) }"
+              @mouseenter="emit('preview', row)"
+              @mouseleave="emit('preview')"
+              :class="{
+                preview: preview === row,
+                linked: trace?.rows.has(row),
+                output: fields?.down.has(row),
+              }"
               :aria-label="'字段 ' + fields!.label(row)"
               :aria-pressed="row === activeRow"
               :aria-description="row.comment?.text"
@@ -394,7 +509,8 @@ watch(
               <small v-if="labelMode === 'both' && row.comment" class="name remark">
                 {{ row.comment.text }}
               </small>
-              <small v-if="row.name === '*' || row.pending" class="amber">
+              <small v-if="row.issue" class="amber">{{ row.issue }}</small>
+              <small v-else-if="row.name === '*' || row.pending" class="amber">
                 {{ row.name === '*' ? '未展开' : '待定' }}
               </small>
               <span v-else-if="row.column" class="type-space">
@@ -444,9 +560,9 @@ watch(
             <span v-if="labelMode === 'comment' && comment">{{ comment }}</span>
             <template v-else>
               <span v-if="node.schema || node.database" class="schema">
-                {{ name.slice(0, -node.name.length) }}
+                {{ [node.database, node.schema].filter(Boolean).join('.') }}.
               </span>
-              <span>{{ node.name }}</span>
+              <span>{{ node.name }}{{ node.version ? ' · ' + node.version : '' }}</span>
               <span v-if="labelMode === 'both' && comment" class="remark">{{ comment }}</span>
             </template>
           </strong>
@@ -461,8 +577,19 @@ watch(
         </button>
       </template>
     </div>
+    <button
+      class="load-more"
+      v-if="display.hidden"
+      @click="
+        display.moreBranches ? (perLayer += 4) : emit('depth', display.depth >= 3 ? 0 : display.depth + 1)
+      "
+      :title="'显示更多同层分支，深层对象可调整层数或点击节点继续查看'"
+    >
+      还有 {{ display.hidden }} 个对象 ·
+      {{ display.moreBranches ? '展开更多' : display.depth >= 3 ? '显示全部' : '再看一层' }}
+    </button>
     <LineageMap
-      v-if="clipped && !hideMap"
+      v-if="clipped && !mapClosed"
       :graph
       :view
       :size
@@ -479,7 +606,7 @@ watch(
       @hide="hideMap = true"
     />
     <button
-      v-if="clipped && hideMap"
+      v-if="clipped && mapClosed"
       class="icon show-map"
       aria-label="显示小地图"
       title="显示小地图"
@@ -500,7 +627,7 @@ watch(
         >
           <ChevronLeft v-if="key === 'up'" />
           {{ label }}
-          <strong>{{ counts[key] }}</strong>
+          <strong>{{ counts[key] || (unknown(activeRow, key) ? '—' : 0) }}</strong>
           <ChevronRight v-if="key === 'down'" />
         </button>
       </template>
@@ -1048,5 +1175,46 @@ marker {
   width: 44px;
   height: 26px;
   font: 11px var(--mono);
+}
+.wire-hit {
+  pointer-events: stroke;
+  cursor: pointer;
+  stroke: transparent;
+  stroke-width: 14;
+}
+.wire:hover .edge {
+  stroke-width: 3.5;
+  opacity: 1;
+}
+.conditional {
+  --ink: var(--amber);
+}
+.uncertain {
+  --ink: var(--red, var(--amber));
+}
+.wire.conditional .edge {
+  stroke: var(--ink);
+  stroke-dasharray: 2 4;
+}
+.wire.uncertain .edge {
+  stroke: var(--ink);
+  stroke-dasharray: 7 4 1 4;
+}
+.field-row.preview {
+  box-shadow: inset 0 0 0 2px var(--blue);
+}
+.load-more {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--blue);
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: 7px;
+}
+.wire.uncertain .edge {
+  opacity: 0.8 !important;
 }
 </style>

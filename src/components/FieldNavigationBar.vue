@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowLeft,
   ArrowRight,
@@ -18,6 +18,14 @@ import Modal from './Modal.vue'
 
 const props = defineProps<{ fields: FieldGraph; nav: FieldNavigation }>()
 const trail = ref<HTMLElement>()
+const resizeTrail = new ResizeObserver(() =>
+  trail.value?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
+)
+watch(trail, (el) => {
+  resizeTrail.disconnect()
+  if (el) resizeTrail.observe(el)
+})
+onBeforeUnmount(() => resizeTrail.disconnect())
 const stepsButton = ref<HTMLButtonElement>()
 const keysButton = ref<HTMLButtonElement>()
 const panel = ref<'steps' | 'keys'>()

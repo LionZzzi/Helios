@@ -26,7 +26,9 @@ async fn check_demo() -> Output<()> {
         id: "postgres-demo".into(),
         kind: Kind::Postgres,
         host: "127.0.0.1".into(),
-        port: 5432,
+        port: std::env::var("HELIOS_DEMO_PORT")
+            .map_or(Ok(5432), |port| port.parse::<u16>())
+            .map_err(|e| e.to_string())?,
         user: "postgres".into(),
         database: "helios_demo".into(),
         tls: false,

@@ -13,6 +13,7 @@ use sqlx::{
 use std::time::Duration;
 mod catalog;
 mod editor;
+mod lineage;
 pub use editor::{Editor, Query};
 
 #[derive(Clone)]
@@ -30,6 +31,12 @@ pub enum Request {
         schema: String,
     },
     Columns {
+        table: Table,
+    },
+    ViewConsumers {
+        table: Table,
+    },
+    ViewDefinition {
         table: Table,
     },
     LineageMetadata {
@@ -456,6 +463,8 @@ impl Database {
                 )
             }
             Request::Columns { table } => return Ok(json!(self.columns(&table, true).await?.cols)),
+            Request::ViewDefinition { table } => return self.view_definition(&table).await,
+            Request::ViewConsumers { table } => return self.view_consumers(&table).await,
             Request::LineageMetadata { table } => {
                 return Ok(json!(self.lineage_metadata(&table).await?))
             }

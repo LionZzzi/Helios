@@ -1,0 +1,74 @@
+import type { DiagramNode, LineageResult, FieldSource, Condition } from './model'
+import { fieldGraph } from './fields'
+
+// View column aliases can be specified outside the SELECT. Bind by ordinal
+// only after all source objects, projected names and arity have been checked.
+export function mapView(view: DiagramNode, sources: DiagramNode[], result: LineageResult) {
+  if (!view.metadata || view.write || result.warnings.length || result.statements?.length !== 1)
+    return false
+  const output = result.nodes.find((n) => n.kind === 'result')
+  if (!output) return false
+  const physical = new Map<string, DiagramNode>()
+  const nodes: DiagramNode[] = result.nodes.map((node) => {
+    if (node.kind !== 'table') return node
+    const schema = node.schema || node.database
+    const matches = sources.filter(
+      (s) => s.name === node.name && (!schema || (s.schema ?? s.database ?? s.catalogSchema) === schema),
+    )
+    if (matches.length !== 1 || !matches[0].metadata) return node
+    physical.set(node.id, matches[0])
+    return { ...node, metadata: matches[0].metadata }
+  })
+  if (nodes.some((n) => n.kind === 'table' && !physical.has(n.id))) return false
+  const graph = fieldGraph(nodes)
+  const rows = graph.rows.get(output.id)!
+  if (rows.length !== view.metadata.columns.length || rows.some((row) => row.pending || row.name === '*'))
+    return false
+  const mapped: DiagramNode['fields'] = []
+  for (const [i, row] of rows.entries()) {
+    const roots: FieldSource[] = []
+    const seen = new Set([row])
+    for (const current of seen) {
+      if (current.issue || current.pending) return false
+      const origin = physical.get(current.nodeId)
+      if (origin) {
+        if (!current.column) return false
+        roots.push({ nodeId: origin.id, column: current.name })
+      } else for (const parent of graph.up.get(current) ?? []) seen.add(parent)
+    }
+    const name = view.metadata.columns[i].name
+    const field = output.fields[row.sqlIndex!]
+    const direct =
+      field.direct &&
+      [...seen].every(
+        (r) => physical.has(r.nodeId) || nodes.find((n) => n.id === r.nodeId)?.fields[r.sqlIndex!]?.direct,
+      )
+    const conditions: Condition[] = []
+    for (const influence of graph.influences) {
+      if (!influence.targets.some((r) => seen.has(r))) continue
+      const inputs = new Set([influence.source])
+      for (const input of inputs) {
+        const origin = physical.get(input.nodeId)
+        if (origin && input.column)
+          conditions.push({ nodeId: origin.id, column: input.name, role: influence.condition.role })
+        for (const parent of graph.up.get(input) ?? []) inputs.add(parent)
+      }
+    }
+    mapped.push({
+      name,
+      sources: roots,
+      conditions,
+      direct,
+      expression: row.expanded ? row.name : field.expression,
+      transformation: field.transformation,
+      ranges: view.fields.find((f) => f.name === name)?.ranges,
+    })
+  }
+  // Retain explicit SQL references missing from the catalog as unresolved.
+  view.fields = [
+    ...mapped,
+    ...view.fields.filter((f) => f.name !== '*' && !mapped.some((m) => m.name === f.name)),
+  ]
+  view.fromView = true
+  return true
+}
