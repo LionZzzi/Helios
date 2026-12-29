@@ -78,7 +78,7 @@ const steps = computed(() => {
     if (plan[0]?.Plan) pg(plan[0].Plan)
     else if (plan.query_block) mysql(plan.query_block, 'Query Block')
   } catch {
-    /* SQLite and older MySQL versions return tabular plans. */
+    /* Some servers return tabular plans. */
   }
   if (!out.length) {
     const ids = new Map<string, number>()

@@ -17,7 +17,6 @@ import {
   X,
   ChevronDown,
   LoaderCircle,
-  FlaskConical,
   CheckCircle2,
   AlertCircle,
 } from '@lucide/vue'
@@ -43,13 +42,11 @@ import {
   flushDrafts,
   profileFor,
   ask,
-  open,
-  sample,
   notify,
   inspectLineage,
 } from './work'
 import { desktop } from './api'
-import { demoId, type Tab } from './types'
+import type { Tab } from './types'
 
 const strip = ref<HTMLDivElement>()
 const inDatabase = computed(() => w.module === 'database')
@@ -113,10 +110,7 @@ async function guard(e: CloseRequestedEvent) {
   const stored = flushDrafts()
   if (
     !w.lineageDirty &&
-    !w.tabs.some(
-      (t) =>
-        (t.dirty && (t.table || t.id === demoId || !stored || !w.keepDrafts)) || t.busy || t.transaction,
-    )
+    !w.tabs.some((t) => (t.dirty && (t.table || !stored || !w.keepDrafts)) || t.busy || t.transaction)
   )
     return
   e.preventDefault()
@@ -162,24 +156,6 @@ onBeforeUnmount(() => {
         打开 SQL
       </button>
       <div class="grow" data-tauri-drag-region />
-      <button
-        v-if="w.tabs.length && !w.online.has(demoId)"
-        class="icon"
-        title="查看离线示例"
-        :disabled="w.busy.has(demoId)"
-        @click="open(sample)"
-      >
-        <FlaskConical />
-      </button>
-      <button
-        v-if="w.online.has(demoId) && (active?.id ?? w.chosen) === demoId"
-        class="demo-mark"
-        @click="open(sample)"
-        title="查看演示表 · 仅在本机内存中运行"
-      >
-        <FlaskConical />
-        离线演示
-      </button>
       <button
         class="icon"
         title="SQL 库 (⌘⇧L)"

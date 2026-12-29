@@ -12,7 +12,6 @@ import {
   Network,
   FileCode2,
   Eraser,
-  FlaskConical,
   LoaderCircle,
   ChevronDown,
   Database,
@@ -27,8 +26,7 @@ import {
 } from '@lucide/vue'
 import { openSql, message } from '../api'
 import { ask, w, notify } from '../work'
-import { demoId } from '../types'
-import { sampleSql, useLineage } from '../lineage/useLineage'
+import { useLineage } from '../lineage/useLineage'
 import { labelModes, objectName, type LabelMode, type SqlRange, type LineageResult } from '../lineage/model'
 import { fieldGraph, type FieldRow } from '../lineage/fields'
 import { useFieldNavigation } from '../lineage/navigation'
@@ -67,7 +65,7 @@ const {
   physical,
   matched,
   analyze,
-  enableDemo,
+  clearInput,
   supplementFromDatabase,
   resetCatalog,
 } = useLineage()
@@ -102,7 +100,7 @@ async function appendSql() {
     const file = await openSql()
     if (!file) return
     const header = '-- 文件 ' + file.name.replace(/[\r\n]/g, ' ') + '\n'
-    sql.value = (isExample.value || !sql.value.trim() ? '' : sql.value + '\n;\n') + header + file.sql
+    sql.value = (!sql.value.trim() ? '' : sql.value + '\n;\n') + header + file.sql
     w.lineageDirty = true
     analyze()
   } catch (e) {
@@ -179,7 +177,6 @@ const finder = ref<InstanceType<typeof FieldSearch>>()
 function followSource(id: string, column: string) {
   nav.select(id, fields.value?.find(id, column))
 }
-const isExample = computed(() => sql.value === sampleSql)
 const issues = computed(() => supplement.value?.nodes.filter((n) => n.issue) ?? [])
 const relationCount = computed(() => {
   if (!fields.value) return edges.value.length + ' 条关系'
@@ -205,16 +202,6 @@ const notes = computed(() => [
       ].map((text) => '数据库补充 · ' + text)
     : []),
 ])
-async function loadSample() {
-  if (w.lineageDirty && !(await ask('载入示例？', '示例将替换当前面板中的 SQL。', '载入示例'))) return
-  w.lineageDirty = false
-  sql.value = sampleSql
-  analyze()
-}
-function reset() {
-  sql.value = ''
-  w.lineageDirty = false
-}
 function manageConnections() {
   w.sidebar = true
   w.module = 'database'
@@ -234,7 +221,7 @@ function manageConnections() {
         <div class="bar input-head">
           <FileCode2 class="blue" />
           <strong>
-            {{ runtime ? '运行事件' : objectMode ? '对象依赖' : isExample ? '示例 SQL' : '输入 SQL' }}
+            {{ runtime ? '运行事件' : objectMode ? '对象依赖' : '输入 SQL' }}
           </strong>
           <span class="grow" />
           <div v-if="!runtime && !objectMode" class="drop dialect">
@@ -249,13 +236,13 @@ function manageConnections() {
         <div v-if="runtime" class="object-mode">
           <strong>OpenLineage · {{ nodes.filter((n) => n.kind === 'job').length }} 次运行</strong>
           <p>仅展示本次导入的运行记录，按命名空间和数据集名称汇总。选择作业查看运行时间。</p>
-          <button class="link" @click="loadSample">返回 SQL 示例</button>
+          <button class="link" @click="clearInput">返回 SQL 编辑器</button>
         </div>
         <div v-else-if="objectMode" class="object-mode">
           <Database />
           <strong>{{ nodes[0] && objectName(nodes[0]) }}</strong>
           <p>查询可见的上下游视图，按可读定义核对列映射。未检查外部任务和报表。</p>
-          <button class="link" @click="loadSample">返回 SQL 示例</button>
+          <button class="link" @click="clearInput">返回 SQL 编辑器</button>
         </div>
         <LineageEditor
           v-else
@@ -266,15 +253,14 @@ function manageConnections() {
           v-model="sql"
           :dialect
           @analyze="analyze"
-          @edit="w.lineageDirty = !!sql.trim() && !isExample"
+          @edit="w.lineageDirty = !!sql.trim()"
         />
         <div v-if="!objectMode && !runtime" class="actions">
-          <button title="载入示例 SQL" @click="loadSample">
-            <FlaskConical />
-            示例
+          <button title="追加 SQL 文件并分析" @click="appendSql">
+            <FolderOpen />
+            导入 SQL
           </button>
-          <button class="icon" title="追加 SQL 文件并分析" @click="appendSql"><FolderOpen /></button>
-          <button class="icon" title="清空 SQL" :disabled="!sql" @click="reset"><Eraser /></button>
+          <button class="icon" title="清空 SQL" :disabled="!sql" @click="clearInput"><Eraser /></button>
           <span class="grow" />
           <button
             class="btn primary analyze"
@@ -357,10 +343,6 @@ function manageConnections() {
           </template>
           <template v-else>
             <p>当前没有活动连接。连接后可补充表和字段备注、字段类型、主键及视图上游。</p>
-            <button class="btn" :disabled="w.busy.has(demoId)" @click="enableDemo">
-              <FlaskConical />
-              连接演示库
-            </button>
           </template>
           <span v-if="catalogError" role="alert" class="danger">{{ catalogError }}</span>
         </div>
@@ -432,6 +414,7 @@ function manageConnections() {
         </div>
         <LineageFiles :nodes :edges :graph="fieldData" :field-mode :vertical :scope @runs="runImport" />
         <button
+          v-if="result"
           class="icon"
           :title="focus ? '退出专注模式' : '专注看图'"
           :aria-pressed="focus"
@@ -560,7 +543,8 @@ function manageConnections() {
         <Network />
         <strong>{{ sql.trim() ? 'SQL 已更改，请重新分析' : '输入 SQL 查看血缘' }}</strong>
         <span>支持 SELECT、CTE、子查询和视图定义</span>
-        <button class="link" @click="loadSample">载入示例</button>
+        <button v-if="!sql.trim()" class="link" @click="manageConnections">从连接树选择表或视图</button>
+        <button v-else class="link" @click="analyze">重新分析</button>
       </div>
     </div>
   </section>

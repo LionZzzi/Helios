@@ -15,7 +15,7 @@ fn old_profiles_and_certificate_pair() {
     let mut p:Profile=serde_json::from_value(json!({"id":"legacy","kind":"mysql","host":"localhost","port":3306,"user":"u","database":"","tls":true,"remember":false})).unwrap();
     assert_eq!(p.timeout(), 10);
     assert_eq!(p.duration(), Duration::from_secs(90));
-    p.settings.cert = "/example.pem".into();
+    p.settings.cert = "/client.pem".into();
     assert!(p.validate().is_err());
     p.settings.key = "/private.pem".into();
     assert!(p.validate().is_ok());
@@ -99,7 +99,8 @@ async fn exercise(mysql: bool) -> Output<()> {
     assert_eq!(multi["sets"][1]["rows"][0][0], "8");
     let table = format!("check_{}", std::process::id());
     exec(&format!(
-        "CREATE TABLE {table} (id INT PRIMARY KEY, val VARCHAR(64))"
+        "CREATE TABLE {table} (id INT PRIMARY KEY, val VARCHAR(64),
+         next_id INT GENERATED ALWAYS AS (id + 1) STORED)"
     ))
     .await?;
     let view = format!("{table}_consumer");
@@ -129,19 +130,29 @@ async fn exercise(mysql: bool) -> Output<()> {
         )
         .await?;
     assert!(definition.as_str().unwrap().contains("label"));
-    let upstream = s
-        .handle(
+    let metadata = |target: &str| {
+        s.handle(
             name.clone(),
             Request::LineageMetadata {
-                table: object(&view),
+                table: object(target),
             },
         )
-        .await?;
+    };
+    let upstream = metadata(&view).await?;
     assert_eq!(
         upstream["dependencies"],
         json!([{"schema":schema,"name":table}])
     );
-    exec(&format!("DROP VIEW {view}")).await?;
+    assert_eq!(upstream["kind"], "view");
+    assert_eq!(upstream["columns"][1]["name"], "label");
+    assert!(upstream.get("warning").is_none());
+    let source = metadata(&table).await?;
+    assert_eq!(source["kind"], "table");
+    assert_eq!(source["columns"][0]["pk"], true);
+    assert_eq!(source["columns"][0]["nullable"], false);
+    assert_eq!(source["columns"][1]["nullable"], true);
+    assert_eq!(source["columns"][2]["generated"], true);
+    assert!(metadata(&format!("{table}'")).await.is_err());
     let count = format!("SELECT count(*) FROM {table}");
     let plan = read(&format!(
         "{} {count}",
@@ -196,7 +207,7 @@ async fn exercise(mysql: bool) -> Output<()> {
         s.handle(
             name.clone(),
             query(
-                &format!("INSERT INTO {table} VALUES (1,'hello')"),
+                &format!("INSERT INTO {table} (id,val) VALUES (1,'hello')"),
                 Some("tab"),
                 true,
             ),
@@ -213,6 +224,29 @@ async fn exercise(mysql: bool) -> Output<()> {
             if op == "commit" { "1" } else { "0" }
         );
     }
+    exec(&format!("INSERT INTO {table} (id) VALUES (2)")).await?;
+    let page = |target: &str, page| {
+        s.handle(
+            name.clone(),
+            Request::Page {
+                table: object(target),
+                page,
+                size: 1,
+                sort: "id".into(),
+                desc: false,
+                filter: None,
+            },
+        )
+    };
+    let first = page(&table, 1).await?;
+    assert_eq!(first["reason"], "");
+    assert_eq!(first["rows"][0][0], "1");
+    assert_eq!(first["truncated"], true);
+    let second = page(&view, 2).await?;
+    assert!(second["reason"].as_str().unwrap().contains("视图"));
+    assert_eq!(second["rows"], json!([["2", null]]));
+    assert_eq!(second["truncated"], false);
+    exec(&format!("DROP VIEW {view}")).await?;
     let slow = read(if mysql {
         "SELECT SLEEP(10)"
     } else {

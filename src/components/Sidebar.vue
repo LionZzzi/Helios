@@ -57,7 +57,7 @@ import {
   inspectLineage,
 } from '../work'
 import { run, message } from '../api'
-import { demoId, type Column, type Profile } from '../types'
+import type { Column, Profile } from '../types'
 import { catalog, forgetCatalog } from '../catalog'
 import { groupPath, hasProduction, quoted } from '../connections'
 import Modal from './Modal.vue'
@@ -174,7 +174,7 @@ function build(p: Profile) {
   closed.value.delete(p.id)
   roots.value[p.id] = (w.databases[p.id] ?? []).map((db) => ({
     db,
-    schema: p.id === demoId ? 'main' : db,
+    schema: db,
     kind: 'database',
     label: db,
   }))
@@ -319,7 +319,7 @@ function drop(path: string, anchor?: Profile, e?: DragEvent) {
   dragged.value = over.value = ''
   if (!p || anchor === p) return
   move(p, path)
-  if (anchor && anchor.id !== demoId && e) {
+  if (anchor && e) {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
     const after = e.clientY > rect.top + rect.height / 2
     p.pinned = anchor.pinned
@@ -339,10 +339,10 @@ function shift(p: Profile, d: number) {
 }
 function queryAt(p: Profile, n?: Node, sql = '') {
   const schema = n && n.kind !== 'database' ? n.schema : p.schema
-  newQuery(sql, p.id, n?.db ?? defaultDatabase(p), false, schema ?? '')
+  newQuery(sql, p.id, n?.db ?? defaultDatabase(p), schema ?? '')
 }
 function pathOf(p: Profile, n: Node) {
-  const q = (s: string) => quoted(p.id === demoId ? 'postgres' : p.kind, s)
+  const q = (s: string) => quoted(p.kind, s)
   return q(n.schema) + '.' + q(n.parent || n.label)
 }
 async function definition(p: Profile, n: Node) {
@@ -360,7 +360,7 @@ async function template(p: Profile, n: Node, action: string) {
       action: 'columns',
       table: { name: n.label, schema: n.schema },
     })
-    const q = (c: Column) => quoted(p.id === demoId ? 'postgres' : p.kind, c.name)
+    const q = (c: Column) => quoted(p.kind, c.name)
     const values = cols.filter((c) => !c.generated)
     const keys = cols.filter((c) => c.pk)
     const where = keys.map((c) => q(c) + ' = ?').join(' AND ') || '1 = 0'
@@ -508,7 +508,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
                   .filter(Boolean)
                   .join(' · ')
               "
-              :draggable="p.id !== demoId"
+              draggable="true"
               :class="{ drop: over === p.id }"
               @dragstart="beginDrag(p, $event)"
               @dragend="over = dragged = ''"
@@ -518,7 +518,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
               @click="onRoot(p)"
             >
               <ChevronRight class="chev" :class="{ rotated: w.online.has(p.id) && !closed.has(p.id) }" />
-              <Engine :kind="p.id === demoId ? demoId : p.kind" />
+              <Engine :kind="p.kind" />
               <span class="name" :style="{ color: p.color || undefined }">{{ p.name }}</span>
               <LoaderCircle v-if="w.busy.has(p.id)" class="spin" />
               <i v-else-if="w.online.has(p.id)" class="online" title="已连接" />
@@ -577,13 +577,6 @@ function lineage(p: Profile, n: Node, dependencies = false) {
         </button>
       </div>
     </div>
-    <div class="side-bottom" v-if="w.online.has(demoId)">
-      <span class="grow">SQLite · 内存演示</span>
-      <button title="退出演示" @click="stop(demoId)">
-        <Unplug />
-        退出
-      </button>
-    </div>
     <Teleport to="body">
       <div class="menu db-menu" v-if="menu" :style="{ top: menu.y + 'px', left: menu.x + 'px' }">
         <template v-if="menu.n">
@@ -592,7 +585,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             新建查询
           </button>
           <button
-            v-if="menu.p.id !== demoId && ['database', 'schema'].includes(menu.n.kind)"
+            v-if="['database', 'schema'].includes(menu.n.kind)"
             @click="setDefaultTarget(menu.p, menu.n.db, menu.n.kind === 'schema' ? menu.n.schema : '')"
           >
             <Pin />
@@ -645,53 +638,48 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             <FilePlus2 />
             新建查询
           </button>
-          <button
-            v-if="menu.p.id !== demoId && (w.online.has(menu.p.id) || w.lost.has(menu.p.id))"
-            @click="recover(menu.p)"
-          >
+          <button v-if="w.online.has(menu.p.id) || w.lost.has(menu.p.id)" @click="recover(menu.p)">
             <RefreshCcw />
             重新连接
           </button>
           <button v-if="w.online.has(menu.p.id) || w.lost.has(menu.p.id)" @click="stop(menu.p.id)">
             <Unplug />
-            {{ menu.p.id === demoId ? '退出演示' : '断开连接' }}
+            断开连接
           </button>
           <button v-else @click="open(menu.p)">
             <Plug />
             连接
           </button>
-          <template v-if="menu.p.id !== demoId">
-            <hr />
-            <button @click="w.connection = { profile: menu.p }">
-              <SquarePen />
-              编辑连接
-            </button>
-            <button @click="w.connection = { profile: menu.p, copy: true }">
-              <Copy />
-              复制连接
-            </button>
-            <button @click="menu.p.pinned = !menu.p.pinned">
-              <Pin />
-              {{ menu.p.pinned ? '取消置顶' : '置顶' }}
-            </button>
-            <button @click="chooseGroup(menu.p)">
-              <FolderOpen />
-              移动到分组
-            </button>
-            <button @click="shift(menu.p, -1)">
-              <ArrowUpToLine />
-              上移
-            </button>
-            <button @click="shift(menu.p, 1)">
-              <ArrowDownToLine />
-              下移
-            </button>
-            <hr />
-            <button class="danger" @click="remove(menu.p)">
-              <Trash2 />
-              删除连接
-            </button>
-          </template>
+          <hr />
+          <button @click="w.connection = { profile: menu.p }">
+            <SquarePen />
+            编辑连接
+          </button>
+          <button @click="w.connection = { profile: menu.p, copy: true }">
+            <Copy />
+            复制连接
+          </button>
+          <button @click="menu.p.pinned = !menu.p.pinned">
+            <Pin />
+            {{ menu.p.pinned ? '取消置顶' : '置顶' }}
+          </button>
+          <button @click="chooseGroup(menu.p)">
+            <FolderOpen />
+            移动到分组
+          </button>
+          <button @click="shift(menu.p, -1)">
+            <ArrowUpToLine />
+            上移
+          </button>
+          <button @click="shift(menu.p, 1)">
+            <ArrowDownToLine />
+            下移
+          </button>
+          <hr />
+          <button class="danger" @click="remove(menu.p)">
+            <Trash2 />
+            删除连接
+          </button>
         </template>
       </div>
     </Teleport>

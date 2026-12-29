@@ -22,14 +22,7 @@ import {
 } from '@codemirror/autocomplete'
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
 import { sqlTheme } from '../sqlTheme'
-import {
-  sql,
-  MySQL,
-  PostgreSQL,
-  SQLite,
-  schemaCompletionSource,
-  type SQLNamespace,
-} from '@codemirror/lang-sql'
+import { sql, MySQL, PostgreSQL, schemaCompletionSource, type SQLNamespace } from '@codemirror/lang-sql'
 import {
   Play,
   Square,
@@ -78,7 +71,7 @@ import { hasProduction, isProduction } from '../connections'
 import { catalog, completionSchema } from '../catalog'
 import ExecutionPlan from './ExecutionPlan.vue'
 import ExportGrid from './ExportGrid.vue'
-import { demoId, type Grid, type Tab } from '../types'
+import type { Grid, Tab } from '../types'
 import DataGrid from './DataGrid.vue'
 import Engine from './Engine.vue'
 import Modal from './Modal.vue'
@@ -105,9 +98,7 @@ const ms = ref(0),
   fileName = ref('')
 const profile = computed(() => profileFor(t.id)),
   online = computed(() => profiles.value.filter((p) => w.online.has(p.id)))
-const dialect = computed(() =>
-  t.id === demoId ? SQLite : profile.value?.kind === 'postgres' ? PostgreSQL : MySQL,
-)
+const dialect = computed(() => (profile.value?.kind === 'postgres' ? PostgreSQL : MySQL))
 const schemas = ref<string[]>([])
 watch(
   () => [t.id, t.db, w.revision, w.online.has(t.id)],
@@ -164,7 +155,7 @@ function language() {
   const p = profile.value
   const db = t.db,
     revision = w.revision,
-    schema = t.id === demoId ? 'main' : p?.kind === 'mysql' ? db : t.schema || ''
+    schema = p?.kind === 'mysql' ? db : t.schema || ''
   let previous = '',
     source: CompletionSource | undefined
   const metadata = async (context: CompletionContext) => {
@@ -294,12 +285,7 @@ async function execute(mode: 'current' | 'all' | 'plan' = 'current') {
       /\b(insert|update|delete|into|merge|call|create|drop|set_config|nextval)\b|\/\*!/i.test(src)
     )
       return notify('执行计划仅支持单条只读 SELECT 或 WITH 查询', true)
-    text =
-      (t.id === demoId
-        ? 'EXPLAIN QUERY PLAN '
-        : profile.value?.kind === 'mysql'
-          ? 'EXPLAIN FORMAT=JSON '
-          : 'EXPLAIN (FORMAT JSON) ') + src
+    text = (profile.value?.kind === 'mysql' ? 'EXPLAIN FORMAT=JSON ' : 'EXPLAIN (FORMAT JSON) ') + src
   }
   const confirmed = mode !== 'plan' && needsConfirmation(text)
   const protectedTarget = hasProduction(profile.value)
@@ -398,7 +384,7 @@ async function format() {
   try {
     const { format } = await import('sql-formatter')
     const formatted = format(t.sql, {
-      language: t.id === demoId ? 'sqlite' : profile.value?.kind === 'postgres' ? 'postgresql' : 'mysql',
+      language: profile.value?.kind === 'postgres' ? 'postgresql' : 'mysql',
       keywordCase: 'upper',
     })
     cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: formatted } })
@@ -499,10 +485,6 @@ onMounted(() => {
     }),
   })
   if (active.value === t) cm.focus()
-  if (t.initialRun) {
-    t.initialRun = false
-    void execute()
-  }
 })
 watch(
   () => active.value?.key,
@@ -576,7 +558,7 @@ onBeforeUnmount(() => {
       <span class="tag sub" v-if="profile?.readOnly">只读</span>
       <button v-if="profile && !w.online.has(t.id)" class="link" @click="recover(profile)">连接</button>
       <div class="picker">
-        <Engine v-if="profile" :kind="t.id === demoId ? demoId : profile.kind" />
+        <Engine v-if="profile" :kind="profile.kind" />
         <span class="name">{{ profile?.name || '选择连接' }}</span>
         <ChevronDown />
         <select
@@ -604,7 +586,6 @@ onBeforeUnmount(() => {
       <button
         v-if="
           profile &&
-          t.id !== demoId &&
           w.online.has(t.id) &&
           t.db &&
           (t.db !== profile.database || (t.schema ?? '') !== (profile.schema ?? ''))

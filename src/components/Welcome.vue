@@ -9,12 +9,11 @@ import {
   History,
   Download,
   Search,
-  FlaskConical,
   LoaderCircle,
 } from '@lucide/vue'
 import { version } from '../../package.json'
-import { w, open, sample, newQuery, quickQuery, openSnippet, profileFor } from '../work'
-import { demoId, type Snippet } from '../types'
+import { w, newQuery, quickQuery, openSnippet, profileFor } from '../work'
+import type { Snippet } from '../types'
 import { displayName, subtitle } from '../profileDisplay'
 import Engine from './Engine.vue'
 
@@ -37,7 +36,7 @@ const saved = computed(() =>
 )
 function source(item: Snippet) {
   const p = profileFor(item.id)
-  const name = item.id === demoId ? sample.name : p ? displayName(p) : item.id ? '连接已移除' : '未指定连接'
+  const name = p ? displayName(p) : item.id ? '连接已移除' : '未指定连接'
   return [name, item.db, item.schema, item.openCount ? '已打开 ' + item.openCount + ' 次' : '']
     .filter(Boolean)
     .join(' · ')
@@ -121,21 +120,6 @@ function source(item: Snippet) {
         <div v-if="!saved.length" class="empty">暂无 SQL 库记录</div>
       </section>
 
-      <section class="box offline">
-        <FlaskConical class="sub" />
-        <div>
-          <h3>离线演示</h3>
-          <p>使用内存中的示例数据体验 SQL 查询和表格编辑，退出演示后数据会重置。</p>
-          <div class="line">
-            <code>helios_shop</code>
-            <button :disabled="w.busy.has(demoId)" @click="open(sample)">
-              <LoaderCircle v-if="w.busy.has(demoId)" class="spin" />
-              {{ w.online.has(demoId) ? '返回演示' : '查看示例' }}
-            </button>
-          </div>
-        </div>
-      </section>
-
       <div class="about">
         <span>Helios v{{ version }}</span>
         <span>·</span>
@@ -209,8 +193,7 @@ function source(item: Snippet) {
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
   gap: 16px;
 }
-h2,
-h3 {
+h2 {
   margin: 0;
   font: inherit;
   font-weight: 550;
@@ -284,42 +267,15 @@ h2 {
   margin-right: 5px;
   vertical-align: -2px;
 }
-.offline {
-  padding: 16px 20px;
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-  background: color-mix(in srgb, var(--stripe) 55%, var(--surface));
-}
-.offline > svg {
-  margin-top: 2px;
-}
-.offline p {
-  font-size: 12px;
-  margin: 4px 0 8px;
-  color: var(--sub);
-}
-.offline code {
-  font: 11px/16px var(--mono);
-  padding: 2px 8px;
-  border-radius: 4px;
-  background: var(--strip);
-}
-.offline button,
 .about button {
   font-size: inherit;
   padding: 0;
   line-height: inherit;
 }
-.offline button:hover,
 .about button:hover {
   background: transparent;
   color: var(--fg);
   text-decoration: underline;
-}
-.offline .line {
-  font-size: 12px;
-  gap: 9px;
 }
 .about {
   font-size: 11px;

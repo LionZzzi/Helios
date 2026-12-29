@@ -210,7 +210,7 @@ async function submit(action: 'test' | 'save' | 'connect') {
     }
     if (action === 'connect') {
       if (!w.online.has(profile.id)) await start(profile, secret)
-      if (openQuery) newQuery('', profile.id, defaultDatabase(profile), false, profile.schema ?? '')
+      if (openQuery) newQuery('', profile.id, defaultDatabase(profile), profile.schema ?? '')
     } else notify('已保存连接')
     w.connection = null
   } catch (e) {
@@ -313,9 +313,7 @@ async function submit(action: 'test' | 'save' | 'connect') {
                     type="password"
                     autocomplete="off"
                     aria-label="连接 URL"
-                    :placeholder="
-                      form.kind === 'mysql' ? 'mysql://user@host:3306/db' : 'postgresql://user@host:5432/db'
-                    "
+                    placeholder="粘贴数据库连接 URL"
                     @keydown.enter.prevent="applyUrl"
                   />
                   <button type="button" class="btn" :disabled="!url" @click="applyUrl">

@@ -1,3 +1,4 @@
+import { openWorkspace } from './grid-session'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 
 test.beforeEach(async ({ page }) => {
@@ -88,16 +89,16 @@ test('主模块纵向排列，规划中的模块禁用，紧凑模式刷新后�
 test('小窗口中模块按钮与 ⌘B 同步切换连接栏，保留对象筛选和标签', async ({ page }) => {
   await page.setViewportSize({ width: 880, height: 560 })
   const { nav, database, connections, workspace, right } = layout(page)
-  await page.getByText('查看示例', { exact: true }).click()
+  await openWorkspace(page)
   const tree = connections.locator('.sidebar .tree')
-  const categories = tree.getByText('categories', { exact: true })
-  await categories.click()
-  await expect(workspace.locator('.tab.active')).toContainText('categories')
+  const codes = tree.getByText('codes', { exact: true })
+  await codes.click()
+  await expect(workspace.locator('.tab.active')).toContainText('codes')
   const tabs = workspace.locator('.tab .name')
   const names = await tabs.allTextContents()
   const search = connections.getByLabel('搜索连接与对象')
-  await search.fill('orders')
-  await expect(categories).toBeHidden()
+  await search.fill('records')
+  await expect(codes).toBeHidden()
   await expectGaps(nav, connections, workspace, right)
 
   await database.click()
@@ -107,15 +108,15 @@ test('小窗口中模块按钮与 ⌘B 同步切换连接栏，保留对象筛�
   await page.keyboard.press('Meta+b')
   await expect(database).toHaveAttribute('aria-expanded', 'true')
   await expect(search).toBeInViewport()
-  await expect(search).toHaveValue('orders')
-  await expect(tree.getByText('orders', { exact: true })).toBeVisible()
-  await expect(categories).toBeHidden()
+  await expect(search).toHaveValue('records')
+  await expect(tree.getByText('records', { exact: true })).toBeVisible()
+  await expect(codes).toBeHidden()
   await expect(tabs).toHaveText(names)
-  await expect(workspace.locator('.tab.active')).toContainText('categories')
+  await expect(workspace.locator('.tab.active')).toContainText('codes')
   await search.press('Meta+b')
   await expect(database).toBeFocused()
   await database.press('Enter')
-  await expect(search).toHaveValue('orders')
+  await expect(search).toHaveValue('records')
   await right.getByTitle('关闭侧栏').click()
   await expect(right).toBeHidden()
   await expectGaps(nav, connections, workspace)
@@ -123,7 +124,7 @@ test('小窗口中模块按钮与 ⌘B 同步切换连接栏，保留对象筛�
 
 test('小窗口打开两侧面板时，整行操作和提交、回滚都可见', async ({ page }) => {
   await page.setViewportSize({ width: 880, height: 560 })
-  await page.getByText('查看示例', { exact: true }).click()
+  await openWorkspace(page)
   await page.locator('.tab').first().click()
   const grid = page.locator('.grid-view:visible')
   await grid.getByRole('button', { name: '新增行' }).click()

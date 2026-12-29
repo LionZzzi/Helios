@@ -173,7 +173,7 @@ const cards = computed(() =>
     const comment = node.metadata?.comment?.trim()
     const name = objectName(node)
     const projection = props.fieldData?.rows.get(node.id)
-    const sample = columns
+    const fieldSummary = columns
       ? columns.slice(0, 2).map((col) => previewLabel(col.name, col.comment?.trim()))
       : projection
         ? projection.slice(0, 2).map((row) => previewLabel(row.name, row.comment?.text))
@@ -210,7 +210,7 @@ const cards = computed(() =>
           : !columns && list.some((field) => field.name === '*')
             ? null
             : list.length,
-      sample: sample.join(', '),
+      fieldSummary: fieldSummary.join(', '),
     }
   }),
 )
@@ -445,7 +445,20 @@ watch(
         </g>
       </svg>
       <template
-        v-for="{ node, x, y, icon, label, name, comment, title, count, sample, rows, position } in cards"
+        v-for="{
+          node,
+          x,
+          y,
+          icon,
+          label,
+          name,
+          comment,
+          title,
+          count,
+          fieldSummary,
+          rows,
+          position,
+        } in cards"
         :key="node.id"
         v-memo="[cards, selected, labelMode, trace, activeRow, preview]"
       >
@@ -572,7 +585,7 @@ watch(
             <span v-else-if="count === null">字段未展开</span>
             <span v-else-if="count">{{ count }} 个字段</span>
             <span v-else>未列出字段</span>
-            <span v-if="!compact" class="sample" :title="sample">{{ sample }}</span>
+            <span v-if="!compact" class="field-summary" :title="fieldSummary">{{ fieldSummary }}</span>
           </span>
         </button>
       </template>
@@ -1031,7 +1044,7 @@ marker {
   font-size: 14px;
 }
 .object span,
-.sample {
+.field-summary {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1047,7 +1060,7 @@ marker {
   color: var(--sub);
   font-size: 11px;
 }
-.sample {
+.field-summary {
   font-family: var(--mono);
 }
 .overview .fields {

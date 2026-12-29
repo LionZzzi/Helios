@@ -1,12 +1,12 @@
 import { run } from './api'
-import { demoId, type Profile, type Catalog } from './types'
+import type { Profile, Catalog } from './types'
 import type { SQLNamespace } from '@codemirror/lang-sql'
 const cache = new Map<string, Promise<Catalog>>()
 export function forgetCatalog() {
   cache.clear()
 }
 export function catalog(p: Profile, db: string, schema?: string) {
-  const name = p.id === demoId ? 'main' : p.kind === 'mysql' ? db : schema || ''
+  const name = p.kind === 'mysql' ? db : schema || ''
   const key = JSON.stringify([p.id, db, name])
   let task = cache.get(key)
   if (!task) {

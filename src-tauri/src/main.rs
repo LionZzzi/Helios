@@ -5,8 +5,6 @@ mod connection_tests;
 mod db;
 mod edits;
 mod files;
-#[cfg(test)]
-mod postgres_demo_tests;
 mod secrets;
 mod tunnel;
 

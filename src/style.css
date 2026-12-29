@@ -111,11 +111,9 @@ button,
 .bar,
 .grid-foot,
 .picker,
-.side-bottom,
 .tree-row,
 footer,
 .dialog-head,
-.folder,
 .file,
 .toast,
 .success,
@@ -330,16 +328,6 @@ strong {
 .toolbar > .grow {
   align-self: stretch;
 }
-.toolbar .demo-mark {
-  background: color-mix(in srgb, var(--amber) 9%, transparent);
-  color: var(--amber);
-  font-weight: 500;
-  font-size: 12px;
-  height: 24px;
-}
-.toolbar .demo-mark svg {
-  width: 14px;
-}
 main,
 .workspace,
 .side,
@@ -549,18 +537,6 @@ aside,
   color: var(--muted);
   text-align: center;
 }
-.side-bottom {
-  height: 32px;
-  flex: none;
-  border-top: 1px solid var(--line);
-  padding: 0 7px 0 11px;
-  font-size: 11px;
-  color: var(--sub);
-}
-.side-bottom svg {
-  width: 13px;
-}
-.folder,
 .file {
   width: 100%;
   font-size: 14px;

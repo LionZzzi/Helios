@@ -95,7 +95,6 @@ export type Tab = {
   sql: string
   dirty: boolean
   busy: boolean
-  initialRun?: boolean
   transaction?: string
   file?: boolean
   resultVersion?: number
@@ -112,37 +111,3 @@ export type Snippet = {
   lastOpened?: number
 }
 export type Log = Snippet & { date?: string; time: string; ms: number; error: string }
-export const demoId = 'offline'
-export const demoName = 'helios_shop'
-export const examples = [
-  {
-    title: '近期订单',
-    sql: `-- 最近的已付款订单
-SELECT
-  o.id, c.name AS customer, c.city,
-  p.name AS product, o.quantity,
-  o.amount, o.status, o.created_at
-FROM orders AS o
-JOIN customers AS c ON c.id = o.customer_id
-JOIN products AS p ON p.id = o.product_id
-WHERE o.status = '已付款'
-ORDER BY o.created_at DESC
-LIMIT 50;`,
-  },
-  {
-    title: '按城市统计销售额',
-    sql: `SELECT c.city, COUNT(*) AS orders, ROUND(SUM(o.amount), 2) AS revenue
-FROM orders AS o
-JOIN customers AS c ON c.id = o.customer_id
-WHERE o.status = '已付款'
-GROUP BY c.city
-ORDER BY revenue DESC;`,
-  },
-  {
-    title: '库存预警',
-    sql: `SELECT id, name, category, stock
-FROM products
-WHERE stock < 50
-ORDER BY stock ASC;`,
-  },
-]

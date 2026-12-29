@@ -1,3 +1,4 @@
+import { openLineage, traceSql } from './lineage-input'
 import { expect, test, type Page } from '@playwright/test'
 import { analyze } from '../src/lineage/analyze'
 import { fieldGraph } from '../src/lineage/fields'
@@ -46,21 +47,14 @@ test('分支和汇合按字段搜索终点，跳过重复终点、循环和未�
   expect(destinations(unknown.graph, unknown.get('查询结果', 'id'), 'up', true)).toEqual([])
 })
 
-async function navigate(page: Page, sql?: string) {
+async function navigate(page: Page, sql = traceSql, connected = false) {
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   const editor = page.getByLabel('血缘 SQL')
   const row = (name: string) => button('字段 ' + name)
   const trail = page.getByRole('navigation', { name: '字段路径' })
   const details = page.getByLabel('血缘详情')
-  await page.goto('/')
-  await button('血缘分析').click()
+  await openLineage(page, sql, connected)
   await button('字段血缘').click()
-  if (sql) {
-    await editor.click()
-    await editor.press('Meta+a')
-    await page.keyboard.insertText(sql)
-    await button('静态分析').click()
-  }
   await page.getByRole('region', { name: '血缘画布' }).waitFor()
   return { button, row, trail, details, editor }
 }
@@ -232,8 +226,7 @@ test('长路径平滑定位保留缩放，系统减弱动态效果时立即完�
 
 test('补充通配符后可沿绿色字段线跳转，切回静态清空导航并禁用旧目标', async ({ page }) => {
   await page.setViewportSize({ width: 880, height: 560 })
-  const { button, row, details, trail } = await navigate(page, 'SELECT o.* FROM orders o')
-  await button('连接演示库').click()
+  const { button, row, details, trail } = await navigate(page, 'SELECT o.* FROM orders o', true)
   await button('补充元数据').click()
   await row('orders.amount').click()
   await button('下游 orders.amount').click()
@@ -249,8 +242,7 @@ test('补充通配符后可沿绿色字段线跳转，切回静态清空导航�
 })
 
 test('字段数量显示在连线两端，悬停和选中时名称与类型保持对齐', async ({ page }) => {
-  const { row, button } = await navigate(page)
-  await button('连接演示库').click()
+  const { row, button } = await navigate(page, traceSql, true)
   await button('补充元数据').click()
   await row('main.orders.amount').waitFor()
   const source = row('paid_orders.amount')
@@ -362,8 +354,8 @@ test('全局搜索支持字段备注、表备注和同名输出，取消搜索�
   const { button, row, details } = await navigate(
     page,
     'SELECT amount AS same, amount * 2 AS same FROM orders',
+    true,
   )
-  await button('连接演示库').click()
   await button('补充元数据').click()
   await row('orders.amount').click()
   await page.keyboard.press('Meta+f')

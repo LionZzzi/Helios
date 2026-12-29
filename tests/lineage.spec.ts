@@ -1,3 +1,4 @@
+import { openLineage, traceSql } from './lineage-input'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 
 test.afterEach(async ({ page }) => {
@@ -21,8 +22,7 @@ async function replaceSql(editor: Locator, sql: string) {
 }
 
 test('拖动血缘画布不会选中左侧 SQL，松开后画布保持焦点', async ({ page }) => {
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page)
   const { area, editor } = lineage(page)
   const canvas = area.getByLabel('血缘画布')
   const scene = canvas.locator('.scene')
@@ -41,8 +41,7 @@ test('拖动血缘画布不会选中左侧 SQL，松开后画布保持焦点', a
 
 test('血缘连线按箭头方向流动，关闭后保留箭头并记住选择', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' })
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page, traceSql, true)
   const { area, button } = lineage(page)
   const wires = area.locator('.wires')
   const arrows = wires.locator('path[marker-end]')
@@ -62,7 +61,6 @@ test('血缘连线按箭头方向流动，关闭后保留箭头并记住选择',
     })
   expect(end).toBeLessThan(start)
 
-  await button('连接演示库').click()
   await button('补充元数据').click()
   await expect(arrows).toHaveCount(4)
   await expect.poll(animations).toBe(4)
@@ -71,16 +69,14 @@ test('血缘连线按箭头方向流动，关闭后保留箭头并记住选择',
   await button('关闭连线动画').click()
   await expect.poll(animations).toBe(0)
   await expect(arrows).toHaveCount(4)
-  await page.reload()
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page)
   await button('开启连线动画').click()
   await expect.poll(animations).toBe(3)
 })
 
 test('系统偏好减少动态效果时默认静止，仍可手动开启动画', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' })
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page)
   const { area, button } = lineage(page)
   await expect(button('开启连线动画')).toBeVisible()
   const wires = area.locator('.wires')
@@ -94,8 +90,7 @@ test('系统偏好减少动态效果时默认静止，仍可手动开启动画',
 
 test('表级和字段级原地切换，对齐字段行并沿转换链高亮，保留动画开关', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'no-preference' })
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page)
   const { area, button, editor, details } = lineage(page)
   const canvas = area.getByLabel('血缘画布')
   const wires = canvas.locator('.wire')
@@ -145,11 +140,9 @@ test('表级和字段级原地切换，对齐字段行并沿转换链高亮，�
 
 test('字段视图随补充和重新分析同步更新，表级视图上游不生成虚假字段连线', async ({ page }) => {
   await page.setViewportSize({ width: 880, height: 560 })
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page, traceSql, true)
   const { area, button, editor, details } = lineage(page)
   await button('字段血缘').click()
-  await button('连接演示库').click()
   await button('补充元数据').click()
   await expect(button('字段 main.orders.amount')).toBeVisible()
   await expect(area.locator('.wire.database')).toHaveCount(0)
@@ -173,8 +166,7 @@ test('字段视图随补充和重新分析同步更新，表级视图上游不�
 })
 
 test('从长列表的字段详情跳转到画布外的来源时定位到对应行', async ({ page }) => {
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page, '')
   const { editor, button, details } = lineage(page)
   await button('字段血缘').click()
   const columns = Array.from({ length: 26 }, (_, i) => `col_${i} AS result_${i}`)
@@ -192,11 +184,14 @@ test('从长列表的字段详情跳转到画布外的来源时定位到对应�
   await expect(details.locator('tr.highlight')).toContainText('col_25')
 })
 
-test('无连接时展示示例血缘，重新分析可查看字段表达式，语法错误清除旧图', async ({ page }) => {
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+test('血缘编辑器默认留空，重新分析可查看字段表达式，语法错误清除旧图', async ({ page }) => {
+  await openLineage(page, '')
   const { area, button, editor, details } = lineage(page)
-  await expect(button('连接演示库')).toBeVisible()
+  await expect(editor.locator('.cm-placeholder')).toBeVisible()
+  await expect(button('静态分析')).toBeDisabled()
+  await expect(area.getByLabel('血缘画布')).toHaveCount(0)
+  await replaceSql(editor, traceSql)
+  await button('静态分析').click()
   for (const name of ['paid_orders', 'customers', 'sales', '查询结果'])
     await expect(button(name)).toBeVisible()
   await expect(button('sales')).toContainText('CTE')
@@ -220,15 +215,13 @@ test('无连接时展示示例血缘，重新分析可查看字段表达式，�
   await expect(button('查询结果')).toHaveCount(0)
 })
 
-test('连接演示库后按需补充视图上游，切换显示可恢复，修改 SQL 后清除补充', async ({ page }) => {
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+test('连接后按需补充视图上游，切换显示可恢复，修改 SQL 后清除补充', async ({ page }) => {
+  await openLineage(page, traceSql, true)
   const { area, button, editor, details } = lineage(page)
   const orders = button(/^(?:main\.)?orders$/)
   await expect(button('paid_orders')).toBeVisible()
-  await button('连接演示库').click()
-  await expect(area.getByLabel('补充连接')).toHaveValue('offline')
-  await expect(area.getByLabel('补充数据库')).toHaveValue('helios_shop')
+  await expect(area.getByLabel('补充连接')).toHaveValue('test-mysql')
+  await expect(area.getByLabel('补充数据库')).toHaveValue('main')
   await expect(button('补充元数据')).toBeEnabled()
   await expect(orders).toHaveCount(0)
   await button('补充元数据').click()
@@ -362,15 +355,13 @@ test('复用在线 PostgreSQL 连接，仅请求元数据，读取失败仍保�
 })
 
 test('通配符和多表未限定列单独展示补充来源，断开后仅保留 SQL 静态结果', async ({ page }) => {
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page, '', true)
   const { area, button, editor, details } = lineage(page)
   await replaceSql(editor, 'SELECT o.*, city, id FROM orders o JOIN customers c ON o.customer_id = c.id')
   await editor.press('Meta+Enter')
   await expect(details).toContainText('orders.*')
   await expect(details).toContainText('city · 来源待定')
   await expect(details).not.toContainText('created_at')
-  await button('连接演示库').click()
   await button('补充元数据').click()
   await expect(details).toContainText('created_at')
   await expect(details).toContainText('仅匹配 customers.city')
@@ -380,14 +371,14 @@ test('通配符和多表未限定列单独展示补充来源，断开后仅保�
   await button('显示补充').click()
   await expect(area.getByText('数据库补充 · 源字段')).toBeVisible()
   await moduleButton(page, '数据库连接').click()
-  await page.getByTitle('退出演示').click()
-  await page.locator('dialog .destructive').click()
+  await page.locator('.tree-row.root').click({ button: 'right' })
+  await page.getByText('断开连接', { exact: true }).click()
   await expect(page.locator('.tree .online')).toHaveCount(0)
   await moduleButton(page, '血缘分析').click()
   await expect(details).toContainText('city · 来源待定')
   await expect(details).not.toContainText('created_at')
   await expect(button('显示补充')).toHaveCount(0)
-  await expect(button('连接演示库')).toBeVisible()
+  await expect(button('管理连接')).toBeVisible()
 })
 
 test('切换目标库后迟到的 MySQL 元数据不能覆盖现有血缘图', async ({ page }) => {
@@ -461,8 +452,7 @@ test('切换目标库后迟到的 MySQL 元数据不能覆盖现有血缘图', a
 })
 
 test('补充后切换图谱标签，字段备注区分直接投影与计算，切回静态不残留', async ({ page }) => {
-  await page.goto('/')
-  await moduleButton(page, '血缘分析').click()
+  await openLineage(page, '', true)
   const { area, button, details, editor } = lineage(page)
   const labels = area.getByRole('group', { name: '图谱标签' })
   await replaceSql(
@@ -470,7 +460,6 @@ test('补充后切换图谱标签，字段备注区分直接投影与计算，�
     'SELECT customer_id AS buyer, SUM(amount) AS total FROM orders GROUP BY customer_id',
   )
   await button('静态分析').click()
-  await button('连接演示库').click()
   await expect(labels).toHaveCount(0)
   await button('补充元数据').click()
   await expect(button('名称+备注')).toHaveAttribute('aria-pressed', 'true')
@@ -517,4 +506,25 @@ test('补充后切换图谱标签，字段备注区分直接投影与计算，�
   await expect(alias).toHaveText('buyer')
   await expect(alias).not.toHaveAttribute('title', /客户编号/)
   await expect(details.getByRole('columnheader', { name: '字段备注' })).toHaveCount(0)
+})
+
+test('首次导入只分析所选文件，清空后图谱与 SQL 同步清除', async ({ page }) => {
+  await openLineage(page, '')
+  const { editor, button, area } = lineage(page)
+  const pick = page.waitForEvent('filechooser')
+  await button('导入 SQL').click()
+  await (
+    await pick
+  ).setFiles({
+    name: 'input.sql',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('SELECT id FROM input_table'),
+  })
+  await expect(editor).toHaveText('-- 文件 input.sql SELECT id FROM input_table', { useInnerText: true })
+  await expect(button('input_table')).toBeVisible()
+  await expect(area.locator('.card')).toHaveCount(2)
+  await button('清空 SQL').click()
+  await expect(editor.locator('.cm-placeholder')).toBeVisible()
+  await expect(button('静态分析')).toBeDisabled()
+  await expect(area.getByLabel('血缘画布')).toHaveCount(0)
 })

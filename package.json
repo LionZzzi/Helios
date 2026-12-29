@@ -26,14 +26,12 @@
     "node-sql-parser": "5.4.0",
     "simple-icons": "^16.41.0",
     "sql-formatter": "^15.10.1",
-    "sql.js": "^1.17.0",
     "vue": "^3.5.48"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^26.6.12",
-    "@types/sql.js": "^1.16.1",
     "@vitejs/plugin-vue": "^6.1.2",
     "prettier": "^3.10.3",
     "typescript": "^5.9.3",

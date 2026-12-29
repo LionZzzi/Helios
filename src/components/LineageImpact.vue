@@ -6,7 +6,6 @@ import type { Direction, FieldGraph, FieldRow } from '../lineage/fields'
 import { objectName, type DiagramNode, type DiagramEdge } from '../lineage/model'
 import { message, saveText } from '../api'
 import { notify, w } from '../work'
-import { examples, demoId } from '../types'
 import { findReferences, type LocalQuery, type Reference } from '../lineage/references'
 import type { Target } from '../lineage/enrich'
 import Modal from './Modal.vue'
@@ -88,7 +87,6 @@ function checkWorkspace() {
       .filter((t) => matches(t) && !t.error)
       .map((t) => ({ ...t, origin: '执行历史 ' + (t.date ?? '') + ' ' + t.time })),
   ]
-  if (target.id === demoId) queries.push(...examples.map((t) => ({ ...t, origin: '演示查询' })))
   scan(
     queries.map((q) => ({
       ...q,

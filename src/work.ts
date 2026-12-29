@@ -14,9 +14,6 @@ import {
 import { forgetCatalog } from './catalog'
 import { groupedPaths } from './connections'
 import {
-  demoId,
-  demoName,
-  examples,
   type Cell,
   type Profile,
   type Tab,
@@ -35,18 +32,6 @@ function stored<T>(key: string, fallback: T): T {
   }
 }
 export const uid = () => crypto.randomUUID()
-export const sample: Profile = {
-  id: demoId,
-  name: '离线演示',
-  kind: 'mysql',
-  host: '',
-  port: 0,
-  user: '',
-  database: demoName,
-  tls: false,
-  color: '#e49721',
-  remember: false,
-}
 type Confirmation = {
   title: string
   detail: string
@@ -130,14 +115,17 @@ for (const k of [
     { deep: true },
   )
 }
+// 旧版内置连接使用固定标识。只迁移该连接产生的记录，不按库名或 SQL 匹配。
+const retiredId = 'offline'
+const retired = !w.profiles.some((p) => p.id === retiredId)
 const sessionTabs = stored<{ tabs: Tab[]; current: string }>('workspace', { tabs: [], current: '' })
 if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
   w.tabs = sessionTabs.tabs
     .filter(
       (t) =>
         t &&
+        !(retired && t.id === retiredId) &&
         typeof t.sql === 'string' &&
-        t.id !== demoId &&
         (t.type === 'query' || (t.type === 'table' && t.table && w.profiles.some((p) => p.id === t.id))),
     )
     .map((t) => ({
@@ -167,20 +155,18 @@ function persistSession() {
     localStorage.removeItem('helios.workspace')
     return true
   }
-  const tabs = w.tabs
-    .filter((t) => t.id !== demoId)
-    .map(({ key, id, type, title, db, schema, sql, dirty, file, table }) => ({
-      key,
-      id,
-      type,
-      title,
-      db,
-      schema,
-      sql,
-      dirty,
-      file,
-      table,
-    }))
+  const tabs = w.tabs.map(({ key, id, type, title, db, schema, sql, dirty, file, table }) => ({
+    key,
+    id,
+    type,
+    title,
+    db,
+    schema,
+    sql,
+    dirty,
+    file,
+    table,
+  }))
   try {
     localStorage.setItem('helios.workspace', JSON.stringify({ tabs, current: w.current }))
     return true
@@ -219,6 +205,14 @@ watch(
   },
   { deep: true },
 )
+if (retired) {
+  if (w.recentIds.includes(retiredId)) w.recentIds = w.recentIds.filter((id) => id !== retiredId)
+  if (w.history.some((item) => item.id === retiredId))
+    w.history = w.history.filter((item) => item.id !== retiredId)
+  for (const item of w.library) {
+    if (item.id === retiredId) Object.assign(item, { id: '', db: '', schema: '' })
+  }
+}
 export const allGroups = computed(() =>
   groupedPaths([...w.groups, ...w.profiles.map((p) => p.group ?? '')]),
 )
@@ -251,7 +245,7 @@ export function ask(title: string, detail: string, accept: string, code?: string
   })
 }
 watch(() => [w.revision, ...w.online], forgetCatalog, { flush: 'sync' })
-export const profiles = computed(() => (w.online.has(demoId) ? [...w.profiles, sample] : w.profiles))
+export const profiles = computed(() => w.profiles)
 export const active = computed(() => w.tabs.find((t) => t.key === w.current))
 export const profileFor = (id: string) => profiles.value.find((p) => p.id === id)
 export async function inspectLineage(t: Tab, sql: string, object?: Table) {
@@ -277,7 +271,7 @@ export function choose(id: string, db?: string, schema?: string) {
   w.schema = profileFor(id)?.kind === 'postgres' ? (schema ?? '') : ''
   w.chosen = id
   w.db = db ?? defaultDatabase(profileFor(id))
-  if (id && id !== demoId && w.online.has(id) && w.recentIds[0] !== id) {
+  if (id && w.online.has(id) && w.recentIds[0] !== id) {
     w.recentIds = [id, ...w.recentIds.filter((key) => key !== id)].slice(0, 5)
   }
 }
@@ -297,7 +291,6 @@ export function newQuery(
   sql = '',
   id = w.chosen,
   db = w.db,
-  initialRun = false,
   schema = id === w.chosen && db === w.db ? w.schema : (profileFor(id)?.schema ?? ''),
   title?: string,
 ) {
@@ -308,7 +301,6 @@ export function newQuery(
   add({
     ...tab(id, db, title ?? '查询 ' + ++counter),
     sql,
-    initialRun: initialRun && w.online.has(id),
     schema: profileFor(id)?.kind === 'postgres' ? schema : '',
   })
 }
@@ -322,7 +314,7 @@ export function openTable(id: string, db: string, table: Table) {
 export function openSnippet(s: Snippet) {
   s.openCount = (s.openCount ?? 0) + 1
   s.lastOpened = Date.now()
-  newQuery(s.sql, s.id, s.db, false, s.schema ?? '', s.title + '.sql')
+  newQuery(s.sql, s.id, s.db, s.schema ?? '', s.title + '.sql')
 }
 export async function closeTab(t: Tab) {
   if (t.busy) return notify('操作进行中，请稍后关闭')
@@ -354,7 +346,6 @@ export async function reloadDbs(p: Profile) {
     .filter((db) => !p.visibleDatabases?.length || p.visibleDatabases.includes(db) || db === p.database)
 }
 export function setDefaultTarget(p: Profile, db: string, schema = '') {
-  if (p.id === demoId) return
   p.database = db
   p.schema = p.kind === 'postgres' ? schema : ''
   choose(p.id, db, p.schema)
@@ -375,13 +366,13 @@ export function defaultDatabase(p?: Profile) {
 }
 export async function start(p: Profile, password?: string | null) {
   if (w.busy.has(p.id)) return
-  if (p.id !== demoId && !p.remember && password === undefined) {
+  if (!p.remember && password === undefined) {
     w.connection = { profile: p, login: true }
     return
   }
   w.busy.add(p.id)
   try {
-    if (p.id !== demoId) w.servers[p.id] = await connect(p, password ?? null)
+    w.servers[p.id] = await connect(p, password ?? null)
     try {
       await reloadDbs(p)
     } catch (e) {
@@ -401,16 +392,10 @@ export async function start(p: Profile, password?: string | null) {
 export async function open(p: Profile) {
   if (w.online.has(p.id)) {
     choose(p.id)
-    if (p.id === demoId) openTable(demoId, demoName, { schema: 'main', name: 'orders' })
     return
   }
   try {
     await start(p)
-    if (p.id === demoId && w.online.has(demoId)) {
-      openTable(p.id, demoName, { schema: 'main', name: 'orders' })
-      newQuery(examples[0].sql, p.id, demoName, true)
-      w.panel = 'library'
-    }
   } catch (e) {
     notify(message(e), true)
   }
@@ -424,13 +409,13 @@ export async function quickQuery(p: Profile) {
     if (!w.online.has(p.id)) return
   }
   if (w.online.has(p.id)) {
-    newQuery('', p.id, defaultDatabase(p), false, p.schema ?? '')
+    newQuery('', p.id, defaultDatabase(p), p.schema ?? '')
   } else if (!p.remember) {
     w.connection = { profile: p, login: true, openQuery: true }
   } else {
     try {
       await start(p)
-      newQuery('', p.id, defaultDatabase(p), false, p.schema ?? '')
+      newQuery('', p.id, defaultDatabase(p), p.schema ?? '')
     } catch (e) {
       notify(message(e), true)
     }
@@ -442,13 +427,10 @@ export async function stop(id: string, keepQueries = false) {
     notify('请等待执行完成')
     return false
   }
-  if (related.some((t) => t.transaction || (t.dirty && (!keepQueries || t.table))) || id === demoId) {
-    const note =
-      id === demoId
-        ? '演示数据和未保存的修改会被重置。'
-        : keepQueries
-          ? '未提交的事务和表格变更将回滚，SQL 草稿保留。'
-          : '连接相关的标签页将关闭，未保存的修改将丢弃，未提交的事务将回滚。'
+  if (related.some((t) => t.transaction || (t.dirty && (!keepQueries || t.table)))) {
+    const note = keepQueries
+      ? '未提交的事务和表格变更将回滚，SQL 草稿保留。'
+      : '连接相关的标签页将关闭，未保存的修改将丢弃，未提交的事务将回滚。'
     if (!(await ask('确认断开连接？', note, '断开连接', undefined, true))) return false
   }
   try {
@@ -467,7 +449,6 @@ export async function stop(id: string, keepQueries = false) {
       choose(active.value?.id ?? '', active.value?.db, active.value?.schema ?? active.value?.table?.schema)
     w.online.delete(id)
     delete w.databases[id]
-    if (id === demoId && w.panel === 'library') w.panel = ''
     return true
   } catch (e) {
     notify(message(e), true)
@@ -540,7 +521,7 @@ export async function openScript() {
   try {
     const result = await openSql()
     if (result) {
-      newQuery(result.sql, w.chosen, w.db, false, w.schema, result.name)
+      newQuery(result.sql, w.chosen, w.db, w.schema, result.name)
       if (active.value) active.value.file = true
     }
   } catch (e) {
@@ -565,7 +546,7 @@ const checking = new Set<string>()
 const retries = new Map<string, number>()
 export async function recover(p: Profile, manual = true) {
   const id = p.id
-  if (id === demoId || w.busy.has(id)) return
+  if (w.busy.has(id)) return
   if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction))) {
     if (manual) notify('请先结束当前查询或事务', true)
     return
@@ -592,7 +573,7 @@ export async function recover(p: Profile, manual = true) {
 }
 async function probe(id: string) {
   const p = profileFor(id)
-  if (!p || id === demoId || checking.has(id) || w.busy.has(id) || !w.online.has(id)) return
+  if (!p || checking.has(id) || w.busy.has(id) || !w.online.has(id)) return
   if (w.tabs.some((t) => t.id === id && t.busy)) return
   checking.add(id)
   try {
@@ -617,7 +598,7 @@ if (desktop) {
   window.setInterval(() => {
     for (const id of w.online) {
       const p = profileFor(id)
-      if (!p?.idleDisconnect || id === demoId || w.busy.has(id) || w.confirm || w.connection) continue
+      if (!p?.idleDisconnect || w.busy.has(id) || w.confirm || w.connection) continue
       if (Date.now() - (lastActivity.get(id) ?? Date.now()) < p.idleDisconnect * 1000) continue
       if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction || (t.table && t.dirty)))) continue
       void stop(id, true).then((ok) => {

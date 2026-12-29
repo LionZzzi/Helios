@@ -274,8 +274,8 @@ function display(v: Cell | undefined) {
 function width(c: number, i: Column) {
   if (widths[c]) return widths[c]
   const len = (s: string) => s.replace(/[^\x00-\xff]/g, 'xx').length
-  const sample = grid.value?.rows.slice(0, 30).map((r) => len(r[c] ?? '')) ?? []
-  return Math.min(290, Math.max(94, len(i.name) * 8 + 50, Math.max(...sample) * 7.6 + 30))
+  const cellLengths = grid.value?.rows.slice(0, 30).map((r) => len(r[c] ?? '')) ?? []
+  return Math.min(290, Math.max(94, len(i.name) * 8 + 50, Math.max(...cellLengths) * 7.6 + 30))
 }
 function drag(e: PointerEvent, c: number, col: Column) {
   const start = width(c, col)

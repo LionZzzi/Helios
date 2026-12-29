@@ -1,3 +1,4 @@
+import { openWorkspace } from './grid-session'
 import { test, expect, type Page } from '@playwright/test'
 
 test.beforeEach(async ({ page }) => {
@@ -7,11 +8,6 @@ test.beforeEach(async ({ page }) => {
 test.afterEach(async ({ page }) => {
   expect((await page.pageErrors()).map((e) => e.message)).toEqual([])
 })
-async function demo(page: Page) {
-  await page.getByText('查看示例', { exact: true }).click()
-  await expect(page.locator('.results tbody tr')).toHaveCount(50)
-  await expect(page.locator('.tree-row').getByText('orders', { exact: true })).toBeVisible()
-}
 async function edit(page: Page, r: number, c: number, text: string) {
   const cell = page.locator('.grid-view:visible tbody tr').nth(r).locator('td').nth(c)
   await cell.dblclick()
@@ -48,7 +44,7 @@ test('新建、保存、重新打开和删除连接，密码不入本地配置',
   await expect(page.locator('.tree-row.root')).toHaveCount(0)
 })
 test('执行当前 SQL、选区、写入确认、历史和收藏', async ({ page }) => {
-  await demo(page)
+  await openWorkspace(page)
   await page.locator('.toolbar').getByText('新建查询').click()
   const editor = page.locator('.cm-content:visible')
   await editor.click()
@@ -59,10 +55,10 @@ test('执行当前 SQL、选区、写入确认、历史和收藏', async ({ page
   await page.keyboard.press('Meta+Enter')
   await expect(page.locator('.results:visible tbody')).toContainText('7')
   await page.keyboard.press('Meta+a')
-  await page.keyboard.insertText("UPDATE categories SET name = '服饰' WHERE id = 1;")
+  await page.keyboard.insertText("UPDATE codes SET name = '修改后' WHERE id = 1;")
   await page.keyboard.press('Meta+a')
   await page.keyboard.press('Meta+Enter')
-  await expect(page.locator('dialog .detail')).toContainText('helios_shop')
+  await expect(page.locator('dialog .detail')).toContainText('main')
   await page.getByText('取消', { exact: true }).click()
   await editor.click()
   await page.keyboard.press('Meta+Enter')
@@ -72,29 +68,29 @@ test('执行当前 SQL、选区、写入确认、历史和收藏', async ({ page
   await expect(page.locator('.hist')).toHaveCount(4)
   await editor.click()
   await page.keyboard.press('Meta+s')
-  await page.locator('dialog input').fill('分类变更')
+  await page.locator('dialog input').fill('名称变更')
   await page.getByRole('button', { name: '收藏', exact: true }).click()
-  await expect(page.locator('.saved')).toContainText('分类变更.sql')
-  await page.locator('.tree-row').getByText('categories', { exact: true }).click()
-  await expect(page.locator('.grid-view:visible tbody tr').first()).toContainText('服饰')
+  await expect(page.locator('.saved')).toContainText('名称变更.sql')
+  await page.locator('.tree-row').getByText('codes', { exact: true }).click()
+  await expect(page.locator('.grid-view:visible tbody tr').first()).toContainText('修改后')
   await page.reload()
-  await page.locator('.shortcuts').getByText('历史', { exact: true }).click()
+  await page.getByTitle('执行历史 (⌘⇧H)', { exact: true }).first().click()
   await expect(page.locator('.hist')).toHaveCount(4)
-  await expect(page.locator('.hist').first()).toContainText('UPDATE categories')
+  await expect(page.locator('.hist').first()).toContainText('UPDATE codes')
   await page.getByText('在本机保留历史').click()
   expect(await page.evaluate(() => localStorage.getItem('helios.history'))).toBeNull()
   await expect(page.locator('.hist')).toHaveCount(4)
-  await page.locator('.about').getByText('SQL 库').click()
-  await expect(page.locator('.saved')).toContainText('分类变更.sql')
+  await page.getByTitle('SQL 库 (⌘⇧L)', { exact: true }).click()
+  await expect(page.locator('.saved')).toContainText('名称变更.sql')
 })
-test('修改、回滚、预览、提交、新增、删除和演示重置', async ({ page }) => {
-  await demo(page)
-  await page.locator('.tree-row').getByText('categories', { exact: true }).click()
+test('修改、回滚、预览、提交、新增、删除和刷新', async ({ page }) => {
+  await openWorkspace(page)
+  await page.locator('.tree-row').getByText('codes', { exact: true }).click()
   await edit(page, 0, 2, '临时值')
   await page.locator('.grid-view:visible').getByText('回滚', { exact: true }).click()
   await page.locator('dialog .destructive').click()
   const rows = page.locator('.grid-view:visible tbody tr')
-  await expect(rows.first()).toContainText('数码')
+  await expect(rows.first()).toContainText('A')
   await edit(page, 0, 2, '正式修改')
   await page.locator('.commit:visible').click()
   await expect(page.locator('dialog')).toContainText('正式修改')
@@ -102,41 +98,38 @@ test('修改、回滚、预览、提交、新增、删除和演示重置', async
   await commit(page)
   await expect(rows.first()).toContainText('正式修改')
   await page.locator('.grid-view:visible').getByText('新增行').click()
-  await edit(page, 0, 2, '新分类')
+  await edit(page, 0, 2, '新值')
   await commit(page)
-  await expect(rows).toHaveCount(6)
-  await expect(rows.last()).toContainText('新分类')
+  await expect(rows).toHaveCount(3)
+  await expect(rows.last()).toContainText('新值')
   await rows.last().locator('td').last().click()
   await page.locator('.grid-view:visible').getByTitle('删除行').click()
   await commit(page)
-  await expect(rows).toHaveCount(5)
-  await page.getByTitle('退出演示').click()
-  await page.locator('dialog .destructive').click()
-  await demo(page)
-  await page.locator('.tree-row').getByText('categories', { exact: true }).click()
-  await expect(rows.first()).toContainText('数码')
+  await expect(rows).toHaveCount(2)
+  await page.locator('.grid-view:visible button[title="刷新"]').click()
+  await expect(rows.first()).toContainText('正式修改')
 })
 test('复制整行后粘贴到新增行，保留原记录并由数据库分配新主键', async ({ page }) => {
-  await demo(page)
-  await page.locator('.tree-row').getByText('products', { exact: true }).click()
+  await openWorkspace(page)
+  await page.locator('.tree-row').getByText('items', { exact: true }).click()
   const grid = page.locator('.grid-view:visible')
   const rows = grid.locator('tbody tr')
   const paste = grid.getByRole('button', { name: '粘贴整行' })
-  await rows.first().getByText('无线机械键盘').click()
+  await rows.first().getByText('item-1').click()
   await grid.getByRole('button', { name: '复制整行' }).click()
   await expect(paste).toBeDisabled()
   await grid.getByText('新增行').click()
   await paste.click()
-  await expect(rows.first().locator('td')).toHaveText(['+', 'DEFAULT', '无线机械键盘', '数码', '459', '19'])
-  await edit(page, 0, 2, '备用键盘')
+  await expect(rows.first().locator('td')).toHaveText(['+', 'DEFAULT', 'item-1', 'A', '2', '3'])
+  await edit(page, 0, 2, 'item-2')
   await expect(grid.locator('.commit')).toHaveText('提交 1')
   await commit(page)
-  await expect(rows).toHaveCount(17)
-  await expect(rows.first().locator('td')).toHaveText(['1', '1', '无线机械键盘', '数码', '459', '19'])
-  await expect(rows.last().locator('td')).toHaveText(['17', '17', '备用键盘', '数码', '459', '19'])
+  await expect(rows).toHaveCount(2)
+  await expect(rows.first().locator('td')).toHaveText(['1', '1', 'item-1', 'A', '2', '3'])
+  await expect(rows.last().locator('td')).toHaveText(['2', '2', 'item-2', 'A', '2', '3'])
 })
 test('从查询页切回表格，点行号复制后新增并直接 ⌘V，粘贴不会落入 SQL 编辑器', async ({ page }) => {
-  await demo(page)
+  await openWorkspace(page)
   const sql = await page.locator('.cm-content:visible').innerText()
   await page.locator('.tab').first().click()
   const grid = page.locator('.grid-view:visible')
@@ -145,12 +138,12 @@ test('从查询页切回表格，点行号复制后新增并直接 ⌘V，粘贴
   await page.keyboard.press('Meta+c')
   await grid.getByText('新增行').click()
   await page.keyboard.press('Meta+v')
-  await expect(rows.first().getByText('已发货')).toBeVisible()
+  await expect(rows.first().getByText('s0')).toBeVisible()
   await page.locator('.tab').last().click()
   await expect(page.locator('.cm-content:visible')).toHaveText(sql, { useInnerText: true })
 })
 test('点行号用 ⌘C 复制整行，新增后直接 ⌘V 粘贴，包括 NULL 和未提交的编辑', async ({ page }) => {
-  await demo(page)
+  await openWorkspace(page)
   await page.locator('.tab').first().click()
   const grid = page.locator('.grid-view:visible')
   const rows = grid.locator('tbody tr')
@@ -162,26 +155,26 @@ test('点行号用 ⌘C 复制整行，新增后直接 ⌘V 粘贴，包括 NULL
   await expect(rows.first().locator('td')).toHaveText([
     '+',
     'DEFAULT',
-    '13',
-    '11',
     '2',
-    '598',
+    '3',
+    '4',
+    '5',
     '待核对',
-    '2026-11-01 10:30:42',
+    'r2',
     'NULL',
   ])
   await expect(grid.locator('.commit')).toHaveText('提交 2')
   await grid.getByText('回滚').click()
   await page.locator('dialog .destructive').click()
-  await expect(rows.nth(1)).toContainText('已发货')
+  await expect(rows.nth(1)).toContainText('s0')
   await expect(grid.locator('.commit')).toBeDisabled()
 })
 test('整行也可复制为文本，编辑框内仍按普通文本粘贴，复制单元格后不再粘贴旧行', async ({ page }) => {
-  await demo(page)
-  await page.locator('.tree-row').getByText('products', { exact: true }).click()
+  await openWorkspace(page)
+  await page.locator('.tree-row').getByText('items', { exact: true }).click()
   const grid = page.locator('.grid-view:visible')
   const first = grid.locator('tbody tr').first()
-  await first.getByText('无线机械键盘').click()
+  await first.getByText('item-1').click()
   await page.keyboard.press('Meta+c')
   await first.locator('.row-index').click()
   await page.keyboard.press('Meta+c')
@@ -189,9 +182,9 @@ test('整行也可复制为文本，编辑框内仍按普通文本粘贴，复�
   await first.locator('td').nth(2).dblclick()
   const input = first.getByRole('textbox')
   await input.press('Meta+v')
-  await expect(input).toHaveValue('1\t无线机械键盘\t数码\t459\t19')
+  await expect(input).toHaveValue('1\titem-1\tA\t2\t3')
   await input.press('Escape')
-  await grid.getByText('无线机械键盘').click()
+  await grid.getByText('item-1').click()
   await page.keyboard.press('Meta+c')
   await first.locator('.row-index').click()
   await page.keyboard.press('Meta+v')
@@ -199,23 +192,23 @@ test('整行也可复制为文本，编辑框内仍按普通文本粘贴，复�
   await expect(first.locator('td')).toHaveText(['+', 'DEFAULT', 'DEFAULT', 'DEFAULT', 'DEFAULT', 'DEFAULT'])
 })
 test('切换表重新复制后，粘贴按钮和 ⌘V 都不会填入旧数据', async ({ page }) => {
-  await demo(page)
+  await openWorkspace(page)
   const grid = page.locator('.grid-view:visible')
   const first = grid.locator('tbody tr').first()
-  await page.locator('.tree-row').getByText('products', { exact: true }).click()
+  await page.locator('.tree-row').getByText('items', { exact: true }).click()
   await first.locator('.row-index').click()
   await page.keyboard.press('Meta+c')
   await page.locator('.tab').first().click()
   await first.locator('.row-index').click()
   await page.keyboard.press('Meta+c')
-  await page.locator('.tree-row').getByText('products', { exact: true }).click()
+  await page.locator('.tree-row').getByText('items', { exact: true }).click()
   await grid.getByText('新增行').click()
   await expect(grid.getByRole('button', { name: '粘贴整行' })).toBeDisabled()
   await page.keyboard.press('Meta+v')
   await expect(first.locator('td')).toHaveText(['+', 'DEFAULT', 'DEFAULT', 'DEFAULT', 'DEFAULT', 'DEFAULT'])
 })
 test('系统剪贴板不可用时保留原值，提示填写手动主键并由数据库重算生成列', async ({ page }) => {
-  await demo(page)
+  await openWorkspace(page)
   await page.locator('.cm-content:visible').click()
   await page.keyboard.press('Meta+a')
   await page.keyboard.insertText(`CREATE TABLE labels (
@@ -246,25 +239,25 @@ test('系统剪贴板不可用时保留原值，提示填写手动主键并由�
   await expect(cells.nth(4)).not.toHaveClass(/muted/)
 })
 test('表分页、排序、筛选、只读视图与主题', async ({ page }) => {
-  await demo(page)
+  await openWorkspace(page)
   await page.locator('.tab').first().click()
   const rows = page.locator('.grid-view:visible tbody tr')
   await expect(rows).toHaveCount(100)
   await page.getByTitle('下一页').click()
-  await expect(rows).toHaveCount(58)
+  await expect(rows).toHaveCount(1)
   await page.getByTitle('首页').click()
   await expect(rows).toHaveCount(100)
   await page.locator('.data:visible th').nth(1).click()
   await expect(page.locator('button[title="刷新"]:visible')).toBeEnabled()
   await page.locator('.data:visible th').nth(1).click()
-  await expect(rows.first()).toContainText('10158')
+  await expect(rows.first()).toContainText('101')
   await page.locator('.clause:visible').first().click()
   await page.getByLabel('筛选字段').selectOption('status')
-  await page.getByPlaceholder('筛选值').fill('待付款')
+  await page.getByPlaceholder('筛选值').fill('s1')
   await page.getByText('应用', { exact: true }).click()
-  await expect(rows).toHaveCount(22)
+  await expect(rows).toHaveCount(51)
   await page.locator('.tree-row').getByText('视图').click()
-  await page.getByText('paid_orders', { exact: true }).click()
+  await page.getByText('active_records', { exact: true }).click()
   await expect(page.locator('.grid-view:visible')).toContainText('仅可浏览')
   await expect(page.locator('.grid-view:visible .commit')).toHaveCount(0)
   await page.getByTitle('切换到深色').click()
@@ -275,8 +268,8 @@ test('表分页、排序、筛选、只读视图与主题', async ({ page }) => 
   await expect(page.locator('.sidebar')).toBeHidden()
 })
 test('同一批变更违反约束时完整回滚，保留待提交草稿', async ({ page }) => {
-  await demo(page)
-  await page.locator('.tree-row').getByText('categories', { exact: true }).click()
+  await openWorkspace(page)
+  await page.locator('.tree-row').getByText('codes', { exact: true }).click()
   await edit(page, 0, 2, '临时值')
   await edit(page, 1, 2, '临时值')
   await page.locator('.commit:visible').click()
@@ -287,14 +280,14 @@ test('同一批变更违反约束时完整回滚，保留待提交草稿', async
   await page.locator('.grid-view:visible').getByText('回滚').click()
   await page.locator('dialog .destructive').click()
   await page.locator('.grid-view:visible button[title="刷新"]').click()
-  await expect(page.locator('.grid-view:visible tbody tr').first()).toContainText('数码')
+  await expect(page.locator('.grid-view:visible tbody tr').first()).toContainText('A')
 })
 
 test('工作区只统计真实配置，导入前可选择，敏感字段不会保存', async ({ page }) => {
   const home = page.locator('.home')
   await expect(home.locator('.stat strong')).toHaveText(['0', '0', '0'])
   await home.getByText('导入连接').click()
-  const sample = {
+  const profileData = {
     db_type: 'postgres',
     name: '报表',
     host: '192.0.2.13',
@@ -306,18 +299,18 @@ test('工作区只统计真实配置，导入前可选择，敏感字段不会�
     save_password: true,
   }
   const connections = [
-    sample,
-    sample,
-    { ...sample, db_type: 'mysql', name: '订单', port: 3306 },
-    { ...sample, name: '内网', host: 'db.example', transport_layers: [{ type: 'ssh' }] },
-    { ...sample, db_type: 'redis' },
-    { ...sample, host: 'db.test', name: '忽略这个' },
+    profileData,
+    profileData,
+    { ...profileData, db_type: 'mysql', name: '订单', port: 3306 },
+    { ...profileData, name: '内网', host: 'db.example', transport_layers: [{ type: 'ssh' }] },
+    { ...profileData, db_type: 'redis' },
+    { ...profileData, host: 'db.test', name: '忽略这个' },
   ]
   const chooser = page.locator('dialog input[type=file]')
   await chooser.setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{}') })
   await expect(page.locator('dialog .failure')).toBeVisible()
   await chooser.setInputFiles({
-    name: 'sample.json',
+    name: 'profileData.json',
     mimeType: 'application/json',
     buffer: Buffer.from(JSON.stringify({ format: 'dbx-config', connections })),
   })
@@ -337,11 +330,9 @@ test('工作区只统计真实配置，导入前可选择，敏感字段不会�
   await expect(page.locator('dialog')).toContainText('连接到 报表')
   await page.getByText('取消', { exact: true }).click()
   await expect(page.locator('.tab')).toHaveCount(0)
-  await demo(page)
-  await page.locator('.tab .icon').last().click()
-  await page.locator('.tab .icon').last().click()
+  await page.reload()
   await expect(home.locator('.stat strong')).toHaveText(['2', '0', '2'])
-  await expect(home.getByText('返回演示')).toBeVisible()
+  await expect(home.locator('.quick .entry')).toHaveCount(2)
 })
 test('快速开始优先显示最近使用的五个连接，历史查询打开收藏但不执行', async ({ page }) => {
   await page.evaluate(() => {
@@ -385,4 +376,72 @@ test('快速开始优先显示最近使用的五个连接，历史查询打开�
   await page.setViewportSize({ width: 880, height: 560 })
   await page.getByTitle('切换到深色').click()
   expect(await page.locator('.home').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+})
+
+test('首次启动只显示用户工作区，未连接时查询不会返回数据', async ({ page }) => {
+  await expect(page.locator('.quick .entry,.tree-row.root,.saved-queries .entry,.tab')).toHaveCount(0)
+  await page.locator('.toolbar').getByTitle('SQL 库 (⌘⇧L)').click()
+  await expect(page.locator('.library .file')).toHaveCount(0)
+  await expect(page.locator('.library')).toContainText('在查询页按 ⌘S 收藏 SQL')
+  await page.locator('.toolbar').getByText('新建查询').click()
+  const editor = page.getByLabel('SQL 编辑器')
+  await expect(editor).toHaveText('')
+  await editor.click()
+  await page.keyboard.insertText('SELECT 1')
+  await page.keyboard.press('Meta+Enter')
+  await expect(page.getByRole('status')).toContainText('请先连接并选择目标数据库')
+  await expect(page.locator('.results')).toHaveCount(0)
+  await page.locator('.toolbar').getByTitle('执行历史 (⌘⇧H)').click()
+  await expect(page.locator('.hist')).toHaveCount(0)
+})
+
+test('旧连接退出后保留手动收藏，其他连接的历史和草稿不受影响', async ({ page }) => {
+  await page.addInitScript(() => {
+    const retired = {
+      key: 'old',
+      id: 'offline',
+      db: 'main',
+      schema: 'main',
+      title: '旧连接',
+      sql: 'SELECT 1',
+    }
+    const current = { ...retired, key: 'current', id: 'db-1', title: '工作记录' }
+    localStorage.setItem('helios.history', JSON.stringify([retired, current]))
+    localStorage.setItem('helios.recentIds', JSON.stringify([retired.id, current.id]))
+    localStorage.setItem(
+      'helios.library',
+      JSON.stringify([{ ...retired, title: '我的查询', sql: 'SELECT 2' }, current]),
+    )
+    localStorage.setItem(
+      'helios.workspace',
+      JSON.stringify({
+        current: retired.key,
+        tabs: [
+          { ...retired, type: 'query' },
+          { ...current, type: 'query', sql: 'SELECT 3', dirty: true },
+        ],
+      }),
+    )
+  })
+  await page.reload()
+  await expect(page.locator('.tab')).toHaveCount(1)
+  await expect(page.getByLabel('SQL 编辑器')).toHaveText('SELECT 3')
+  await page.getByTitle('执行历史 (⌘⇧H)').click()
+  await expect(page.locator('.hist')).toHaveCount(1)
+  await expect(page.locator('.hist')).toContainText('工作记录')
+  const stored = await page.evaluate(() =>
+    ['history', 'recentIds', 'library'].map((k) => JSON.parse(localStorage.getItem('helios.' + k)!)),
+  )
+  expect(stored[0]).toHaveLength(1)
+  expect(stored[0][0]).toMatchObject({ id: 'db-1', db: 'main', sql: 'SELECT 1' })
+  expect(stored[1]).toEqual(['db-1'])
+  expect(stored[2]).toMatchObject([
+    { id: '', db: '', schema: '', title: '我的查询', sql: 'SELECT 2' },
+    stored[0][0],
+  ])
+  await page.getByTitle('SQL 库 (⌘⇧L)', { exact: true }).click()
+  await page.locator('.saved').getByText('我的查询.sql').click()
+  await expect(page.locator('.cm-content:visible')).toHaveText('SELECT 2')
+  await expect(page.locator('.query:visible .picker').first()).toContainText('选择连接')
+  await expect(page.locator('.results')).toHaveCount(0)
 })

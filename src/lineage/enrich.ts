@@ -1,20 +1,16 @@
 import { parseBatch } from './batch'
 import { mapView } from './views'
 import { message, run } from '../api'
-import { demoId, type Kind, type Table } from '../types'
+import type { Kind, Table } from '../types'
 import type { DiagramEdge, DiagramNode, LineageMetadata, LineageResult } from './model'
 
 export type Target = { id: string; db: string; schema: string; kind: Kind }
 export type Supplement = { nodes: DiagramNode[]; edges: DiagramEdge[]; warnings: string[] }
 
 function resolve(node: DiagramNode, target: Target): Table | undefined {
-  const { id, db, kind, schema } = target
-  if (id === demoId) {
-    if ([node.schema, node.database].some((s) => s && s !== 'main' && s !== db)) return
-    return { name: node.name, schema: 'main' }
-  }
+  const { db, kind, schema } = target
   // The same two-part SQL name means schema.table in PostgreSQL and
-  // database.table in MySQL, even if the initial offline dialect differed.
+  // database.table in MySQL, even if the selected SQL dialect differed.
   const qualifier = node.schema || node.database
   if (node.database && node.schema && node.database !== db) return
   if (kind === 'mysql' && qualifier && qualifier !== db) return
@@ -75,7 +71,7 @@ export async function enrich(
   // index terminates cycles and protects the graph from duplicate nodes.
   for (const { table, refs } of objects.values()) {
     if (signal.aborted) break
-    if (target.kind === 'mysql' && target.id !== demoId && table.schema !== target.db) {
+    if (target.kind === 'mysql' && table.schema !== target.db) {
       for (const ref of refs) ref.issue = '上游位于其他数据库，未读取字段'
       continue
     }

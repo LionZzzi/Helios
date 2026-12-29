@@ -1,16 +1,10 @@
+import { openLineage, traceSql } from './lineage-input'
 import { expect, test, type Page } from '@playwright/test'
 
-async function workspace(page: Page, sql?: string) {
-  await page.goto('/')
+async function workspace(page: Page, sql = traceSql, connected = false) {
+  await openLineage(page, sql, connected)
   const button = (name: string) => page.getByRole('button', { name, exact: true })
-  await button('血缘分析').click()
   const editor = page.getByLabel('血缘 SQL')
-  if (sql) {
-    await editor.click()
-    await editor.press('Meta+a')
-    await page.keyboard.insertText(sql)
-    await button('静态分析').click()
-  }
   await button('字段血缘').click()
   const canvas = page.getByLabel('血缘画布')
   await canvas.waitFor()
@@ -20,13 +14,12 @@ async function workspace(page: Page, sql?: string) {
 test.afterEach(async ({ page }) => expect((await page.pageErrors()).map((e) => e.message)).toEqual([]))
 
 test('单链只显示一张图，点击 SQL 与字段双向定位，切换静态补充后保留选择', async ({ page }) => {
-  const { editor, button, details } = await workspace(page)
+  const { editor, button, details } = await workspace(page, traceSql, true)
   const target = button('字段 查询结果.revenue')
   await target.click()
   await page.mouse.move(10, 10)
   await expect(editor.locator('.lineage-mark')).toContainText('SUM(s.total) AS revenue')
   await expect(details.getByRole('region', { name: '字段流向图' })).toHaveCount(0)
-  await button('连接演示库').click()
   await button('补充元数据').click()
   await expect(button('仅看静态')).toBeVisible()
   await expect(target).toHaveAttribute('aria-pressed', 'true')
@@ -60,9 +53,16 @@ test('值来源与间接影响分开显示，支持筛选与导出', async ({ pa
   await button('导出 CSV').click()
   expect((await downloaded).suggestedFilename()).toBe('Helios-impact.csv')
 })
-test('演示库可选择按定义穿透，树上可单独反查可见消费者', async ({ page }) => {
-  const { button, canvas, details } = await workspace(page)
-  await button('连接演示库').click()
+test('视图可选择按定义穿透，树上可单独反查可见消费者', async ({ page }) => {
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      'helios.library',
+      JSON.stringify([
+        { title: '本地引用检查', sql: 'SELECT id FROM orders', id: 'test-mysql', db: 'main', key: 'check' },
+      ]),
+    ),
+  )
+  const { button, canvas, details } = await workspace(page, traceSql, true)
   await page.getByLabel('解析视图定义').check()
   await button('补充元数据').click()
   await expect(canvas.locator('.wire.database')).toHaveCount(8)
@@ -71,11 +71,12 @@ test('演示库可选择按定义穿透，树上可单独反查可见消费者',
   await button('数据库连接').click()
   await page.getByText('orders', { exact: true }).click({ button: 'right' })
   await button('查看依赖与影响').click()
+  await button('替换').click()
   await expect(details.getByRole('table', { name: '影响清单' })).toContainText('main.paid_orders')
   await expect(canvas.getByRole('button', { name: '查询结果' })).toHaveCount(0)
   await button('查本地引用').click()
-  await expect(details).toContainText('近期订单')
-  await details.getByRole('button', { name: '近期订单' }).click()
+  await expect(details).toContainText('本地引用检查')
+  await details.getByRole('button', { name: '本地引用检查' }).click()
   await expect(page.getByRole('dialog')).toContainText('FROM orders')
   await page.keyboard.press('Escape')
   await details.locator('input[type=file]').setInputFiles([
@@ -86,13 +87,16 @@ test('演示库可选择按定义穿透，树上可单独反查可见消费者',
   await expect(details).toContainText('sales.sql')
   await expect(details).not.toContainText('other.sql')
   await expect(details).toContainText('跳过 1 份')
+  await button('返回 SQL 编辑器').click()
+  await expect(page.getByLabel('血缘 SQL').locator('.cm-placeholder')).toBeVisible()
+  await expect(canvas).toHaveCount(0)
 })
 test('错误字段的核实状态在画布与诊断里一致', async ({ page }) => {
   const { button, canvas, details } = await workspace(
     page,
     'SELECT o.amunt AS revenue,o.amount AS actual FROM orders o',
+    true,
   )
-  await button('连接演示库').click()
   await button('补充元数据').click()
   await expect(button('字段 orders.amunt')).toContainText('目录未匹配')
   await expect(canvas.locator('.wire.uncertain')).toHaveCount(1)
@@ -117,8 +121,7 @@ test('大图分批展开，未展开分支可以通过搜索直接定位', async
   await expect(button('横向布局')).toBeVisible()
 })
 test('窄窗口保留所选路径和可操作的工具栏', async ({ page }) => {
-  const { button } = await workspace(page)
-  await button('连接演示库').click()
+  const { button } = await workspace(page, traceSql, true)
   await button('补充元数据').click()
   await button('字段 查询结果.revenue').click()
   await page.setViewportSize({ width: 880, height: 560 })
@@ -158,6 +161,10 @@ test('快照可导出和比较，运行事件导入不会自动连接数据库',
       }),
     ),
   })
+  await button('导入').click()
   await expect(button('jobs.report')).toBeVisible()
   await expect(button('bi.sales')).toBeVisible()
+  await button('返回 SQL 编辑器').click()
+  await expect(page.getByLabel('血缘 SQL').locator('.cm-placeholder')).toBeVisible()
+  await expect(page.getByLabel('血缘画布')).toHaveCount(0)
 })

@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { X, Search, FileText, FolderOpen, Trash2, Clock3, Copy, ChevronRight } from '@lucide/vue'
+import { X, Search, FileText, Trash2, Clock3, Copy } from '@lucide/vue'
 import { w, ask, copy, newQuery, profileFor, openSnippet } from '../work'
-import { examples, demoId, demoName } from '../types'
 const filter = ref('')
 const date = ref('')
 const target = ref('')
@@ -11,10 +10,10 @@ const logs = computed(() =>
     (h) => (!date.value || date.value === h.date) && (!target.value || target.value === h.id) && match(h),
   ),
 )
-const collapsed = ref(false)
 const history = computed(() => w.panel === 'history')
 const match = (s: { title: string; sql: string }) =>
   (s.title + s.sql).toLowerCase().includes(filter.value.trim().toLowerCase())
+const saved = computed(() => w.library.filter(match))
 async function remove(key: string) {
   if (await ask('删除收藏？', '此操作只会移除 SQL 库中的这条收藏。', '删除', undefined, true))
     w.library = w.library.filter((s) => s.key !== key)
@@ -60,7 +59,7 @@ async function remove(key: string) {
           v-for="h in logs"
           :key="h.key"
           :title="h.error || h.sql"
-          @click="newQuery(h.sql, h.id, h.db, false, h.schema ?? '')"
+          @click="newQuery(h.sql, h.id, h.db, h.schema ?? '')"
         >
           <div class="line">
             <Clock3 />
@@ -75,41 +74,15 @@ async function remove(key: string) {
         <p v-if="!logs.length" class="tree-empty">暂无匹配的执行记录</p>
       </template>
       <template v-else>
-        <template v-if="w.online.has(demoId)">
-          <button class="folder" @click="collapsed = !collapsed">
-            <ChevronRight class="chev" :class="{ rotated: !collapsed }" />
-            <FolderOpen class="amber" />
-            示例查询
-            <small>({{ examples.length }})</small>
-          </button>
-          <template v-if="!collapsed">
-            <button
-              v-for="s in examples.filter(match)"
-              :key="s.title"
-              class="file"
-              :title="s.sql"
-              @click="newQuery(s.sql, demoId, demoName)"
-            >
-              <FileText class="blue" />
-              {{ s.title }}.sql
-            </button>
-          </template>
-        </template>
         <div class="section">我的收藏</div>
-        <div
-          v-for="s in w.library.filter(match)"
-          :key="s.key"
-          class="file saved"
-          :title="s.sql"
-          @click="openSnippet(s)"
-        >
+        <div v-for="s in saved" :key="s.key" class="file saved" :title="s.sql" @click="openSnippet(s)">
           <FileText class="blue" />
           <span class="name">{{ s.title }}.sql</span>
           <span class="grow" />
           <small class="name">{{ profileFor(s.id)?.name }}</small>
           <button class="icon" title="删除收藏" @click.stop="remove(s.key)"><Trash2 /></button>
         </div>
-        <div class="tree-empty" v-if="!w.library.filter(match).length">
+        <div class="tree-empty" v-if="!saved.length">
           {{ filter ? '没有匹配的收藏' : '在查询页按 ⌘S 收藏 SQL' }}
         </div>
       </template>

@@ -1,3 +1,4 @@
+import { openWorkspace } from './grid-session'
 import { test, expect, type Page } from '@playwright/test'
 
 async function desktop(page: Page) {
@@ -177,27 +178,25 @@ test('URL 填表、SSH 和证书、分组、复制、保护、超时均可保存
 test('DBX 直连导入保留安全范围和 PG 模式，前端阻止写入', async ({ page }) => {
   await desktop(page)
   await page.locator('.home').getByText('导入连接').click()
-  await page
-    .locator('dialog input[type=file]')
-    .setInputFiles({
-      name: 'dbx.json',
-      mimeType: 'application/json',
-      buffer: Buffer.from(
-        JSON.stringify({
-          connections: [
-            {
-              host: 'db.test',
-              username: 'u',
-              db_type: 'postgres',
-              database: 'analytics',
-              default_schema: 'sales',
-              read_only: true,
-              production_databases: ['analytics'],
-            },
-          ],
-        }),
-      ),
-    })
+  await page.locator('dialog input[type=file]').setInputFiles({
+    name: 'dbx.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(
+      JSON.stringify({
+        connections: [
+          {
+            host: 'db.test',
+            username: 'u',
+            db_type: 'postgres',
+            database: 'analytics',
+            default_schema: 'sales',
+            read_only: true,
+            production_databases: ['analytics'],
+          },
+        ],
+      }),
+    ),
+  })
   await page.getByText('导入所选 (1)').click()
   await page.locator('.quick .entry').click()
   await page.locator('dialog .primary').click()
@@ -232,10 +231,8 @@ test('元数据补全与别名、停止执行、掉线恢复，写入不会重�
   expect((await calls(page)).filter((v) => v.startsWith('query:'))).toHaveLength(2)
   await expect(page.locator('.cm-content')).toContainText('lost')
 })
-test('演示库多结果、执行计划、手动事务回滚及提交、表 DDL', async ({ page }) => {
-  await page.goto('/')
-  await page.getByText('查看示例', { exact: true }).click()
-  await page.locator('.results').waitFor()
+test('多结果、执行计划、手动事务回滚及提交、表 DDL', async ({ page }) => {
+  await openWorkspace(page)
   await typeSQL(page, 'SELECT 11; SELECT 22;')
   await page.getByTitle('执行全部 SQL').click()
   await page.getByText('确认执行', { exact: true }).click()
@@ -244,28 +241,26 @@ test('演示库多结果、执行计划、手动事务回滚及提交、表 DDL'
   await expect(page.locator('.results')).toContainText('22')
   await page.getByTitle('执行摘要').click()
   await expect(page.locator('.summary tbody tr')).toHaveCount(2)
-  await typeSQL(page, 'SELECT * FROM categories')
+  await typeSQL(page, 'SELECT * FROM codes')
   await page.getByTitle('查看执行计划').click()
   await expect(page.locator('.plan')).toContainText(/SCAN/i)
   for (const action of ['回滚', '提交']) {
     await page.getByTitle('开启手动事务').click()
     await expect(page.getByTitle('提交事务')).toBeEnabled()
-    await typeSQL(page, "UPDATE categories SET name='手动事务' WHERE id=1")
+    await typeSQL(page, "UPDATE codes SET name='手动事务' WHERE id=1")
     await page.keyboard.press('Meta+Enter')
     await page.getByText('确认执行', { exact: true }).click()
     await expect(page.locator('.grid-view:visible')).toContainText('1 行受影响')
     await page.getByTitle(action + '事务').click()
     await page.locator('dialog .destructive').click()
     await expect(page.getByTitle('开启手动事务')).toBeEnabled()
-    await typeSQL(page, 'SELECT name FROM categories WHERE id=1')
+    await typeSQL(page, 'SELECT name FROM codes WHERE id=1')
     await page.keyboard.press('Meta+Enter')
-    await expect(page.locator('.results:visible tbody')).toContainText(
-      action === '回滚' ? '数码' : '手动事务',
-    )
+    await expect(page.locator('.results:visible tbody')).toContainText(action === '回滚' ? 'A' : '手动事务')
   }
-  await page.locator('.tree').getByText('categories', { exact: true }).click({ button: 'right' })
+  await page.locator('.tree').getByText('codes', { exact: true }).click({ button: 'right' })
   await page.getByText('查看 DDL', { exact: true }).click()
-  await expect(page.locator('dialog pre')).toContainText('CREATE TABLE categories')
+  await expect(page.locator('dialog pre')).toContainText('CREATE TABLE codes')
 })
 test('打开 SQL 文件不自动执行，另存和执行全部', async ({ page }) => {
   await desktop(page)
@@ -326,7 +321,10 @@ test('拖动跨组并持久化，导出当前数据和查看单元格详情', as
   await expect(page.locator('.tree-row.group')).toContainText('1')
   await page.reload()
   await expect(page.locator('.tree-row.group')).toContainText('1')
-  await page.getByText('查看示例', { exact: true }).click()
+  await page.locator('.quick .entry').click()
+  await page.locator('dialog .primary').click()
+  await typeSQL(page, 'SELECT 1')
+  await page.keyboard.press('Meta+Enter')
   await page.locator('.results:visible tbody td').nth(1).click({ button: 'right' })
   await page.getByText('单元格详情', { exact: true }).click()
   await expect(page.locator('dialog pre')).not.toBeEmpty()

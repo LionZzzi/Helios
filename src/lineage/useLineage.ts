@@ -1,27 +1,13 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { message } from '../api'
-import { demoId } from '../types'
-import { profiles, sample, start, w } from '../work'
+import { profiles, w } from '../work'
 import { enrich, type Supplement } from './enrich'
 import type { DiagramEdge, DiagramNode, LineageDialect, LineageResult } from './model'
-
-export const sampleSql = `WITH sales AS (
-  SELECT customer_id,
-         SUM(amount) AS total
-  FROM paid_orders
-  GROUP BY customer_id
-)
-SELECT c.city,
-       SUM(s.total) AS revenue
-FROM sales AS s
-JOIN customers AS c
-  ON c.id = s.customer_id
-GROUP BY c.city;`
 
 export function useLineage() {
   const objectMode = ref(false)
   const definitions = ref(false)
-  const sql = ref(sampleSql)
+  const sql = ref('')
   const dialect = ref<LineageDialect>('mysql')
   const result = shallowRef<LineageResult>()
   const supplement = shallowRef<Supplement>()
@@ -115,6 +101,7 @@ export function useLineage() {
 
   function setConnection(id: string, preferredDb = '', preferredSchema = '') {
     connection.value = id
+    if (profile.value && !sql.value.trim() && !result.value) dialect.value = profile.value.kind
     database.value =
       [preferredDb, profile.value?.database, databases.value[0]].find(
         (db) => db && databases.value.includes(db),
@@ -158,16 +145,11 @@ export function useLineage() {
     },
     { immediate: true },
   )
-  if (!objectMode.value && !parsing.value && !error.value) analyze()
 
-  async function enableDemo() {
-    catalogError.value = ''
-    try {
-      if (!w.online.has(demoId)) await start(sample)
-      if (w.online.has(demoId)) setConnection(demoId)
-    } catch (e) {
-      catalogError.value = message(e)
-    }
+  function clearInput() {
+    invalidate()
+    sql.value = ''
+    w.lineageDirty = false
   }
   async function supplementFromDatabase() {
     const active = profile.value
@@ -226,7 +208,7 @@ export function useLineage() {
     physical,
     matched,
     analyze,
-    enableDemo,
+    clearInput,
     supplementFromDatabase,
     resetCatalog,
   }
