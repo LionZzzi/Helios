@@ -328,6 +328,10 @@ strong {
 .traffic {
   width: 64px;
 }
+/* Zoom keeps the macOS window buttons visible. Their right edge is at 74px. */
+.traffic.maximized {
+  width: 60px;
+}
 .toolbar > .grow {
   align-self: stretch;
 }

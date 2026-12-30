@@ -60,6 +60,66 @@ test('顶栏与模块栏之间没有分割线，连接面板和工作区等距�
   expect(handle.width).toBe(gap)
 })
 
+test('血缘 SQL 和连接栏的收起按钮相对面板右上角对齐', async ({ page }) => {
+  const { nav, connections } = layout(page)
+  async function placement(panel: Locator, title: string) {
+    const side = await box(panel)
+    const button = panel.getByTitle(title)
+    const { x, y, width, height } = await box(button)
+    const icon = button.locator('svg')
+    await expect(icon).toHaveClass(/lucide-chevrons-left/)
+    const { width: iconWidth, height: iconHeight } = await box(icon)
+    return { top: y - side.y, right: side.x + side.width - x - width, width, height, iconWidth, iconHeight }
+  }
+  const expected = await placement(connections, '收起连接栏')
+  await nav.getByRole('button', { name: '血缘分析' }).click()
+  const input = page.locator('#lineage-input')
+  expect(await placement(input, '收起 SQL 面板')).toEqual(expected)
+  await drag(input, -100)
+  await input.getByTitle('收起 SQL 面板').click()
+  await page.getByTitle('展开 SQL 面板').click()
+  expect(await placement(input, '收起 SQL 面板')).toEqual(expected)
+})
+
+test('桌面顶栏全屏时靠左，退出全屏后为窗口按钮留出空间', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel' })
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: 'main' } },
+        transformCallback: (callback: unknown) => callback,
+        invoke: async (command: string, args: { event: string; handler: (e: unknown) => void }) => {
+          if (command === 'plugin:window|is_fullscreen') return innerWidth === 1600
+          if (command === 'plugin:window|is_maximized') return innerWidth === 1500
+          if (command === 'plugin:event|listen' && args.event === 'tauri://resize')
+            window.addEventListener('resize', () =>
+              args.handler({ payload: { width: innerWidth, height: innerHeight } }),
+            )
+        },
+      },
+    })
+  })
+  await page.reload()
+  const toolbar = page.getByRole('banner')
+  const create = toolbar.getByRole('button', { name: '新建连接' })
+  const left = (item: Locator) => item.evaluate((el) => el.getBoundingClientRect().left)
+  const normal = await left(create)
+  const { nav } = layout(page)
+  const edge = await left(nav)
+  await page.setViewportSize({ width: 1500, height: 900 })
+  await expect.poll(() => left(create)).toBeLessThan(normal)
+  expect(await left(create)).toBeGreaterThanOrEqual(74)
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await expect.poll(() => left(create)).toBe(edge)
+  await page.reload()
+  await expect.poll(() => left(create)).toBe(edge)
+  await nav.getByRole('button', { name: '血缘分析' }).click()
+  expect(await left(toolbar.getByText('血缘分析'))).toBe(edge)
+  await page.setViewportSize({ width: 1312, height: 784 })
+  await expect.poll(() => left(toolbar.getByText('血缘分析'))).toBe(normal)
+})
+
 test('主模块纵向排列，规划中的模块禁用，紧凑模式刷新后仍保留', async ({ page }) => {
   const { nav, connections, workspace } = layout(page)
   await expectGaps(nav, connections, workspace)

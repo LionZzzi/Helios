@@ -52,6 +52,19 @@ import type { Tab } from './types'
 const strip = ref<HTMLDivElement>()
 const inDatabase = computed(() => w.module === 'database')
 const tabList = ref(false)
+const appWindow = desktop ? getCurrentWindow() : undefined
+const macOS = navigator.platform.startsWith('Mac')
+const windowMode = ref<'normal' | 'maximized' | 'fullscreen'>('normal')
+
+async function syncWindowMode() {
+  if (!appWindow) return
+  const [fullscreen, maximized] = await Promise.all([
+    appWindow.isFullscreen(),
+    appWindow.isMaximized(),
+  ]).catch(() => [false, false])
+  windowMode.value = fullscreen ? 'fullscreen' : maximized ? 'maximized' : 'normal'
+}
+
 function toggle(name: 'library' | 'history') {
   w.panel = w.panel === name ? '' : name
 }
@@ -99,14 +112,12 @@ watch(
 watch(
   () => w.dark,
   (dark) => {
-    if (desktop)
-      void getCurrentWindow()
-        .setTheme(dark ? 'dark' : 'light')
-        .catch(() => {})
+    void appWindow?.setTheme(dark ? 'dark' : 'light').catch(() => {})
   },
   { immediate: true },
 )
-let unlisten: (() => void) | undefined
+let unlistenClose: (() => void) | undefined
+let unlistenResize: (() => void) | undefined
 async function guard(e: CloseRequestedEvent) {
   const stored = flushDrafts()
   if (
@@ -125,24 +136,35 @@ async function guard(e: CloseRequestedEvent) {
       true,
     )
   ) {
-    await getCurrentWindow().destroy()
+    await appWindow?.destroy()
   }
 }
 onMounted(async () => {
   window.addEventListener('keydown', key)
   window.addEventListener('click', closeList)
-  if (desktop) unlisten = await getCurrentWindow().onCloseRequested(guard)
+  if (!appWindow) return
+  unlistenClose = await appWindow.onCloseRequested(guard)
+  if (macOS) {
+    unlistenResize = await appWindow.onResized(syncWindowMode)
+    await syncWindowMode()
+  }
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', key)
   window.removeEventListener('click', closeList)
-  unlisten?.()
+  unlistenClose?.()
+  unlistenResize?.()
 })
 </script>
 <template>
   <header class="toolbar bar" data-tauri-drag-region>
-    <span v-if="desktop" class="traffic" data-tauri-drag-region />
-    <img v-else class="appicon" src="../app-icon.png" alt="Helios" />
+    <img v-if="!desktop" class="appicon" src="../app-icon.png" alt="Helios" />
+    <span
+      v-else-if="macOS && windowMode !== 'fullscreen'"
+      class="traffic"
+      :class="{ maximized: windowMode === 'maximized' }"
+      data-tauri-drag-region
+    />
     <template v-if="inDatabase">
       <button class="create-action" title="新建连接 (⌘N)" @click="w.connection = {}">
         <DatabaseZap />

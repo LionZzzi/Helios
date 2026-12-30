@@ -23,8 +23,8 @@ import {
   ShieldCheck,
   Layers,
   RefreshCw,
-  PanelLeftClose,
-  PanelLeftOpen,
+  ChevronsLeft,
+  ChevronsRight,
   PanelRightOpen,
   Info,
   Unplug,
@@ -345,7 +345,7 @@ function manageConnections() {
       v-model="editorWidth"
     >
       <aside aria-label="分析设置">
-        <div class="bar input-head">
+        <div class="bar side-head input-head">
           <FileCode2 class="blue" />
           <strong>
             {{ runtime ? '运行事件' : objectMode ? '对象依赖' : '输入 SQL' }}
@@ -358,7 +358,7 @@ function manageConnections() {
             </select>
             <ChevronDown />
           </div>
-          <button class="icon" title="收起 SQL 面板" @click="editorOpen = false"><PanelLeftClose /></button>
+          <button class="icon" title="收起 SQL 面板" @click="editorOpen = false"><ChevronsLeft /></button>
         </div>
         <div v-if="runtime" class="object-mode">
           <strong>OpenLineage · {{ nodes.filter((n) => n.kind === 'job').length }} 次运行</strong>
@@ -534,7 +534,7 @@ function manageConnections() {
     <div class="workspace lineage-output" :inert="drawerOpen">
       <div class="bar graph-head" :class="{ enhanced: showSupplement }">
         <button v-if="!editorOpen && !focus" class="icon" title="展开 SQL 面板" @click="editorOpen = true">
-          <PanelLeftOpen />
+          <ChevronsRight />
         </button>
         <div class="segments modes" role="group" aria-label="血缘层级">
           <button :class="{ on: !fieldMode }" :aria-pressed="!fieldMode" @click="fieldMode = false">
@@ -808,10 +808,12 @@ function manageConnections() {
   --side-min: 272px;
   --side-max: 42vw;
 }
-.input-head,
+.input-head {
+  gap: 8px;
+}
 .graph-head {
   height: 43px;
-  padding-inline: 13px 8px;
+  padding-inline: 13px 14px;
   gap: 8px;
 }
 strong {
@@ -1058,9 +1060,6 @@ kbd {
   .graph-head:has(.open-details) .labels {
     display: none;
   }
-}
-.graph-head {
-  padding-right: 14px;
 }
 .counts {
   overflow: hidden;
