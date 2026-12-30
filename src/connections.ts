@@ -92,18 +92,33 @@ export function quoted(kind: Kind | undefined, name: string) {
   const mark = kind === 'mysql' ? '`' : '"'
   return mark + name.replaceAll(mark, mark + mark) + mark
 }
-export function groupPath(path = '') {
+function groupSegments(path: string) {
   return path
     .split('/')
     .map((s) => s.trim())
     .filter(Boolean)
-    .join('/')
+}
+export function groupPath(path = '') {
+  return groupSegments(path).join('/')
 }
 export function groupedPaths(groups: string[]) {
-  const paths = new Set<string>()
+  type Branch = Map<string, Branch>
+  const root: Branch = new Map()
   for (const group of groups) {
-    const segments = groupPath(group).split('/').filter(Boolean)
-    segments.forEach((_, i) => paths.add(segments.slice(0, i + 1).join('/')))
+    let branch = root
+    for (const name of groupSegments(group)) {
+      if (!branch.has(name)) branch.set(name, new Map())
+      branch = branch.get(name)!
+    }
   }
-  return Array.from(paths)
+  const paths: string[] = []
+  function append(branch: Branch, prefix: string) {
+    for (const [name, children] of branch) {
+      const path = prefix + name
+      paths.push(path)
+      append(children, path + '/')
+    }
+  }
+  append(root, '')
+  return paths
 }

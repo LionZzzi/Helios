@@ -12,6 +12,7 @@
   "app": {
     "windows": [{
       "title": "Helios", "width": 1360, "height": 850, "minWidth": 880, "minHeight": 560, "center": true,
+      "dragDropEnabled": false,
       "titleBarStyle":"Overlay", "hiddenTitle":true, "trafficLightPosition":{"x":14,"y":24}
     }],
     "security": { "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'" }

@@ -138,13 +138,14 @@ const term = ref('')
 const { allDatabases, results, fetchPage, searchNodes } = useTreeSearch(term, roots)
 const closed = ref(new Set<string>())
 const menu = ref<{ p: Profile; x: number; y: number; n?: Node }>()
-const groupsDialog = ref(false),
-  manage = ref(''),
+const draftGroup = ref<{ path: string; name: string }>()
+const manage = ref(''),
   groupName = ref(''),
   onlyOnline = ref(false)
-const ddl = ref(''),
-  dragged = ref(''),
-  over = ref('')
+const ddl = ref('')
+type DragItem = Profile | string // A connection or the full path of a group.
+const dragged = ref<DragItem>()
+const over = ref<DragItem>()
 const moving = ref<Profile>(),
   destination = ref('')
 const tree = ref<HTMLElement>()
@@ -349,8 +350,21 @@ function selected(p: Profile, n: Node) {
     isRelation(n)
   )
 }
+function parentGroup(path: string) {
+  return path.split('/').slice(0, -1).join('/')
+}
+function childGroup(parent: string, name: string) {
+  return parent ? parent + '/' + name : name
+}
+function withinGroup(path: string, group: string) {
+  return path === group || path.startsWith(group + '/')
+}
 const sections = computed(() => {
   const paths = ['', ...allGroups.value]
+  if (draftGroup.value) {
+    const parent = parentGroup(draftGroup.value.path)
+    paths.splice(parent ? paths.indexOf(parent) + 1 : paths.length, 0, draftGroup.value.path)
+  }
   return paths
     .map((path) => ({
       path,
@@ -363,56 +377,148 @@ const sections = computed(() => {
       (g) =>
         !g.path ||
         (!term.value && !onlyOnline.value) ||
-        items.value.some(({ p }) => p.group === g.path || p.group?.startsWith(g.path + '/')),
+        items.value.some(({ p }) => p.group && withinGroup(p.group, g.path)),
     )
 })
 function toggle(path: string) {
   if (w.folded.includes(path)) w.folded = w.folded.filter((s) => s !== path)
   else w.folded.push(path)
 }
-function editGroup(path = '') {
-  groupName.value = manage.value = path
-  groupsDialog.value = true
+function clearFilters() {
+  term.value = ''
+  onlyOnline.value = false
 }
-function applyGroup() {
-  const before = manage.value,
-    after = groupPath(groupName.value)
-  if (!after) return
-  const replace = (v: string) =>
-    before && (v === before || v.startsWith(before + '/')) ? after + v.slice(before.length) : v
-  w.groups = [...new Set([...w.groups.map(replace), after])]
+function unfoldGroup(path: string) {
+  w.folded = w.folded.filter((g) => !withinGroup(path, g))
+}
+async function waitForFolds() {
+  const folds = tree.value?.querySelectorAll('.fold-enter-active, .fold-leave-active')
+  if (!folds?.length) return
+  // Vue applies the transition target on the second frame. Siblings opening
+  // above the target row can still move it out of view until the tree settles.
+  await new Promise(requestAnimationFrame)
+  await new Promise(requestAnimationFrame)
+  await Promise.allSettled([...folds].flatMap((el) => el.getAnimations().map((a) => a.finished)))
+}
+async function createGroup(parent = '') {
+  clearFilters()
+  if (parent) unfoldGroup(parent)
+  const groups = new Set(allGroups.value)
+  let name = '新建分组'
+  for (let i = 2; groups.has(childGroup(parent, name)); i++) name = '新建分组 ' + i
+  draftGroup.value = { path: childGroup(parent, name), name }
+  await nextTick()
+  const input = tree.value?.querySelector<HTMLInputElement>('.creating input')
+  input?.focus()
+  input?.select()
+  await waitForFolds()
+  if (input?.isConnected) input.scrollIntoView({ block: 'center' })
+}
+function groupKey(event: KeyboardEvent) {
+  if (event.key !== 'Enter' && event.key !== 'Escape') return
+  event.stopPropagation()
+  // WebKit can end composition before dispatching the Enter used to select a candidate.
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  if (event.key === 'Escape') draftGroup.value = undefined
+  else (event.currentTarget as HTMLInputElement).blur()
+}
+async function saveNewGroup() {
+  const draft = draftGroup.value
+  draftGroup.value = undefined
+  if (!draft) return
+  const name = groupPath(draft.name)
+  if (!name) return
+  const path = childGroup(parentGroup(draft.path), name)
+  if (!allGroups.value.includes(path)) w.groups.push(path)
+  unfoldGroup(path)
+  await scrollToGroup(path)
+}
+async function scrollToGroup(path: string) {
+  await nextTick()
+  await waitForFolds()
+  tree.value?.querySelector(`[data-group="${CSS.escape(path)}"]`)?.scrollIntoView({ block: 'center' })
+}
+function editGroup(path: string) {
+  groupName.value = manage.value = path
+}
+function relocateGroup(before: string, after: string) {
+  const replace = (path: string) => (withinGroup(path, before) ? after + path.slice(before.length) : path)
+  const parent = parentGroup(before)
+  const reparent = parent !== parentGroup(after)
+  const groups = new Set<string>()
+  const moved: string[] = []
+  // Leave the old parent in place, then append the subtree after its new siblings.
+  for (const path of [...w.groups, before]) {
+    if (reparent && withinGroup(path, before)) {
+      if (parent) groups.add(parent)
+      moved.push(replace(path))
+    } else groups.add(replace(path))
+  }
+  for (const path of moved) groups.add(path)
+  w.groups = [...groups]
   for (const p of w.profiles) if (p.group) p.group = replace(p.group)
   w.folded = w.folded.map(replace)
-  groupsDialog.value = false
+}
+function applyGroup() {
+  const after = groupPath(groupName.value)
+  if (!after) return
+  relocateGroup(manage.value, after)
+  manage.value = ''
 }
 async function dissolve() {
   const name = manage.value
   if (!(await ask('移除分组？', '分组中的连接会被移到未分组。', '移除分组'))) return
-  const within = (s: string) => s === name || s.startsWith(name + '/')
-  w.groups = w.groups.filter((s) => !within(s))
-  for (const p of w.profiles) if (p.group && within(p.group)) p.group = ''
-  w.folded = w.folded.filter((s) => !within(s))
-  groupsDialog.value = false
+  w.groups = w.groups.filter((s) => !withinGroup(s, name))
+  for (const p of w.profiles) if (p.group && withinGroup(p.group, name)) p.group = ''
+  w.folded = w.folded.filter((s) => !withinGroup(s, name))
+  manage.value = ''
 }
 function move(p: Profile, path: string) {
   if (p.group && !w.groups.includes(p.group)) w.groups.push(p.group)
   path = groupPath(path)
   p.group = path
-  w.folded = w.folded.filter((g) => g !== path && !path.startsWith(g + '/'))
+  unfoldGroup(path)
   moving.value = undefined
-}
-function beginDrag(p: Profile, e: DragEvent) {
-  dragged.value = p.id
-  e.dataTransfer?.setData('text/plain', p.name)
 }
 function chooseGroup(p: Profile) {
   moving.value = p
   destination.value = p.group || ''
 }
+function beginDrag(item: DragItem, event: DragEvent) {
+  dragged.value = item
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', typeof item === 'string' ? item : item.name)
+  }
+}
+function endDrag() {
+  dragged.value = over.value = undefined
+}
+function canDrop(item: DragItem, path: string, anchor?: Profile) {
+  if (typeof item === 'string') return !anchor && !withinGroup(path, item) && parentGroup(item) !== path
+  return anchor ? anchor !== item : (item.group || '') !== path
+}
+function dragOver(event: DragEvent, path: string, anchor?: Profile) {
+  const item = dragged.value
+  const allowed = item && canDrop(item, path, anchor)
+  over.value = allowed ? (anchor ?? path) : undefined
+  if (event.dataTransfer) event.dataTransfer.dropEffect = allowed ? 'move' : 'none'
+  if (allowed) event.preventDefault()
+}
 function drop(path: string, anchor?: Profile, e?: DragEvent) {
-  const p = w.profiles.find((v) => v.id === dragged.value)
-  dragged.value = over.value = ''
-  if (!p || anchor === p) return
+  const item = dragged.value
+  endDrag()
+  if (!item || !canDrop(item, path, anchor)) return
+  if (typeof item === 'string') {
+    const after = childGroup(path, item.split('/').at(-1)!)
+    if (allGroups.value.includes(after)) return notify('目标位置已有同名分组，请先重命名', true)
+    relocateGroup(item, after)
+    unfoldGroup(path)
+    void scrollToGroup(after)
+    return
+  }
+  const p = item
   move(p, path)
   if (anchor && e) {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
@@ -486,13 +592,12 @@ async function template(p: Profile, n: Node, action: string) {
   }
 }
 async function locate() {
-  term.value = ''
-  onlyOnline.value = false
+  clearFilters()
   const t = active.value
   if (!t) return
   closed.value.delete(t.id)
   const p = profiles.value.find((p) => p.id === t.id)
-  w.folded = w.folded.filter((g) => !p?.group || !(p.group === g || p.group.startsWith(g + '/')))
+  if (p?.group) unfoldGroup(p.group)
   if (p && t.table) {
     const db = roots.value[p.id]?.find((n) => n.db === t.db)
     if (db) {
@@ -515,14 +620,7 @@ async function locate() {
   }
   await nextTick()
   const row = tree.value?.querySelector('.selected,.branch.current:not(:has(.selected)) .root')
-  const branch = row?.closest('.fold-enter-active')
-  if (branch) {
-    // Vue applies the transition target on the second frame. Until the branch
-    // has its full height the tree cannot scroll to rows near its end.
-    await new Promise(requestAnimationFrame)
-    await new Promise(requestAnimationFrame)
-    await Promise.allSettled(branch.getAnimations().map((animation) => animation.finished))
-  }
+  await waitForFolds()
   if (active.value === t && row?.isConnected) row.scrollIntoView({ block: 'center' })
 }
 async function localRefresh(p: Profile, n: Node) {
@@ -544,7 +642,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
       <strong>连接</strong>
       <span class="grow" />
       <button class="icon" title="导入连接配置" @click="w.importing = true"><Import /></button>
-      <button class="icon" title="新建分组" @click="editGroup()"><FolderPlus /></button>
+      <button class="icon" title="新建分组" @click="createGroup()"><FolderPlus /></button>
       <button class="icon" title="新建连接" @click="w.connection = {}"><Plus /></button>
       <button class="icon" title="刷新连接树" @click="refresh">
         <RefreshCw :class="{ spin: refreshing }" />
@@ -578,28 +676,62 @@ function lineage(p: Profile, n: Node, dependencies = false) {
       <LoaderCircle v-if="results.some((r) => r.busy)" class="spin" />
       <small v-else class="sub">{{ results.length }} 个库</small>
     </div>
-    <div class="tree" ref="tree" @dragover.prevent @drop.prevent="drop('')">
+    <div
+      class="tree"
+      ref="tree"
+      :class="{ 'drop-root': over === '' }"
+      @dragover.self="dragOver($event, '')"
+      @dragleave="over = undefined"
+      @drop.self.prevent="drop('')"
+      @dragend="endDrag"
+    >
       <Fold v-for="g of sections" :key="g.path" :open="!g.hidden">
         <div
-          v-if="g.path"
+          v-if="draftGroup?.path === g.path"
+          class="tree-row group creating"
+          :style="{ paddingLeft: 5 + g.indent + 'px' }"
+        >
+          <ChevronRight class="chev rotated" />
+          <FolderOpen class="amber" />
+          <input
+            v-model="draftGroup.name"
+            aria-label="分组名称"
+            placeholder="分组名称，用 / 建立子分组"
+            @keydown="groupKey"
+            @blur="saveNewGroup"
+          />
+        </div>
+        <div
+          v-else-if="g.path"
           class="tree-row group"
+          :data-group="g.path"
           :aria-expanded="!g.folded"
-          :class="{ drop: over === 'g' + g.path }"
+          draggable="true"
+          :class="{ drop: over === g.path }"
           :style="{ paddingLeft: 5 + g.indent + 'px' }"
           @click="toggle(g.path)"
           @contextmenu.prevent="editGroup(g.path)"
-          @dragover.prevent.stop="over = 'g' + g.path"
+          @dragstart="beginDrag(g.path, $event)"
+          @dragover.stop="dragOver($event, g.path)"
           @drop.prevent.stop="drop(g.path)"
         >
           <ChevronRight class="chev" :class="{ rotated: !g.folded }" />
           <component :is="g.folded ? FolderClosed : FolderOpen" class="amber" />
-          <span class="name">{{ g.path.split('/').at(-1) }}</span>
+          <span class="name" :title="'分组 · ' + g.path">{{ g.path.split('/').at(-1) }}</span>
           <small class="sub">{{ g.entries.length }}</small>
-          <span class="grow" />
-          <button class="icon more" title="在分组中新建连接" @click.stop="w.connection = { group: g.path }">
-            <Plus />
-          </button>
-          <button class="icon more" title="管理分组" @click.stop="editGroup(g.path)"><Ellipsis /></button>
+          <span class="group-actions">
+            <button class="icon more" title="新建子分组" @click.stop="createGroup(g.path)">
+              <FolderPlus />
+            </button>
+            <button
+              class="icon more"
+              title="在分组中新建连接"
+              @click.stop="w.connection = { group: g.path }"
+            >
+              <Plus />
+            </button>
+            <button class="icon more" title="管理分组" @click.stop="editGroup(g.path)"><Ellipsis /></button>
+          </span>
         </div>
         <Fold :open="!g.folded">
           <div
@@ -618,10 +750,9 @@ function lineage(p: Profile, n: Node, dependencies = false) {
                   .join(' · ')
               "
               draggable="true"
-              :class="{ drop: over === p.id }"
+              :class="{ drop: over === p }"
               @dragstart="beginDrag(p, $event)"
-              @dragend="over = dragged = ''"
-              @dragover.prevent.stop="over = p.id"
+              @dragover.stop="dragOver($event, g.path, p)"
               @drop.prevent.stop="drop(g.path, p, $event)"
               @contextmenu.prevent="context($event, p)"
               @click="onRoot(p)"
@@ -721,7 +852,12 @@ function lineage(p: Profile, n: Node, dependencies = false) {
         </button>
       </template>
       <div
-        v-if="!items.length && !results.some((r) => r.busy) && (!allGroups.length || term || onlyOnline)"
+        v-if="
+          draftGroup === undefined &&
+          !items.length &&
+          !results.some((r) => r.busy) &&
+          (!allGroups.length || term || onlyOnline)
+        "
         class="tree-empty"
       >
         <span>{{ term || onlyOnline ? '没有匹配的对象' : '暂无连接' }}</span>
@@ -897,7 +1033,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
         </template>
       </div>
     </Teleport>
-    <Modal v-if="groupsDialog" :title="manage ? '管理分组' : '新建分组'" @close="groupsDialog = false">
+    <Modal v-if="manage" title="管理分组" @close="manage = ''">
       <form @submit.prevent="applyGroup">
         <input
           autofocus
@@ -906,9 +1042,9 @@ function lineage(p: Profile, n: Node, dependencies = false) {
           placeholder="分组名称，用 / 建立子分组"
         />
         <footer>
-          <button type="button" v-if="manage" class="btn danger" @click="dissolve">移除分组</button>
+          <button type="button" class="btn danger" @click="dissolve">移除分组</button>
           <span class="grow" />
-          <button type="button" class="btn" @click="groupsDialog = false">取消</button>
+          <button type="button" class="btn" @click="manage = ''">取消</button>
           <button class="btn primary" :disabled="!groupName.trim()">保存</button>
         </footer>
       </form>
@@ -1038,7 +1174,30 @@ function lineage(p: Profile, n: Node, dependencies = false) {
   width: 14px;
 }
 .tree-row.group {
+  position: relative;
   font-weight: 600;
+}
+.group-actions {
+  display: flex;
+  margin-left: auto;
+}
+.group:not(:hover, :focus-within) .group-actions {
+  position: absolute;
+  right: 6px;
+}
+.group:focus-within .more {
+  opacity: 1;
+}
+.tree-row.creating {
+  cursor: default;
+}
+.creating input {
+  height: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.tree.drop-root {
+  box-shadow: inset 0 0 0 1px var(--blue);
 }
 .tree-row.drop {
   background: var(--select);
