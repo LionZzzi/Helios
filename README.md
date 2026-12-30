@@ -1,6 +1,6 @@
 # Helios
 
-Helios 是独立实现的 macOS 数据库客户端。工作区参考 [DBX 中文桌面版](https://github.com/t8y2/dbx/blob/main/README.zh-CN.md) 的经典布局。首版面向 Apple Silicon，支持 MySQL 和 PostgreSQL 直连或经 SSH 跳板机连接。
+Helios 是独立实现的桌面数据库客户端。首版面向 Apple Silicon，也可构建 Windows x64 测试版，支持 MySQL 和 PostgreSQL 直连或经 SSH 跳板机连接。
 
 ![Helios 工作区概览](docs/screenshots/helios-home.png)
 
@@ -8,7 +8,10 @@ Helios 是独立实现的 macOS 数据库客户端。工作区参考 [DBX 中文
 
 ## 在本机使用
 
-首次从源码运行，请先按[开发与打包](#开发与打包)中的步骤构建，再打开 `dist-desktop/Helios.app`。本机版和开发版共用本机生成的签名证书，未做 Apple 开发者公证。上方截图来自 WebKit 中的同一套前端，桌面版左上角由 macOS 显示窗口控制按钮。
+首次从源码运行，请先按[开发与打包](#开发与打包)中的步骤构建。
+
+- **macOS** 打开 `dist-desktop/Helios.app`。本机版和开发版共用本机生成的签名证书，未做 Apple 开发者公证。上方截图来自 WebKit 中的同一套前端，桌面版左上角由 macOS 显示窗口控制按钮。
+- **Windows x64** 运行 `dist-desktop/Helios_版本号_x64-setup.exe`。如需 SSH 隧道，请在 Windows 设置的“可选功能”中安装 [OpenSSH 客户端](https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse)。数据库直连无需安装 OpenSSH。
 
 ### 工作区概览
 
@@ -222,14 +225,26 @@ SSH 密码和私钥口令只用于当次认证，不随数据库密码保存。W
 
 ## 开发与打包
 
-使用 Node.js 22.16 或更高版本、npm、Rust stable 和 Xcode Command Line Tools。在仓库根目录安装依赖并启动桌面开发版。
+使用 Node.js 22.16 或更高版本、npm 和 Rust stable。macOS 需要 Xcode Command Line Tools。Windows 需要 [Microsoft C++ Build Tools、WebView2 和 Rust MSVC 工具链](https://v2.tauri.app/start/prerequisites/#windows)。在仓库根目录安装依赖并启动桌面开发版。
 
 ```sh
 npm ci
 npm run desktop
 ```
 
-`npm run dev` 仅启动前端，可编辑 SQL 和执行静态血缘分析。访问数据库服务器和钥匙串需要桌面版。打包后可直接从项目目录打开应用。
+`npm run dev` 仅启动前端，可编辑 SQL 和执行静态血缘分析。访问数据库服务器、密码库和 SSH 隧道需要桌面版。
+
+### Windows x64 安装包
+
+在 Windows x64 上安装依赖后，运行以下命令生成 NSIS 安装包，输出到 `dist-desktop/`。
+
+```sh
+npm run bundle:windows
+```
+
+在 Mac 上可用同一命令交叉编译测试版。需要 Rust 目标 `x86_64-pc-windows-gnullvm`、LLVM-MinGW 和 NSIS。脚本会查找项目内的工具或使用 `PATH` 中的工具，并将 `WebView2Loader.dll` 放到安装目录。交叉编译版仍需在 Windows 上验证原生认证窗口及连接。正式发布建议使用 Windows 构建。
+
+### macOS 应用
 
 ```sh
 npm run bundle

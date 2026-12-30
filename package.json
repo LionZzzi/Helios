@@ -9,6 +9,7 @@
     "tauri": "node scripts/tauri.mjs",
     "desktop": "node scripts/tauri.mjs dev",
     "bundle": "tauri build --bundles app && sh scripts/package-macos.sh",
+    "bundle:windows": "node scripts/package-windows.mjs",
     "test": "playwright test",
     "format": "prettier --write src tests index.html vite.config.ts playwright.config.ts && cargo fmt --manifest-path src-tauri/Cargo.toml"
   },
