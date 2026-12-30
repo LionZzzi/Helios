@@ -82,6 +82,41 @@ export function statementsOf(sql: string, dialect: LineageDialect) {
   finish()
   return result
 }
+
+const joinStarts = new Set(['JOIN', 'INNER', 'LEFT', 'RIGHT', 'CROSS', 'NATURAL', 'STRAIGHT_JOIN'])
+
+// MySQL serializes a chain as FROM ((a JOIN b) LEFT JOIN c). node-sql-parser
+// 5.4 expects the leading parentheses to close together. Only unwrap a JOIN
+// on the left of another JOIN, preserving subqueries, right operands and offsets.
+export function mysqlJoinFallback(sql: string, { tokens, start, end }: Statement) {
+  const groups: { open: number; leading: boolean; joined: boolean }[] = []
+  let text: string[] | undefined
+  for (const [i, token] of tokens.entries()) {
+    const group = groups.at(-1)
+    const { word } = token
+    if (word === '(') {
+      const leading = tokens[i - 1]?.word === 'FROM' || (group?.open === i - 1 && group.leading)
+      groups.push({ open: i, leading, joined: false })
+    } else if (word === ')') {
+      groups.pop()
+      if (
+        group?.leading &&
+        group.joined &&
+        tokens[group.open - 1].word === '(' &&
+        joinStarts.has(tokens[i + 1]?.word)
+      ) {
+        text ??= sql.slice(start, end).split('')
+        text[tokens[group.open].from - start] = ' '
+        text[token.from - start] = ' '
+      }
+    } else if (group?.leading) {
+      if (word === 'JOIN' || word === 'STRAIGHT_JOIN') group.joined = true
+      if (word === ',' || word === 'SELECT' || word === 'WITH' || word === 'UNION') group.leading = false
+    }
+  }
+  return text?.join('')
+}
+
 function span(first: Token, last: Token): SqlRange {
   return { from: first.from, to: last.to, line: first.line }
 }

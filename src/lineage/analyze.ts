@@ -1,7 +1,7 @@
 import mysql from 'node-sql-parser/build/mysql.js'
 import postgresql from 'node-sql-parser/build/postgresql.js'
 import type { AST, Create, Select } from 'node-sql-parser/build/mysql.js'
-import { positions, statementsOf, type Statement } from './locations'
+import { mysqlJoinFallback, positions, statementsOf, type Statement } from './locations'
 import type {
   Condition,
   SqlRange,
@@ -81,6 +81,16 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     trimQuery: false,
     parseOptions: { includeLocations: true },
   }
+  function parse(source: Statement) {
+    try {
+      return parser.astify(sql.slice(source.start, source.end), options)
+    } catch (error) {
+      const fallback = dialect === 'mysql' && mysqlJoinFallback(sql, source)
+      if (!fallback) throw error
+      return parser.astify(fallback, options)
+    }
+  }
+
   const statements: { ast: AST; source: Statement; info: StatementInfo }[] = []
   const diagnostics: StatementInfo[] = []
   let statementIndex = 0
@@ -93,7 +103,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     }
     diagnostics.push(info)
     try {
-      const ast = parser.astify(sql.slice(source.start, source.end), options)
+      const ast = parse(source)
       const list = Array.isArray(ast) ? ast.flat() : [ast]
       if (list.length !== 1 || !list[0]) throw Error()
       info.operation = list[0].type.toUpperCase()

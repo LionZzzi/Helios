@@ -187,6 +187,46 @@ test('MySQL 视图保留 CTE 并展开星号，手写 SELECT 仍以查询结果�
   await expect(editor).toHaveText('SELECT * FROM main.summary')
 })
 
+test('MySQL 视图的嵌套 JOIN 保留取值连线和排名的窗口条件', async ({ page }) => {
+  const view = 'v_product_ranking'
+  const columns: Record<string, string[]> = {
+    products: ['id', 'category_id'],
+    categories: ['id', 'name'],
+    order_items: ['product_id', 'quantity', 'unit_price'],
+    [view]: ['product_id', 'category', 'revenue', 'rank_in_category'],
+  }
+  const body = `SELECT p.id AS product_id, cat.name AS category,
+    COALESCE(SUM((oi.quantity * oi.unit_price)), 0) AS revenue,
+    RANK() OVER (PARTITION BY p.category_id ORDER BY SUM(oi.quantity * oi.unit_price) DESC) AS rank_in_category
+    FROM ((\`main\`.\`products\` p JOIN \`main\`.\`categories\` cat ON ((cat.id = p.category_id)))
+      LEFT JOIN \`main\`.\`order_items\` oi ON ((oi.product_id = p.id))) GROUP BY p.id, cat.name, p.category_id`
+  await connectTestSession(page, (request) => {
+    if (request.action === 'objects') return [[view, 'VIEW']]
+    if (request.action === 'viewDefinition') return body
+    if (request.action !== 'lineageMetadata') throw Error('意外请求')
+    const { schema, name } = request.table
+    return {
+      kind: name === view ? 'view' : 'table',
+      columns: columns[name].map((name) => ({ name, ty: 'int' })),
+      dependencies:
+        name === view ? ['products', 'categories', 'order_items'].map((name) => ({ schema, name })) : [],
+    }
+  })
+  await page.locator('.tree').getByText('视图', { exact: true }).click()
+  const { area, canvas } = await analyzeFromTree(page, view)
+  await expect(area.getByRole('button', { name: '仅看静态' })).toBeVisible()
+  await expect(area.getByLabel('血缘 SQL')).toContainText('CREATE VIEW `main`.`v_product_ranking` AS')
+  await expect(canvas.locator('.wire')).toHaveCount(4)
+  await canvas.getByRole('button', { name: '字段 main.v_product_ranking.revenue' }).click()
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['quantity', 'unit_price', 'revenue'])
+  await canvas.getByRole('button', { name: '字段 main.v_product_ranking.rank_in_category' }).click()
+  await expect(area.getByLabel('血缘详情')).toContainText('WINDOW · main.order_items.unit_price')
+  await area.getByRole('button', { name: '影响条件', exact: true }).click()
+  await expect(canvas.getByRole('button', { name: '字段 main.order_items.unit_price' })).toHaveClass(
+    /linked/,
+  )
+})
+
 test('从对象树分析 MySQL 表只读取字段元数据', async ({ page }) => {
   const actions: string[] = []
   await connectTestSession(page, (request) => {

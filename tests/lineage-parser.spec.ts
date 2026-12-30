@@ -86,6 +86,32 @@ for (const dialect of ['mysql', 'postgres'] as const) {
   })
 }
 
+test('MySQL 多层左嵌套 JOIN 保持别名、条件和原始 SQL 位置', () => {
+  const sql = `SELECT 1;
+    SELECT a.id, d.amount, 'from ((x join y) join z)' AS note
+    FROM ( /* ) */ ((a JOIN b ON (b.id = a.id))
+      LEFT JOIN c ON c.id = b.id)
+      JOIN d ON d.id = c.id)
+    WHERE d.amount > 0`
+  const { nodes, edges, warnings } = analyze(sql, 'mysql')
+  const output = nodes.find((n) => n.name === '查询结果 2')!
+  expect(warnings).toEqual([])
+  expect(edges).toHaveLength(4)
+  expect(output.fields[1].sources).toEqual([
+    { nodeId: nodes.find((n) => n.name === 'd')!.id, column: 'amount' },
+  ])
+  expect(output.fields[2].expression).toContain('from ((x join y) join z)')
+  expect(output.conditions?.map(({ range }) => sql.slice(range!.from, range!.to).trim())).toEqual([
+    'b.id',
+    'a.id',
+    'c.id',
+    'b.id',
+    'd.id',
+    'c.id',
+    'd.amount',
+  ])
+})
+
 test('保留 PostgreSQL 引号内的名称和相关子查询的作用域', () => {
   const { nodes, edges } = analyze(
     `SELECT p."ItemId" FROM "Sales"."Order.Items" p
