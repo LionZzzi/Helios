@@ -16,10 +16,16 @@ impl Database {
             .fetch_optional(pool)
             .await
             .map_err(err)?,
+            // Use the same formatting as the DDL viewer, but keep the catalog's
+            // definition visibility check and the lineage size limit.
             Self::Pg(pool) => sqlx::query_scalar(
-                "SELECT view_definition::text FROM information_schema.views
-                 WHERE table_schema=$1 AND table_name=$2 AND view_definition IS NOT NULL
-                 AND length(view_definition)<=250000",
+                "SELECT definition FROM (
+                    SELECT pg_catalog.pg_get_viewdef(c.oid, true) AS definition
+                    FROM information_schema.views v
+                    JOIN pg_catalog.pg_namespace n ON n.nspname=v.table_schema
+                    JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=v.table_name
+                    WHERE v.table_schema=$1 AND v.table_name=$2 AND v.view_definition IS NOT NULL
+                 ) visible WHERE length(definition)<=250000",
             )
             .bind(&table.schema)
             .bind(&table.name)

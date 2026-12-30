@@ -16,6 +16,7 @@ import {
   Table2,
   X,
   ChevronDown,
+  ChevronsRight,
   LoaderCircle,
   CheckCircle2,
   AlertCircle,
@@ -195,12 +196,20 @@ onBeforeUnmount(() => {
   </header>
   <main :class="{ 'both-sides': inDatabase && w.sidebar && w.panel }">
     <ModuleRail />
-    <SidePanel id="connections" label="连接" v-show="inDatabase && w.sidebar" v-model="w.leftWidth">
+    <SidePanel id="connections" label="连接" v-show="inDatabase" :open="w.sidebar" v-model="w.leftWidth">
       <Sidebar aria-label="连接" />
     </SidePanel>
     <div class="workspace" role="region" aria-label="工作区" v-show="inDatabase">
-      <Welcome v-if="!w.tabs.length" />
-      <div v-else class="tabs">
+      <div v-if="w.tabs.length || !w.sidebar" class="tabs">
+        <button
+          v-if="!w.sidebar"
+          class="expand-connections"
+          aria-label="展开连接栏"
+          aria-controls="connections"
+          @click="w.sidebar = true"
+        >
+          <ChevronsRight aria-hidden="true" />
+        </button>
         <div
           class="strip"
           ref="strip"
@@ -230,19 +239,33 @@ onBeforeUnmount(() => {
             <button class="icon" title="关闭标签" @click.stop="closeTab(t)"><X /></button>
           </div>
         </div>
-        <button class="all-tabs" title="打开的标签页" @click.stop="tabList = !tabList">
+        <button v-if="w.tabs.length" class="all-tabs" title="打开的标签页" @click.stop="tabList = !tabList">
           <ChevronDown />
         </button>
-        <div v-if="tabList" class="menu tabs-menu">
+        <div v-if="tabList && w.tabs.length" class="menu tabs-menu">
           <button v-for="t in w.tabs" :key="t.key" @click="activate(t)">{{ title(t) }}</button>
         </div>
       </div>
+      <Welcome v-if="!w.tabs.length" />
       <template v-for="t in w.tabs" :key="t.key">
         <component :is="t.type === 'query' ? Query : DataGrid" v-show="t.key === w.current" :tab="t" />
       </template>
     </div>
-    <SidePanel id="reference" label="右侧" right v-if="w.panel" v-show="inDatabase" v-model="w.rightWidth">
-      <Library :key="w.panel" :aria-label="w.panel === 'library' ? 'SQL 库' : '执行历史'" />
+    <SidePanel
+      id="reference"
+      label="右侧"
+      right
+      :open="!!w.panel"
+      v-show="inDatabase"
+      v-model="w.rightWidth"
+    >
+      <Transition name="library">
+        <Library
+          v-if="w.panel"
+          :key="w.panel"
+          :aria-label="w.panel === 'library' ? 'SQL 库' : '执行历史'"
+        />
+      </Transition>
     </SidePanel>
     <KeepAlive>
       <Lineage v-if="!inDatabase" />

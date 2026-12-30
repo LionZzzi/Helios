@@ -11,10 +11,15 @@ use sqlx::{
     AssertSqlSafe, Column as _, ConnectOptions, Either, MySqlPool, PgPool, Row, TypeInfo,
 };
 use std::time::Duration;
+mod accounts;
 mod catalog;
 mod editor;
+mod export;
+mod filter;
 mod lineage;
+mod tree;
 pub use editor::{Editor, Query};
+use filter::Filter;
 
 #[derive(Clone)]
 pub enum Database {
@@ -26,9 +31,38 @@ pub enum Database {
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum Request {
     Databases,
+    Accounts,
+    Grants {
+        name: String,
+        #[serde(default)]
+        host: String,
+    },
     Schemas,
     Objects {
         schema: String,
+        #[serde(default)]
+        group: Option<tree::Relations>,
+        #[serde(default)]
+        offset: u32,
+    },
+    FindObjects {
+        term: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    Browse {
+        group: tree::Group,
+        schema: String,
+        #[serde(default, rename = "parent")]
+        table: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    ObjectSource {
+        group: tree::Group,
+        schema: String,
+        name: String,
+        identity: Option<String>,
     },
     Columns {
         table: Table,
@@ -74,13 +108,6 @@ pub enum Request {
 pub struct Table {
     pub schema: String,
     pub name: String,
-}
-
-#[derive(Deserialize)]
-pub struct Filter {
-    column: String,
-    op: String,
-    value: String,
 }
 
 #[derive(Serialize, Default)]
@@ -441,6 +468,8 @@ impl Database {
         let k = self.kind();
         let mysql = k == Kind::Mysql;
         let list = match request {
+            Request::Accounts => return self.accounts().await,
+            Request::Grants { name, host } => return self.grants(&name, &host).await,
             Request::Databases if mysql => "SHOW DATABASES".to_owned(),
             Request::Databases => "SELECT datname FROM pg_database WHERE datallowconn
                 AND NOT datistemplate AND has_database_privilege(datname,'CONNECT')
@@ -450,17 +479,27 @@ impl Database {
                 WHERE schema_name !~ '^pg_' AND schema_name <> 'information_schema'
                 ORDER BY schema_name"
                 .to_owned(),
-            Request::Objects { schema } => {
-                let value = k.literal(&schema);
-                let column = if mysql {
-                    "BINARY table_schema"
-                } else {
-                    "table_schema"
-                };
-                format!(
-                    "SELECT table_name,table_type FROM information_schema.tables
-                    WHERE {column}={value} ORDER BY table_name"
-                )
+            Request::Objects {
+                schema,
+                group,
+                offset,
+            } => tree::relations(k, &schema, group, offset)?,
+            Request::FindObjects { term, offset } => tree::search(k, &term, offset)?,
+            Request::Browse {
+                group,
+                schema,
+                table,
+                offset,
+            } => tree::metadata(k, group, &schema, &table, offset)?,
+            Request::ObjectSource {
+                group,
+                schema,
+                name,
+                identity,
+            } => {
+                return self
+                    .object_source(group, &schema, &name, identity.as_deref())
+                    .await
             }
             Request::Columns { table } => return Ok(json!(self.columns(&table, true).await?.cols)),
             Request::ViewDefinition { table } => return self.view_definition(&table).await,
@@ -490,20 +529,7 @@ impl Database {
                 let projected = cols.iter().map(|c| k.quote(&c.name)).collect::<Vec<_>>();
                 let mut sql = format!("SELECT {} FROM {}", projected.join(", "), k.path(&table));
                 if let Some(f) = filter {
-                    let key = field(&f.column)?;
-                    let cast = if mysql {
-                        format!("CAST({key} AS CHAR)")
-                    } else {
-                        format!("CAST({key} AS text)")
-                    };
-                    let val = k.literal(&f.value);
-                    let clause = match f.op.as_str() {
-                        "null" => format!("{key} IS NULL"),
-                        "eq" => format!("{cast} = {val}"),
-                        "contains" => format!("POSITION({val} IN {cast}) > 0"),
-                        _ => return Err("不支持的筛选条件".into()),
-                    };
-                    sql += &format!(" WHERE {clause}");
+                    sql += &format!(" WHERE {}", f.sql(k, &cols)?);
                 }
                 let mut order = vec![];
                 if !sort.is_empty() {

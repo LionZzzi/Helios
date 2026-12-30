@@ -40,7 +40,7 @@ function reveal(row: FieldRow) {
 }
 function reset() {
   // A big trace opens at a legible size. Fitting every branch is explicit.
-  frame(graph.value, Math.max(0.92, fitScale(graph.value)))
+  frame(graph.value, Math.max(box.value === small ? 0.78 : 0.92, fitScale(graph.value)))
   reveal(props.active)
 }
 function fit() {

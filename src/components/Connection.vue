@@ -203,7 +203,8 @@ async function submit(action: 'test' | 'save' | 'connect') {
       if (!w.online.has(profile.id)) choose(profile.id, defaultDatabase(profile), profile.schema)
       else if (
         old &&
-        JSON.stringify(old.visibleDatabases ?? []) !== JSON.stringify(profile.visibleDatabases)
+        (old.hideUsers !== profile.hideUsers ||
+          JSON.stringify(old.visibleDatabases ?? []) !== JSON.stringify(profile.visibleDatabases))
       )
         w.revision++
       w.sidebar = true
@@ -347,7 +348,7 @@ async function submit(action: 'test' | 'save' | 'connect') {
                   :autofocus="login"
                   :type="visible ? 'text' : 'password'"
                   autocomplete="new-password"
-                  :placeholder="sameTarget ? '已保存在钥匙串，留空沿用' : '输入密码'"
+                  :placeholder="sameTarget ? '已加密保存，留空沿用' : '输入密码'"
                   @input="dirtyPass = true"
                 />
                 <button
@@ -367,7 +368,7 @@ async function submit(action: 'test' | 'save' | 'connect') {
                 <label class="remember">
                   <input type="checkbox" v-model="form.remember" />
                   <LockKeyhole />
-                  记住密码，存入 macOS 钥匙串
+                  记住密码，在本机加密保存
                 </label>
               </div>
               <label>
@@ -506,6 +507,12 @@ async function submit(action: 'test' | 'save' | 'connect') {
               可见数据库
               <input v-model="visibleNames" placeholder="全部可见，多个库名用逗号分隔" />
             </label>
+            <div class="line">
+              <label class="remember">
+                <input type="checkbox" v-model="form.hideUsers" />
+                隐藏「用户与权限」入口
+              </label>
+            </div>
             <p class="hint">
               连接超时用于等待获取连接，查询超时覆盖单次执行，空闲超时用于回收池内闲置的连接。空闲断开为 0
               时关闭此功能。有事务或表格草稿时不会自动断开。可见范围仅用于导航。

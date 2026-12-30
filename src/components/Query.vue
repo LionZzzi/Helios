@@ -37,7 +37,6 @@ import {
   Save,
   AlignLeft,
   ChevronDown,
-  ChevronUp,
   Database,
   LoaderCircle,
   Copy,
@@ -607,7 +606,7 @@ onBeforeUnmount(() => {
         </select>
       </div>
     </div>
-    <div ref="editor" class="editor" :style="resultOpen ? { height: height + '%' } : { flex: '1' }" />
+    <div ref="editor" class="editor" :style="{ height: height + '%' }" />
     <div class="bar result-bar">
       <i class="handle y" v-if="resultOpen" @pointerdown="split" />
       <span class="sub">{{ t.transaction ? '手动事务' : '数据表' }}</span>
@@ -650,51 +649,52 @@ onBeforeUnmount(() => {
         <Copy />
         复制结果
       </button>
-      <button @click="resultOpen = !resultOpen">
-        <ChevronDown v-if="resultOpen" />
-        <ChevronUp v-else />
+      <button :aria-expanded="resultOpen" @click="resultOpen = !resultOpen">
+        <ChevronDown />
         {{ resultOpen ? '收起结果' : '展开结果' }}
       </button>
     </div>
-    <template v-if="resultOpen">
-      <div v-if="t.busy" class="center sub">
-        <LoaderCircle class="spin" />
-        执行中…
+    <Transition name="results">
+      <div v-if="resultOpen" class="result-content">
+        <div v-if="t.busy" class="center sub">
+          <LoaderCircle class="spin" />
+          执行中…
+        </div>
+        <div v-else-if="error" class="query-error">
+          <p>
+            <CircleAlert />
+            执行失败
+          </p>
+          <pre>{{ error }}</pre>
+        </div>
+        <ExecutionPlan v-else-if="showPlan && result" :grid="result" />
+        <div v-else-if="selected === -1" class="summary">
+          <table class="info">
+            <thead>
+              <tr>
+                <th>语句</th>
+                <th>类型</th>
+                <th>返回行</th>
+                <th>影响行</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(g, i) of results" :key="i" @click="selected = i">
+                <td>#{{ i + 1 }}</td>
+                <td>{{ g.columns.length ? '查询结果' : '执行完成' }}</td>
+                <td>{{ g.rows.length }}{{ g.truncated ? '+' : '' }}</td>
+                <td>{{ g.affected }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <DataGrid v-else-if="result" :key="selected" :tab="t" :result="result" :query-ms="ms" />
+        <div v-else class="center sub">
+          <SquareTerminal />
+          按 ⌘↵ 执行选中内容或当前语句
+        </div>
       </div>
-      <div v-else-if="error" class="query-error">
-        <p>
-          <CircleAlert />
-          执行失败
-        </p>
-        <pre>{{ error }}</pre>
-      </div>
-      <ExecutionPlan v-else-if="showPlan && result" :grid="result" />
-      <div v-else-if="selected === -1" class="summary">
-        <table class="info">
-          <thead>
-            <tr>
-              <th>语句</th>
-              <th>类型</th>
-              <th>返回行</th>
-              <th>影响行</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(g, i) of results" :key="i" @click="selected = i">
-              <td>#{{ i + 1 }}</td>
-              <td>{{ g.columns.length ? '查询结果' : '执行完成' }}</td>
-              <td>{{ g.rows.length }}{{ g.truncated ? '+' : '' }}</td>
-              <td>{{ g.affected }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <DataGrid v-else-if="result" :key="selected" :tab="t" :result="result" :query-ms="ms" />
-      <div v-else class="center sub">
-        <SquareTerminal />
-        按 ⌘↵ 执行选中内容或当前语句
-      </div>
-    </template>
+    </Transition>
     <Modal v-if="saving" title="收藏到 SQL 库" @close="saving = false">
       <form @submit.prevent="saveFile">
         <input v-model="fileName" aria-label="名称" placeholder="名称" autofocus />

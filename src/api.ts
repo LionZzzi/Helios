@@ -1,5 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import type { Request, Profile, ServerInfo } from './types'
+import type { Request, Profile, ServerInfo, Table } from './types'
 
 export const desktop = isTauri()
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -77,4 +77,14 @@ export async function saveText(name: string, content: string) {
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 30000)
   return true
+}
+
+export async function exportTable(id: string, database: string, table: Table, format: string) {
+  requireApp()
+  lastActivity.set(id, Date.now())
+  try {
+    return await invoke<number | null>('export_table', { id, database, table, format })
+  } finally {
+    lastActivity.set(id, Date.now())
+  }
 }

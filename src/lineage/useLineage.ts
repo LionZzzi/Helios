@@ -95,7 +95,7 @@ export function useLineage() {
       result.value = data
       if (data) selected.value = source ? source.id : output(data)
       error.value = reason
-      if (source) void supplementFromDatabase()
+      if (source) void supplementFromDatabase(definitions.value ? source : undefined)
     }
     worker.onmessage = ({ data }) => finish(data.result, data.error)
     worker.onerror = (e) => {
@@ -165,7 +165,7 @@ export function useLineage() {
     sql.value = ''
     w.lineageDirty = false
   }
-  async function supplementFromDatabase() {
+  async function supplementFromDatabase(treeView?: DiagramNode) {
     const active = profile.value
     if (!active || !database.value || !result.value || !physical.value) return
     resetCatalog()
@@ -174,11 +174,17 @@ export function useLineage() {
     loading.value = true
     const target = { id: active.id, db: database.value, schema: schema.value.trim(), kind: active.kind }
     try {
-      const enriched = await enrich(result.value, target, controller.signal, {
+      const { input, ...enriched } = await enrich(result.value, target, controller.signal, {
         definitions: definitions.value || objectMode.value,
         downstream: objectMode.value ? 'root' : undefined,
+        treeView,
       })
       if (controller.signal.aborted) return
+      if (input) {
+        sql.value = input.sql
+        result.value = input.result
+        selected.value = input.selected
+      }
       supplement.value = enriched
       showSupplement.value = true
     } catch (e) {
@@ -223,7 +229,7 @@ export function useLineage() {
     matched,
     analyze: () => analyzeSql(),
     clearInput,
-    supplementFromDatabase,
+    supplementFromDatabase: () => supplementFromDatabase(),
     resetCatalog,
   }
 }

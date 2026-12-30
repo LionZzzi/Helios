@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import {
   RefreshCw,
   ChevronsLeft,
@@ -35,6 +35,22 @@ import {
   FileText,
   ArrowUpToLine,
   ArrowDownToLine,
+  Download,
+  Braces,
+  ScrollText,
+  Layers,
+  ListOrdered,
+  Sigma,
+  Box,
+  Clock,
+  Zap,
+  Users,
+  Link2,
+  ListTree,
+  Blocks,
+  Shield,
+  FileSearch,
+  TriangleAlert,
 } from '@lucide/vue'
 import {
   w,
@@ -55,29 +71,71 @@ import {
   copy,
   ask,
   inspectLineage,
+  openSnippet,
 } from '../work'
 import { run, message } from '../api'
 import type { Column, Profile } from '../types'
-import { catalog, forgetCatalog } from '../catalog'
+import { useTreeSearch } from '../treeSearch'
+import { forgetCatalog } from '../catalog'
 import { groupPath, hasProduction, quoted } from '../connections'
 import Modal from './Modal.vue'
+import ObjectBrowser from './ObjectBrowser.vue'
+import ExportObjects from './ExportObjects.vue'
+import AccessPanel from './AccessPanel.vue'
 import Engine from './Engine.vue'
-type Node = {
-  label: string
-  kind: 'database' | 'schema' | 'tables' | 'views' | 'table' | 'view' | 'field'
-  db: string
-  schema: string
-  pk?: boolean
-  ty?: string
-  comment?: string
-  parent?: string
-  children?: Node[]
-  fields?: Node[]
-  loading?: boolean
-  expanded?: boolean
+import Fold from './Fold.vue'
+import TreeNodes from './TreeNodes.vue'
+import {
+  type Node,
+  type Group,
+  inlineGroup,
+  expandable,
+  isRelation,
+  expand,
+  openNode,
+  makeRoots,
+  pinned,
+  canPin,
+  togglePin,
+  savedQueries,
+} from '../objectTree'
+const icons = {
+  tables: Table2,
+  views: Eye,
+  materialized: Layers,
+  procedures: ScrollText,
+  functions: Braces,
+  aggregates: Sigma,
+  sequences: ListOrdered,
+  types: Box,
+  triggers: Zap,
+  events: Clock,
+  extensions: Blocks,
+  eventTriggers: Zap,
+  columns: ListTree,
+  indexes: KeyRound,
+  foreignKeys: Link2,
+  constraints: Shield,
+  partitions: Layers,
+  queries: FileText,
+} satisfies Record<Group, unknown>
+const tones: Partial<Record<Group, string>> = {
+  tables: 'green',
+  views: 'violet',
+  materialized: 'violet',
+  columns: 'green',
+  functions: 'amber',
+  triggers: 'amber',
+  eventTriggers: 'amber',
+  sequences: 'green',
+  indexes: 'amber',
+  aggregates: 'violet',
+  constraints: 'amber',
+  partitions: 'green',
 }
 const roots = ref<Record<string, Node[]>>({})
 const term = ref('')
+const { allDatabases, results, fetchPage, searchNodes } = useTreeSearch(term, roots)
 const closed = ref(new Set<string>())
 const menu = ref<{ p: Profile; x: number; y: number; n?: Node }>()
 const groupsDialog = ref(false),
@@ -90,105 +148,108 @@ const ddl = ref(''),
 const moving = ref<Profile>(),
   destination = ref('')
 const tree = ref<HTMLElement>()
+const exporting = ref<{ p: Profile; n: Node; data: boolean }>()
+const details = ref<{ p: Profile; n: Node; text: string }>()
+const accounts = ref<Profile>()
+const browser = ref<{ p: Profile; n: Node; editing: boolean }>()
+function browse(p: Profile, n: Node, editing = false) {
+  browser.value = { p, n, editing }
+}
+function openFromBrowser(n: Node) {
+  const p = browser.value!.p
+  browser.value = undefined
+  click(p, n)
+}
+function browseScope(p: Profile, n: Node) {
+  if (n.kind !== 'group') return browse(p, n)
+  const kind = n.parentKind ?? (p.kind === 'postgres' && n.schema ? 'schema' : 'database')
+  browse(p, { ...n, kind, label: n.parent || n.schema || n.db })
+}
+async function editView(p: Profile, n: Node) {
+  if (p.readOnly || n.system || n.kind !== 'view') return
+  try {
+    const ddl = await run<string>(p.id, n.db, {
+      action: 'ddl',
+      table: { schema: n.schema, name: n.label },
+    })
+    // Preserve the server's DEFINER, SQL SECURITY and CHECK OPTION clauses.
+    if (!/^CREATE\s+(?:ALGORITHM|DEFINER|SQL SECURITY|VIEW)\b/i.test(ddl))
+      throw Error('视图定义已变更，请刷新后重试')
+    queryAt(p, n, ddl.replace(/^CREATE\s+/i, 'CREATE OR REPLACE '))
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
 function hide() {
   menu.value = undefined
 }
-onMounted(() => window.addEventListener('click', hide))
-onBeforeUnmount(() => window.removeEventListener('click', hide))
+function outside(event: PointerEvent) {
+  if (menu.value && !menuEl.value?.contains(event.target as HTMLElement)) hide()
+}
+function escape(event: KeyboardEvent) {
+  if (event.key === 'Escape' && menu.value) {
+    hide()
+    event.stopPropagation()
+  }
+}
+onMounted(() => {
+  window.addEventListener('click', hide)
+  window.addEventListener('pointerdown', outside, true)
+  window.addEventListener('keydown', escape, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('click', hide)
+  window.removeEventListener('pointerdown', outside, true)
+  window.removeEventListener('keydown', escape, true)
+})
+const menuEl = ref<HTMLElement>()
 function context(e: MouseEvent, p: Profile, n?: Node) {
   menu.value = {
     p,
     n,
     x: Math.max(4, Math.min(e.clientX, window.innerWidth - 202)),
-    y: Math.max(4, Math.min(e.clientY, window.innerHeight - (n ? 320 : 420))),
+    y: e.clientY,
+  }
+  void nextTick(() => {
+    if (menu.value && menuEl.value)
+      menu.value.y = Math.max(4, Math.min(e.clientY, window.innerHeight - menuEl.value.offsetHeight - 6))
+  })
+}
+async function build(p: Profile, previous?: Node[]) {
+  if (!previous) closed.value.delete(p.id)
+  const nodes = makeRoots(p)
+  roots.value[p.id] = nodes
+  const before = new Map(previous?.map((n) => [n.db, n]))
+  for (const n of nodes) {
+    if (roots.value[p.id] !== nodes) return
+    const prior = before.get(n.db)
+    if (n.kind === 'database' && (prior?.expanded ?? n.db === defaultDatabase(p)))
+      await openNode(p, n, prior)
   }
 }
-async function expand(p: Profile, node: Node) {
-  if (node.kind === 'field' || node.loading) return
-  if (node.children) {
-    node.expanded = !node.expanded
-    return
-  }
-  const { db, schema } = node
-  node.loading = true
-  try {
-    if (node.kind === 'database' && p.kind === 'postgres') {
-      const schemas = await run<string[][]>(p.id, db, { action: 'schemas' })
-      node.children = schemas.map(([label]) => ({ kind: 'schema', label, db, schema: label }))
-    } else if (node.kind === 'database' || node.kind === 'schema') {
-      const objects = await run<string[][]>(p.id, db, { action: 'objects', schema })
-      node.children = ([false, true] as const).map((view) => ({
-        label: view ? '视图' : '表',
-        kind: view ? 'views' : 'tables',
-        db,
-        schema,
-        expanded: !view,
-        children: objects
-          .filter((o) => (o[1] === 'VIEW') === view)
-          .map((o) => ({ label: o[0], kind: view ? 'view' : 'table', schema, db })),
-      }))
-      if (!objects.length) return
-      const snapshot = node.children
-      void catalog(p, db, schema)
-        .then((data) => {
-          if (node.children !== snapshot) return
-          const tables = new Map(node.children?.flatMap((g) => g.children ?? []).map((t) => [t.label, t]))
-          for (const [name, field, ty, comment, description] of data) {
-            const t = tables.get(name)
-            if (t) {
-              if (description) t.comment = description
-              ;(t.fields ??= []).push({
-                label: field,
-                kind: 'field',
-                schema,
-                db,
-                ty,
-                comment: comment ?? '',
-                parent: name,
-              })
-            }
-          }
-        })
-        .catch(() => {})
-    } else {
-      const cols = await run<Column[]>(p.id, db, { action: 'columns', table: { schema, name: node.label } })
-      node.children = cols.map((c) => ({
-        label: c.name,
-        kind: 'field',
-        db,
-        schema,
-        pk: c.pk,
-        ty: c.ty,
-        comment: c.comment,
-        parent: node.label,
-      }))
-    }
-    node.expanded = true
-  } catch (e) {
-    notify(message(e), true)
-  } finally {
-    node.loading = false
-  }
-}
-function build(p: Profile) {
-  closed.value.delete(p.id)
-  roots.value[p.id] = (w.databases[p.id] ?? []).map((db) => ({
-    db,
-    schema: db,
-    kind: 'database',
-    label: db,
-  }))
-  const preferred = roots.value[p.id].find((n) => n.db === defaultDatabase(p))
-  if (preferred)
-    void expand(p, preferred).then(() => {
-      const preferredSchema = preferred.children?.find((n) => n.kind === 'schema' && n.label === p.schema)
-      if (preferredSchema && !preferredSchema.expanded) void expand(p, preferredSchema)
-    })
-}
+watch(
+  () => w.library,
+  () => {
+    for (const p of profiles.value)
+      for (const db of roots.value[p.id] || []) {
+        const group = db.children?.find((n) => n.group === 'queries')
+        if (group?.children) group.children = savedQueries(p, db.db)
+      }
+  },
+  { deep: true },
+)
 watch(
   () => [...w.online],
   (ids) => {
-    for (const id of Object.keys(roots.value)) if (!ids.includes(id)) delete roots.value[id]
+    for (const id of Object.keys(roots.value))
+      if (!ids.includes(id)) {
+        delete roots.value[id]
+        if (accounts.value?.id === id) accounts.value = undefined
+        if (browser.value?.p.id === id) browser.value = undefined
+        if (exporting.value?.p.id === id) exporting.value = undefined
+        if (details.value?.p.id === id) details.value = undefined
+        if (menu.value?.p.id === id) hide()
+      }
     for (const p of profiles.value) if (ids.includes(p.id) && !roots.value[p.id]) build(p)
   },
   { immediate: true },
@@ -200,36 +261,30 @@ async function refresh() {
   try {
     for (const p of profiles.value)
       if (w.online.has(p.id)) {
-        await reloadDbs(p)
-        build(p)
+        try {
+          await reloadDbs(p)
+          if (w.online.has(p.id)) await build(p, roots.value[p.id])
+        } catch (e) {
+          notify(message(e), true)
+        }
       }
-  } catch (e) {
-    notify(message(e), true)
   } finally {
     refreshing.value = false
   }
 }
 watch(() => w.revision, refresh)
-function flat(nodes: Node[], query: string, depth = 1): { node: Node; depth: number }[] {
-  return nodes.flatMap((node) => {
-    const match = [node.label, node.comment].join(' ').toLowerCase().includes(query)
-    const children =
-      node.children && (query || node.expanded)
-        ? flat(node.children, match ? '' : query, depth + 1)
-        : query && !match && node.fields
-          ? flat(node.fields, query, depth + 1)
-          : []
-    return match || children.length ? [{ node, depth }, ...children] : []
-  })
+function toggleDisplay(p: Profile) {
+  p.simpleTree = !p.simpleTree
+  if (w.online.has(p.id)) void build(p, roots.value[p.id])
 }
 const items = computed(() =>
   profiles.value
     .map((p) => {
       const query = term.value.trim().toLowerCase(),
         match = [p.name, p.group, p.note, p.host].join(' ').toLowerCase().includes(query)
-      return { p, match, rows: flat(roots.value[p.id] ?? [], match ? '' : query) }
+      return { p, match, nodes: searchNodes(p, match ? '' : query) }
     })
-    .filter((i) => (!onlyOnline.value || w.online.has(i.p.id)) && (i.match || i.rows.length))
+    .filter((i) => (!onlyOnline.value || w.online.has(i.p.id)) && (i.match || i.nodes.length))
     .sort((a, b) => Number(!!b.p.pinned) - Number(!!a.p.pinned)),
 )
 function onRoot(p: Profile) {
@@ -240,9 +295,49 @@ function onRoot(p: Profile) {
   else closed.value.add(p.id)
 }
 function click(p: Profile, n: Node) {
-  choose(p.id, n.db, n.kind === 'database' ? p.schema : n.schema)
-  if (n.kind === 'table' || n.kind === 'view') openTable(p.id, n.db, { name: n.label, schema: n.schema })
+  if (n.kind === 'snippet' && n.snippet) return openSnippet(n.snippet)
+  if (n.kind === 'users') {
+    accounts.value = p
+    return
+  }
+  choose(p.id, n.db, n.kind === 'database' && n.db === defaultDatabase(p) ? p.schema : n.schema)
+  if (isRelation(n)) openTable(p.id, n.db, { name: n.label, schema: n.schema })
+  else if (n.kind === 'object' || n.kind === 'field') void inspect(p, n)
   else void expand(p, n)
+}
+async function inspect(p: Profile, n: Node) {
+  let text = [
+    n.ty,
+    n.pk && '主键',
+    n.column?.nullable === false && '非空',
+    n.column?.generated && '自动生成',
+    n.column?.default != null && '默认值 ' + n.column.default,
+    n.detail,
+    n.comment,
+  ]
+    .filter(Boolean)
+    .join('\n')
+  const group = n.group
+  if (
+    group &&
+    (group === 'functions' ||
+      group === 'procedures' ||
+      group === 'events' ||
+      (group === 'triggers' && p.kind === 'mysql'))
+  ) {
+    try {
+      text = await run<string>(p.id, n.db, {
+        action: 'objectSource',
+        group,
+        schema: n.schema,
+        name: n.name || n.label,
+        identity: n.identity,
+      })
+    } catch (e) {
+      text = [text, message(e)].filter(Boolean).join('\n\n')
+    }
+  }
+  if (w.online.has(p.id)) details.value = { p, n, text: text || n.label }
 }
 function selected(p: Profile, n: Node) {
   const t = active.value
@@ -251,7 +346,7 @@ function selected(p: Profile, n: Node) {
     t.db === n.db &&
     t.table?.schema === n.schema &&
     t.table?.name === n.label &&
-    (n.kind === 'table' || n.kind === 'view')
+    isRelation(n)
   )
 }
 const sections = computed(() => {
@@ -260,15 +355,15 @@ const sections = computed(() => {
     .map((path) => ({
       path,
       indent: Math.max(0, path.split('/').length - 1) * 12,
+      hidden: !term.value && !onlyOnline.value && w.folded.some((f) => path.startsWith(f + '/')),
       folded: !term.value && w.folded.includes(path),
       entries: items.value.filter(({ p }) => (p.group || '') === path),
     }))
     .filter(
       (g) =>
         !g.path ||
-        (!term.value && !onlyOnline.value
-          ? !w.folded.some((f) => g.path.startsWith(f + '/'))
-          : items.value.some(({ p }) => p.group === g.path || p.group?.startsWith(g.path + '/'))),
+        (!term.value && !onlyOnline.value) ||
+        items.value.some(({ p }) => p.group === g.path || p.group?.startsWith(g.path + '/')),
     )
 })
 function toggle(path: string) {
@@ -338,7 +433,7 @@ function shift(p: Profile, d: number) {
   w.profiles.splice(j, 0, p)
 }
 function queryAt(p: Profile, n?: Node, sql = '') {
-  const schema = n && n.kind !== 'database' ? n.schema : p.schema
+  const schema = n && n.kind !== 'database' ? n.schema : n && n.db !== defaultDatabase(p) ? '' : p.schema
   newQuery(sql, p.id, n?.db ?? defaultDatabase(p), schema ?? '')
 }
 function pathOf(p: Profile, n: Node) {
@@ -401,24 +496,38 @@ async function locate() {
   if (p && t.table) {
     const db = roots.value[p.id]?.find((n) => n.db === t.db)
     if (db) {
-      if (!db.expanded) await expand(p, db)
-      const n = p.kind === 'postgres' ? db.children?.find((n) => n.label === t.table?.schema) : db
-      if (n && !n.expanded) await expand(p, n)
-      const folder = n?.children?.find((n) => n.children?.some((c) => c.label === t.table?.name))
-      if (folder) folder.expanded = true
+      await openNode(p, db)
+      const n =
+        p.kind === 'postgres'
+          ? db.children?.find((n) => n.kind === 'schema' && n.label === t.table?.schema)
+          : db
+      if (n) await openNode(p, n)
+      for (const folder of n?.children ?? []) {
+        if (!['tables', 'views', 'materialized'].includes(folder.group || '')) continue
+        const folded = !folder.expanded
+        await openNode(p, folder)
+        while (folder.more && !folder.error && !folder.children?.some((c) => c.label === t.table?.name))
+          await openNode(p, folder, undefined, true)
+        if (folder.children?.some((c) => c.label === t.table?.name)) break
+        if (folded) folder.expanded = false
+      }
     }
   }
-  setTimeout(() =>
-    tree.value
-      ?.querySelector('.selected,.branch.current:not(:has(.selected)) .root')
-      ?.scrollIntoView({ block: 'center' }),
-  )
+  await nextTick()
+  const row = tree.value?.querySelector('.selected,.branch.current:not(:has(.selected)) .root')
+  const branch = row?.closest('.fold-enter-active')
+  if (branch) {
+    // Vue applies the transition target on the second frame. Until the branch
+    // has its full height the tree cannot scroll to rows near its end.
+    await new Promise(requestAnimationFrame)
+    await new Promise(requestAnimationFrame)
+    await Promise.allSettled(branch.getAnimations().map((animation) => animation.finished))
+  }
+  if (active.value === t && row?.isConnected) row.scrollIntoView({ block: 'center' })
 }
 async function localRefresh(p: Profile, n: Node) {
   forgetCatalog()
-  n.children = undefined
-  n.fields = undefined
-  await expand(p, n)
+  await openNode(p, n, { ...n })
 }
 function lineage(p: Profile, n: Node, dependencies = false) {
   void inspectLineage(
@@ -460,11 +569,21 @@ function lineage(p: Profile, n: Node, dependencies = false) {
         <ListFilter />
       </button>
     </div>
+    <div class="search-scope" v-if="term.trim() && w.online.size">
+      <label class="remember">
+        <input type="checkbox" v-model="allDatabases" />
+        全部可见库
+      </label>
+      <span class="grow" />
+      <LoaderCircle v-if="results.some((r) => r.busy)" class="spin" />
+      <small v-else class="sub">{{ results.length }} 个库</small>
+    </div>
     <div class="tree" ref="tree" @dragover.prevent @drop.prevent="drop('')">
-      <template v-for="g of sections" :key="g.path">
+      <Fold v-for="g of sections" :key="g.path" :open="!g.hidden">
         <div
           v-if="g.path"
           class="tree-row group"
+          :aria-expanded="!g.folded"
           :class="{ drop: over === 'g' + g.path }"
           :style="{ paddingLeft: 5 + g.indent + 'px' }"
           @click="toggle(g.path)"
@@ -482,9 +601,9 @@ function lineage(p: Profile, n: Node, dependencies = false) {
           </button>
           <button class="icon more" title="管理分组" @click.stop="editGroup(g.path)"><Ellipsis /></button>
         </div>
-        <template v-if="!g.folded">
+        <Fold :open="!g.folded">
           <div
-            v-for="{ p, rows } in g.entries"
+            v-for="{ p, nodes } in g.entries"
             :key="p.id"
             class="branch"
             :class="{ current: active?.id === p.id }"
@@ -492,6 +611,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
           >
             <div
               class="tree-row root"
+              :aria-expanded="w.online.has(p.id) && (!closed.has(p.id) || !!term)"
               :title="
                 [p.name, p.note, p.host && p.user + '@' + p.host + ':' + p.port, w.servers[p.id]?.version]
                   .filter(Boolean)
@@ -520,45 +640,90 @@ function lineage(p: Profile, n: Node, dependencies = false) {
                 <Ellipsis />
               </button>
             </div>
-            <template v-if="!closed.has(p.id) || term">
-              <div
-                v-for="({ node: n, depth }, i) in rows"
-                :key="i"
-                class="tree-row"
-                :class="{ selected: selected(p, n) }"
-                :style="{ paddingLeft: 5 + depth * 16 + 'px' }"
-                :title="[n.label, n.ty, n.comment].filter(Boolean).join(' · ')"
-                @contextmenu.prevent="context($event, p, n)"
-                @click="click(p, n)"
-              >
-                <LoaderCircle v-if="n.loading" class="chev spin" />
-                <ChevronRight
-                  v-else-if="n.kind !== 'field'"
-                  class="chev"
-                  :class="{ rotated: n.expanded }"
-                  @click.stop="expand(p, n)"
-                />
-                <span v-else class="chev" />
-                <Database v-if="n.kind === 'database'" class="amber" />
-                <component
-                  :is="n.expanded ? FolderOpen : FolderClosed"
-                  v-else-if="n.kind === 'schema'"
-                  class="blue"
-                />
-                <Eye v-else-if="n.kind === 'view' || n.kind === 'views'" class="violet" />
-                <Table2 v-else-if="n.kind === 'tables' || n.kind === 'table'" class="green" />
-                <KeyRound v-else-if="n.pk" class="amber" />
-                <Columns2 v-else class="blue" />
-                <span class="name">{{ n.label }}</span>
-                <small v-if="n.kind === 'tables' || n.kind === 'views'">{{ n.children?.length }}</small>
-                <small class="name sub" v-if="n.comment">{{ n.comment }}</small>
-                <small v-if="n.ty" class="name sub">{{ n.ty }}</small>
-              </div>
-            </template>
+            <Fold :open="!!nodes.length && (!closed.has(p.id) || !!term)">
+              <TreeNodes :profile="p" :nodes :depth="1" v-slot="{ node: n, depth, status }">
+                <button
+                  v-if="status"
+                  class="tree-status"
+                  :class="{ danger: status === 'error' }"
+                  :disabled="status === 'empty'"
+                  :style="{ paddingLeft: 16 + depth * 13 + 'px' }"
+                  :title="n.error"
+                  @click="openNode(p, n, undefined, !!n.more)"
+                >
+                  <TriangleAlert v-if="status === 'error'" />
+                  <small v-if="inlineGroup(p, n)">{{ n.label }}</small>
+                  <span class="name">
+                    {{
+                      status === 'empty'
+                        ? '暂无可见对象'
+                        : status === 'more'
+                          ? '加载更多…'
+                          : '重试 · ' + n.error
+                    }}
+                  </span>
+                </button>
+                <div
+                  v-else
+                  class="tree-row"
+                  :data-kind="n.kind"
+                  :aria-expanded="expandable(n) ? !!n.expanded : undefined"
+                  :class="{ selected: selected(p, n) }"
+                  :style="{ paddingLeft: 5 + depth * 13 + 'px' }"
+                  :title="[n.label, n.ty, n.comment].filter(Boolean).join(' · ')"
+                  @contextmenu.prevent="context($event, p, n)"
+                  @click="click(p, n)"
+                >
+                  <LoaderCircle v-if="n.loading" class="chev spin" />
+                  <ChevronRight
+                    v-else-if="expandable(n)"
+                    class="chev"
+                    :class="{ rotated: n.expanded }"
+                    @click.stop="expand(p, n)"
+                  />
+                  <span v-else class="chev" />
+                  <Database v-if="n.kind === 'database'" class="amber" />
+                  <component
+                    :is="n.expanded ? FolderOpen : FolderClosed"
+                    v-else-if="n.kind === 'schema'"
+                    class="blue"
+                  />
+                  <Users v-else-if="n.kind === 'users'" />
+                  <FileText v-else-if="n.kind === 'snippet'" class="blue" />
+                  <Eye v-else-if="n.kind === 'view'" class="violet" />
+                  <Layers v-else-if="n.kind === 'materializedView'" class="violet" />
+                  <Table2 v-else-if="n.kind === 'table'" class="green" />
+                  <component v-else-if="n.group" :is="icons[n.group]" :class="tones[n.group] || 'blue'" />
+                  <KeyRound v-else-if="n.pk" class="amber" />
+                  <Columns2 v-else class="blue" />
+                  <span class="name">{{ n.label }}</span>
+                  <Pin v-if="pinned(p, n)" class="pin" />
+                  <small v-if="n.kind === 'group' && n.children">
+                    {{ n.children.length }}{{ n.more ? '+' : '' }}
+                  </small>
+                  <small class="name sub" v-if="n.comment || n.ty">
+                    {{ [n.ty, n.comment].filter(Boolean).join(' · ') }}
+                  </small>
+                </div>
+              </TreeNodes>
+            </Fold>
           </div>
-        </template>
+        </Fold>
+      </Fold>
+      <template v-for="r of results" :key="JSON.stringify([r.id, r.db])">
+        <button
+          v-if="!r.busy && (r.error || r.more)"
+          class="tree-status"
+          :title="r.error"
+          @click="fetchPage(r)"
+        >
+          <span class="name">{{ r.db }} · {{ r.error ? '检索失败，重试' : '加载更多结果…' }}</span>
+        </button>
       </template>
-      <div v-if="!items.length && (!allGroups.length || term || onlyOnline)" class="tree-empty">
+      <div
+        v-if="!items.length && !results.some((r) => r.busy) && (!allGroups.length || term || onlyOnline)"
+        class="tree-empty"
+      >
         <span>{{ term || onlyOnline ? '没有匹配的对象' : '暂无连接' }}</span>
         <button v-if="!term" class="link" @click="w.connection = {}">
           <Plus />
@@ -567,9 +732,14 @@ function lineage(p: Profile, n: Node, dependencies = false) {
       </div>
     </div>
     <Teleport to="body">
-      <div class="menu db-menu" v-if="menu" :style="{ top: menu.y + 'px', left: menu.x + 'px' }">
+      <div
+        class="menu db-menu"
+        ref="menuEl"
+        v-if="menu"
+        :style="{ top: menu.y + 'px', left: menu.x + 'px' }"
+      >
         <template v-if="menu.n">
-          <button @click="queryAt(menu.p, menu.n)">
+          <button v-if="menu.n.kind !== 'users'" @click="queryAt(menu.p, menu.n)">
             <FilePlus2 />
             新建查询
           </button>
@@ -580,10 +750,46 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             <Pin />
             设为默认{{ menu.n.kind === 'schema' ? '模式' : '数据库' }}
           </button>
-          <template v-if="['table', 'view'].includes(menu.n.kind)">
+          <button
+            v-if="['database', 'schema', 'group'].includes(menu.n.kind)"
+            @click="browseScope(menu.p, menu.n)"
+          >
+            <ListTree />
+            {{ menu.n.parent ? '预览结构' : '对象浏览器' }}
+          </button>
+          <button v-if="isRelation(menu.n)" @click="exporting = { p: menu.p, n: menu.n, data: true }">
+            <Download />
+            导出数据
+          </button>
+          <button
+            v-if="isRelation(menu.n) || ['database', 'schema'].includes(menu.n.kind)"
+            @click="exporting = { p: menu.p, n: menu.n, data: false }"
+          >
+            <FileCode2 />
+            导出结构
+          </button>
+          <template v-if="isRelation(menu.n)">
             <button @click="click(menu.p, menu.n)">
               <Table2 />
               打开数据
+            </button>
+            <button @click="browse(menu.p, menu.n)">
+              <ListTree />
+              预览结构
+            </button>
+            <button
+              v-if="menu.n.kind === 'table' && !menu.p.readOnly"
+              @click="browse(menu.p, menu.n, true)"
+            >
+              <SquarePen />
+              编辑结构
+            </button>
+            <button
+              v-if="menu.n.kind === 'view' && !menu.n.system && !menu.p.readOnly"
+              @click="editView(menu.p, menu.n)"
+            >
+              <SquarePen />
+              编辑视图
             </button>
             <button @click="definition(menu.p, menu.n)">
               <FileCode2 />
@@ -602,7 +808,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             </button>
             <hr />
             <button
-              v-for="action of menu.n.kind === 'view' || menu.p.readOnly
+              v-for="action of menu.n.kind !== 'table' || menu.p.readOnly
                 ? ['SELECT']
                 : ['SELECT', 'INSERT', 'UPDATE', 'DELETE']"
               :key="action"
@@ -613,14 +819,22 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             </button>
           </template>
           <hr />
-          <button @click="copy(menu.n.label)">
+          <button v-if="canPin(menu.n)" @click="togglePin(menu.p, menu.n)">
+            <Pin />
+            {{ pinned(menu.p, menu.n) ? '取消置顶' : '置顶对象' }}
+          </button>
+          <button
+            v-if="['field', 'object', 'snippet', 'users'].includes(menu.n.kind)"
+            @click="click(menu.p, menu.n)"
+          >
+            <FileSearch />
+            {{ menu.n.kind === 'snippet' ? '打开查询' : '查看详情' }}
+          </button>
+          <button @click="copy(menu.n.name || menu.n.label)">
             <Copy />
             复制名称
           </button>
-          <button
-            v-if="['database', 'schema', 'table', 'view'].includes(menu.n.kind)"
-            @click="localRefresh(menu.p, menu.n)"
-          >
+          <button v-if="expandable(menu.n)" @click="localRefresh(menu.p, menu.n)">
             <RefreshCw />
             刷新当前节点
           </button>
@@ -629,6 +843,14 @@ function lineage(p: Profile, n: Node, dependencies = false) {
           <button v-if="w.online.has(menu.p.id)" @click="queryAt(menu.p)">
             <FilePlus2 />
             新建查询
+          </button>
+          <button v-if="w.online.has(menu.p.id)" @click="toggleDisplay(menu.p)">
+            <ListTree />
+            {{ menu.p.simpleTree ? '分组显示对象' : '精简显示对象' }}
+          </button>
+          <button v-if="w.online.has(menu.p.id) && !menu.p.hideUsers" @click="accounts = menu.p">
+            <Users />
+            用户与权限
           </button>
           <button v-if="w.online.has(menu.p.id) || w.lost.has(menu.p.id)" @click="recover(menu.p)">
             <RefreshCcw />
@@ -701,6 +923,48 @@ function lineage(p: Profile, n: Node, dependencies = false) {
         <button class="btn primary" @click="move(moving, destination)">移动</button>
       </footer>
     </Modal>
+    <ExportObjects
+      v-if="exporting && w.online.has(exporting.p.id)"
+      :profile="exporting.p"
+      :node="exporting.n"
+      :data="exporting.data"
+      @close="exporting = undefined"
+    />
+    <ObjectBrowser
+      v-if="browser && w.online.has(browser.p.id)"
+      :profile="browser.p"
+      :node="browser.n"
+      :editing="browser.editing"
+      @open="openFromBrowser"
+      @close="browser = undefined"
+    />
+    <AccessPanel
+      v-if="accounts && w.online.has(accounts.id)"
+      :profile="accounts"
+      @close="accounts = undefined"
+    />
+    <Modal v-if="details" :title="details.n.label" :width="690" @close="details = undefined">
+      <div class="sub">
+        {{
+          [
+            details.p.name,
+            details.n.db,
+            details.n.schema !== details.n.db && details.n.schema,
+            details.n.parent,
+          ]
+            .filter(Boolean)
+            .join(' / ')
+        }}
+      </div>
+      <pre class="preview">{{ details.text }}</pre>
+      <footer>
+        <button class="btn" @click="copy(details.text)">
+          <Copy />
+          复制
+        </button>
+        <button class="btn primary" @click="details = undefined">关闭</button>
+      </footer>
+    </Modal>
     <Modal v-if="ddl" title="查看 DDL" :width="710" @close="ddl = ''">
       <pre class="preview">{{ ddl }}</pre>
       <footer>
@@ -714,6 +978,44 @@ function lineage(p: Profile, n: Node, dependencies = false) {
   </aside>
 </template>
 <style scoped>
+.search-scope {
+  display: flex;
+  align-items: center;
+  padding: 2px 9px 7px;
+  font-size: 12px;
+}
+.search-scope svg {
+  width: 13px;
+  height: 13px;
+}
+.tree-status {
+  width: 100%;
+  height: 26px;
+  color: var(--sub);
+  font-size: 12px;
+  justify-content: flex-start;
+}
+.tree-status.danger {
+  color: var(--red);
+}
+.tree-status:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.tree-row[data-kind] > span.name {
+  flex: none;
+  max-width: calc(100% - 60px);
+}
+.tree-row[data-kind] > small.name {
+  flex: 0 1 auto;
+}
+.tree-row[data-kind='field'] .chev,
+.tree-row[data-kind='object'] .chev {
+  width: 6px;
+}
+.tree-row .pin {
+  width: 12px;
+}
 .tree-tools {
   padding: 5px 6px;
   gap: 4px;

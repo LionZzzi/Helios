@@ -20,6 +20,14 @@ function layout(page: Page) {
 }
 
 async function box(locator: Locator) {
+  // Measure all panels in the same settled layout, including a resizing neighbor.
+  await locator
+    .page()
+    .locator('main')
+    .evaluate(async (main) => {
+      const transitions = main.getAnimations({ subtree: true }).filter((a) => a instanceof CSSTransition)
+      await Promise.allSettled(transitions.map((a) => a.finished))
+    })
   await expect(locator).toBeInViewport({ ratio: 1 })
   return (await locator.boundingBox())!
 }
@@ -84,6 +92,26 @@ test('主模块纵向排列，规划中的模块禁用，紧凑模式刷新后�
   }
   await show.click()
   for (const name of names) await expect(button(name)).toHaveText(name, { useInnerText: true })
+})
+
+test('隐藏模块名称后，概览和标签页都保留展开连接栏的入口', async ({ page }) => {
+  const { nav, connections, workspace, database } = layout(page)
+  const expand = workspace.getByRole('button', { name: '展开连接栏', exact: true })
+  await nav.getByRole('button', { name: '隐藏模块名称' }).click()
+  await connections.getByTitle('收起连接栏').click()
+  await expect(connections).toBeHidden()
+  await expect(expand).toBeInViewport()
+  await expect(expand.locator('svg')).toBeVisible()
+  await expect(expand).toHaveText('')
+  await expect(expand).not.toHaveAttribute('title')
+  await expect(workspace.getByTitle('打开的标签页')).toBeHidden()
+  await page.getByRole('banner').getByText('新建查询').click()
+  await expect(workspace.locator('.tab.active')).toBeVisible()
+  await expand.click()
+  await expect(connections).toBeVisible()
+  await expect(database).toHaveAttribute('aria-expanded', 'true')
+  await expect(expand).toBeHidden()
+  await expect(workspace.locator('.tab.active')).toBeVisible()
 })
 
 test('小窗口中模块按钮与 ⌘B 同步切换连接栏，保留对象筛选和标签', async ({ page }) => {

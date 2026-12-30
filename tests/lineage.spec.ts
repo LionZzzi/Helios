@@ -1,4 +1,5 @@
 import { openLineage, traceSql } from './lineage-input'
+import { connectTestSession } from './session'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 
 test.afterEach(async ({ page }) => {
@@ -148,7 +149,9 @@ test('字段视图随补充和重新分析同步更新，表级视图上游不�
   await expect(area.locator('.wire.database')).toHaveCount(0)
   await expect(area.locator('.wire')).toHaveCount(4)
   await button('字段 main.orders.amount').click()
+  await button('展开详情').click()
   await expect(details.locator('tr.highlight')).toContainText('amount')
+  await button('收起详情').click()
   await button('仅看静态').click()
   await expect(button('字段 main.orders.amount')).toHaveCount(0)
   await expect(button('清除高亮')).toHaveCount(0)
@@ -159,7 +162,9 @@ test('字段视图随补充和重新分析同步更新，表级视图上游不�
   await button('补充元数据').click()
   await expect(area.locator('.wire.database')).toHaveCount(8)
   await button('字段 查询结果.amount').click()
+  await button('展开详情').click()
   await expect(details.locator('tr.highlight')).toContainText('orders.amount')
+  await button('收起详情').click()
   await button('仅看静态').click()
   await expect(area.locator('.wire')).toHaveCount(0)
   await expect(button('字段 查询结果.amount')).toHaveCount(0)
@@ -213,6 +218,74 @@ test('血缘编辑器默认留空，重新分析可查看字段表达式，语�
   await expect(area.getByRole('alert')).toBeVisible()
   await expect(button('products')).toHaveCount(0)
   await expect(button('查询结果')).toHaveCount(0)
+})
+
+test('数据库补充默认收起，手动展开后记住选择，收起仍可补充和刷新', async ({ page }) => {
+  await openLineage(page, traceSql, true)
+  const { area, button } = lineage(page)
+  const toggle = button('数据库补充')
+  const config = area.getByLabel('补充数据库')
+  const editor = area.locator('.lineage-editor')
+  const height = (await editor.boundingBox())!.height
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(toggle).toContainText('main')
+  await expect(config).toBeHidden()
+  await toggle.press('Enter')
+  await expect(config).toBeVisible()
+  await expect(button('管理连接')).toBeVisible()
+  expect((await editor.boundingBox())!.height).toBeLessThan(height)
+
+  await page.reload()
+  await page.locator('.tree-row.root').click()
+  await page.locator('.root .online').waitFor()
+  await moduleButton(page, '血缘分析').click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(config).toBeVisible()
+  await toggle.press('Space')
+  await expect(config).toBeHidden()
+  expect((await editor.boundingBox())!.height).toBe(height)
+  await replaceSql(area.getByLabel('血缘 SQL'), 'SELECT * FROM orders')
+  await button('静态分析').click()
+  await button('补充元数据').click()
+  await expect(toggle).toContainText('已匹配 1 个对象')
+  await button('刷新元数据').click()
+  await expect(toggle).toContainText('已匹配 1 个对象')
+  await expect(config).toBeHidden()
+  expect((await editor.boundingBox())!.height).toBe(height)
+})
+
+test('收起时可停止补充，全部失败自动展开，重试成功恢复手动选择', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 560 })
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  let reads = 0
+  await connectTestSession(page, async (request) => {
+    if (request.action === 'objects') return []
+    if (request.action !== 'lineageMetadata') throw Error(request.action)
+    reads++
+    if (reads === 1) await pending
+    else if (reads === 2) throw Error('无权读取字段')
+    return { kind: 'table', columns: [{ name: 'id', ty: 'int' }], dependencies: [] }
+  })
+  await moduleButton(page, '血缘分析').click()
+  const { area, button, editor } = lineage(page)
+  const toggle = button('数据库补充')
+  await replaceSql(editor, 'SELECT * FROM orders')
+  await editor.press('Meta+Enter')
+  await button('补充元数据').click()
+  await expect.poll(() => reads).toBe(1)
+  await button('停止补充').click()
+  finish()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await button('补充元数据').click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(area.getByRole('alert')).toHaveText('无权读取字段')
+  await button('刷新元数据').click()
+  await expect(toggle).toContainText('已匹配 1 个对象')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(area.getByRole('alert')).toHaveCount(0)
 })
 
 test('连接后按需补充视图上游，切换显示可恢复，修改 SQL 后清除补充', async ({ page }) => {
@@ -323,14 +396,17 @@ test('复用在线 PostgreSQL 连接，仅请求元数据，读取失败仍保�
   await page.getByRole('button', { name: '分析血缘' }).click()
   const { area, button, details } = lineage(page)
   await expect(button('daily_sales')).toBeVisible()
+  await button('数据库补充').click()
   const connection = area.getByLabel('补充连接')
   await expect(connection).toHaveValue('pg')
   await expect(connection.locator('option[value="other"]')).toHaveCount(0)
   await expect(area.getByLabel('补充数据库')).toHaveValue('shop')
   await expect(area.getByLabel('默认模式')).toHaveValue('reports')
   expect(actions).toHaveLength(before)
+  await button('数据库补充').click()
   await button('补充元数据').click()
   await expect(button('reports.sales_log')).toBeVisible()
+  await expect(button('数据库补充')).toContainText('已匹配 2 · 未匹配 1')
   const after = actions.length
   await button('备注').click()
   await expect(button('reports.sales_log')).toContainText('sales_log')
@@ -379,6 +455,8 @@ test('通配符和多表未限定列单独展示补充来源，断开后仅保�
   await expect(details).not.toContainText('created_at')
   await expect(button('显示补充')).toHaveCount(0)
   await expect(button('管理连接')).toBeVisible()
+  await expect(area.getByText('未连接', { exact: true })).toBeVisible()
+  await expect(button('数据库补充')).toHaveCount(0)
 })
 
 test('切换目标库后迟到的 MySQL 元数据不能覆盖现有血缘图', async ({ page }) => {
@@ -438,6 +516,7 @@ test('切换目标库后迟到的 MySQL 元数据不能覆盖现有血缘图', a
   await button('静态分析').click()
   await button('补充元数据').click()
   await expect.poll(() => requests.length).toBe(1)
+  await button('数据库补充').click()
   await area.getByLabel('补充数据库').selectOption('archive')
   await button('补充元数据').click()
   await expect(details).toContainText('archive_only')
@@ -480,7 +559,7 @@ test('补充后切换图谱标签，字段备注区分直接投影与计算，�
   await expect(alias).toHaveAttribute('title', /orders\.customer_id.*客户编号/s)
   await expect(details.locator('tr.highlight')).toContainText('沿用源字段备注')
   const amount = details.getByRole('row').filter({ hasText: 'total' })
-  await expect(amount.locator('td').nth(1)).toHaveText('—')
+  await expect(amount).not.toContainText('沿用源字段备注')
   await expect(amount).toContainText('来源备注')
   await expect(amount).toContainText('订单金额')
   await expect(total).toHaveAttribute('title', /来源备注.*orders\.amount.*订单金额/)

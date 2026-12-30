@@ -56,7 +56,7 @@ export type DiagramNode = LineageNode & {
   catalogSchema?: string
   incompleteDownstream?: boolean
 }
-export type DiagramEdge = LineageEdge & { origin?: 'database' }
+export type DiagramEdge = LineageEdge & { origin?: 'database'; via?: string[] }
 export const labelModes = { name: '名称', comment: '备注', both: '名称+备注' } as const
 export type LabelMode = keyof typeof labelModes
 export const objectName = (node: LineageNode) =>

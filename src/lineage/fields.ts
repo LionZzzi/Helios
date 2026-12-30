@@ -86,7 +86,7 @@ export function fieldGraph(nodes: DiagramNode[], includeConditions = false) {
       if (
         field.name === '*' &&
         node.kind !== 'table' &&
-        node.kind !== 'view' &&
+        (node.kind !== 'view' || node.write === 'CREATE') &&
         field.sources.length === 1 &&
         source.column === '*' &&
         !field.unresolved?.length
@@ -277,8 +277,7 @@ export function traceField(graph: FieldGraph, start: FieldRow) {
       }
     }
   }
-  const traced = new Set<DiagramEdge>()
-  for (const link of graph.links)
-    if (!link.unverified && (upstream.has(link.target) || downstream.has(link.source))) traced.add(link)
-  return { rows, links: traced }
+  const includes = (link: FieldLink) =>
+    !link.unverified && (upstream.has(link.target) || downstream.has(link.source))
+  return { rows, links: new Set<DiagramEdge>(graph.links.filter(includes)), includes }
 }

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ChevronRight, Waypoints } from '@lucide/vue'
 import type { Grid } from '../types'
+import Fold from './Fold.vue'
 const props = defineProps<{ grid: Grid }>()
 type Step = {
   id: number
@@ -90,15 +91,12 @@ const steps = computed(() => {
   return out
 })
 const max = computed(() => Math.max(1, ...steps.value.map((s) => s.cost)))
-const visible = computed(() => {
-  const hidden = new Set<number>()
-  return steps.value.filter((s) => {
-    if (closed.value.has(s.parent) || hidden.has(s.parent)) {
-      hidden.add(s.id)
-      return false
-    }
-    return true
-  })
+const hidden = computed(() => {
+  const ids = new Set<number>()
+  for (const step of steps.value) {
+    if (closed.value.has(step.parent) || ids.has(step.parent)) ids.add(step.id)
+  }
+  return ids
 })
 </script>
 <template>
@@ -111,29 +109,32 @@ const visible = computed(() => {
       <span>预估行数</span>
       <span>预估成本</span>
     </div>
-    <div class="step" v-for="s in visible" :key="s.id">
-      <div class="line" :style="{ paddingLeft: s.depth * 18 + 'px' }">
-        <button
-          v-if="steps[s.id + 1]?.parent === s.id"
-          class="icon"
-          title="展开或折叠"
-          @click="closed.has(s.id) ? closed.delete(s.id) : closed.add(s.id)"
-        >
-          <ChevronRight :class="{ rotated: !closed.has(s.id) }" />
-        </button>
-        <i v-else />
-        <div>
-          <strong :class="/seq scan|^scan|^all$/i.test(s.title) ? 'amber' : 'blue'">{{ s.title }}</strong>
-          {{ s.target }}
-          <small v-if="s.detail">{{ s.detail }}</small>
+    <Fold v-for="s in steps" :key="s.id" :open="!hidden.has(s.id)">
+      <div class="step">
+        <div class="line" :style="{ paddingLeft: s.depth * 18 + 'px' }">
+          <button
+            v-if="steps[s.id + 1]?.parent === s.id"
+            class="icon"
+            title="展开或折叠"
+            :aria-expanded="!closed.has(s.id)"
+            @click="closed.has(s.id) ? closed.delete(s.id) : closed.add(s.id)"
+          >
+            <ChevronRight class="chev" :class="{ rotated: !closed.has(s.id) }" />
+          </button>
+          <i v-else />
+          <div>
+            <strong :class="/seq scan|^scan|^all$/i.test(s.title) ? 'amber' : 'blue'">{{ s.title }}</strong>
+            {{ s.target }}
+            <small v-if="s.detail">{{ s.detail }}</small>
+          </div>
         </div>
+        <span>{{ s.rows?.toLocaleString() ?? '—' }}</span>
+        <span class="cost">
+          <b :style="{ width: (s.cost / max) * 100 + '%' }" />
+          {{ s.cost || '—' }}
+        </span>
       </div>
-      <span>{{ s.rows?.toLocaleString() ?? '—' }}</span>
-      <span class="cost">
-        <b :style="{ width: (s.cost / max) * 100 + '%' }" />
-        {{ s.cost || '—' }}
-      </span>
-    </div>
+    </Fold>
     <p v-if="!steps.length" class="sub">未返回执行计划，请切换到数据表查看。</p>
   </div>
 </template>

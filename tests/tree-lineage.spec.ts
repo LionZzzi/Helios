@@ -9,7 +9,7 @@ async function analyzeFromTree(page: Page, name: string) {
   return { area, canvas: area.getByLabel('血缘画布') }
 }
 
-test('从对象树分析 PostgreSQL 视图，自动展开星号并按定义追踪改名字段', async ({ page }) => {
+test('从对象树分析 PostgreSQL 视图，按定义追踪改名字段并保留可编辑的静态血缘', async ({ page }) => {
   const actions: string[] = []
   const view = { schema: 'inventory', name: 'v_low_stock' }
   const source = { schema: 'inventory', name: 'suppliers' }
@@ -49,29 +49,142 @@ test('从对象树分析 PostgreSQL 视图，自动展开星号并按定义追�
   await page.locator('.tree').getByText('inventory', { exact: true }).click()
   await page.locator('.tree').getByText('视图', { exact: true }).click()
   const { area, canvas } = await analyzeFromTree(page, view.name)
-  await expect(area.getByLabel('血缘 SQL')).toHaveText('SELECT * FROM "inventory"."v_low_stock"')
-  await expect(canvas.locator('.wire.database')).toHaveCount(4)
+  const editor = area.getByLabel('血缘 SQL')
+  await expect(editor).toContainText('CREATE VIEW "inventory"."v_low_stock" AS')
+  await expect(canvas.locator('.wire')).toHaveCount(2)
   await expect(canvas).not.toContainText('未展开')
   await expect(area.getByLabel('解析视图定义')).toBeChecked()
   await expect(canvas.getByRole('button', { name: 'inventory.v_low_stock', exact: true })).toHaveAttribute(
     'aria-pressed',
     'true',
   )
-  await expect(area.getByLabel('血缘详情').getByText('WHERE · inventory.suppliers.active')).toHaveCount(1)
+  await expect(area.getByLabel('血缘详情').getByText(/WHERE · inventory.suppliers.active/)).toHaveCount(1)
   await area.getByRole('button', { name: '表级血缘' }).click()
-  await expect(canvas.getByRole('button', { name: '查询结果', exact: true })).toContainText('2 个字段')
+  await expect(canvas.getByRole('button', { name: '查询结果', exact: true })).toHaveCount(0)
+  await expect(canvas.locator('.wire')).toHaveCount(1)
   await area.getByRole('button', { name: '字段血缘' }).click()
-  await canvas.getByRole('button', { name: '字段 查询结果.supplier' }).click()
-  await expect(canvas.locator('.field-row.linked code')).toHaveText(['name', 'supplier', 'supplier'])
+  await canvas.getByRole('button', { name: '字段 inventory.v_low_stock.supplier' }).click()
+  await expect(editor.locator('.lineage-mark')).toHaveText('s.name AS supplier')
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['name', 'supplier'])
   await area.getByRole('button', { name: '仅看静态' }).click()
-  await expect(canvas.locator('.wire')).toHaveCount(0)
-  await expect(area).toContainText('点击「显示补充」')
+  await expect(canvas.locator('.wire')).toHaveCount(2)
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['name', 'supplier'])
   await area.getByRole('button', { name: '显示补充' }).click()
-  await expect(canvas.locator('.wire')).toHaveCount(4)
+  await expect(canvas.locator('.wire')).toHaveCount(2)
   await area.getByRole('button', { name: '静态分析', exact: true }).click()
-  await expect(canvas.getByRole('button', { name: '字段 查询结果.*' })).toContainText('未展开')
+  await expect(canvas.getByRole('button', { name: '字段 inventory.v_low_stock.supplier' })).toBeVisible()
   await expect(area.getByRole('button', { name: '显示补充' })).toHaveCount(0)
   expect(actions).toEqual(['lineageMetadata', 'viewDefinition', 'lineageMetadata'])
+})
+
+test('对象树和手动补充同一份 CREATE VIEW 都保留 CTE、上游视图和字段路径', async ({ page }) => {
+  await page.setViewportSize({ width: 1900, height: 900 })
+  const body = `WITH monthly AS (
+    SELECT SUM(order_total) AS total_sales FROM analytics.order_summary
+  ), compared AS (
+    SELECT total_sales, LAG(total_sales) OVER () AS previous_month_sales FROM monthly
+  )
+  SELECT total_sales - previous_month_sales AS growth FROM compared`
+  const queries: string[] = []
+  await connectTestSession(
+    page,
+    (request) => {
+      if (request.action === 'schemas') return [['analytics']]
+      if (request.action === 'objects') return [['monthly_sales', 'VIEW']]
+      if (request.action !== 'lineageMetadata' && request.action !== 'viewDefinition')
+        throw Error('意外请求')
+      const { schema, name } = request.table
+      queries.push(request.action + ' ' + schema + '.' + name)
+      if (request.action === 'viewDefinition')
+        return name === 'monthly_sales' ? body : 'SELECT amount AS order_total FROM sales.orders'
+      if (name === 'monthly_sales')
+        return {
+          kind: 'view',
+          columns: [{ name: 'growth', ty: 'numeric' }],
+          dependencies: [{ schema, name: 'order_summary' }],
+        }
+      if (name === 'order_summary')
+        return {
+          kind: 'view',
+          columns: [{ name: 'order_total', ty: 'numeric' }],
+          dependencies: [{ schema: 'sales', name: 'orders' }],
+        }
+      return { kind: 'table', columns: [{ name: 'amount', ty: 'numeric' }], dependencies: [] }
+    },
+    'postgres',
+  )
+  await page.locator('.tree').getByText('analytics', { exact: true }).click()
+  await page.locator('.tree').getByText('视图', { exact: true }).click()
+  const { area, canvas } = await analyzeFromTree(page, 'monthly_sales')
+  const button = (name: string) => area.getByRole('button', { name, exact: true })
+  async function checkGraph() {
+    await expect(button('仅看静态')).toBeVisible()
+    await expect(button('analytics.monthly_sales')).toHaveAttribute('aria-pressed', 'true')
+    await expect(button('查询结果')).toHaveCount(0)
+    await expect(canvas.locator('.wire')).toHaveCount(6)
+    await button('字段 analytics.monthly_sales.growth').click()
+    await expect(canvas.locator('.field-row.linked code')).toHaveText([
+      'amount',
+      'order_total',
+      'total_sales',
+      'total_sales',
+      'previous_month_sales',
+      'growth',
+    ])
+    await button('表级血缘').click()
+    await expect(canvas.locator('.wire')).toHaveCount(4)
+    await expect(canvas.locator('.card')).toHaveCount(5)
+    await button('字段血缘').click()
+  }
+  await checkGraph()
+  expect(queries).toEqual([
+    'lineageMetadata analytics.monthly_sales',
+    'viewDefinition analytics.monthly_sales',
+    'lineageMetadata analytics.order_summary',
+    'viewDefinition analytics.order_summary',
+    'lineageMetadata sales.orders',
+  ])
+  await button('仅看静态').click()
+  await expect(button('monthly')).toBeVisible()
+  await expect(button('compared')).toBeVisible()
+  await expect(button('sales.orders')).toHaveCount(0)
+  const editor = area.getByLabel('血缘 SQL')
+  await editor.click()
+  await editor.press('Meta+a')
+  await page.keyboard.insertText('CREATE VIEW "analytics"."monthly_sales" AS\n' + body)
+  await editor.press('Meta+Enter')
+  await button('补充元数据').click()
+  await checkGraph()
+})
+
+test('MySQL 视图保留 CTE 并展开星号，手写 SELECT 仍以查询结果为终点', async ({ page }) => {
+  await connectTestSession(page, (request) => {
+    if (request.action === 'objects') return [['summary', 'VIEW']]
+    if (request.action === 'viewDefinition')
+      return 'WITH totals AS (SELECT SUM(amount) AS total FROM orders) SELECT * FROM totals'
+    if (request.action !== 'lineageMetadata') throw Error('意外请求')
+    const view = request.table.name === 'summary'
+    return {
+      kind: view ? 'view' : 'table',
+      columns: [{ name: view ? 'total' : 'amount', ty: 'numeric' }],
+      dependencies: view ? [{ schema: 'main', name: 'orders' }] : [],
+    }
+  })
+  await page.locator('.tree').getByText('视图', { exact: true }).click()
+  const { area, canvas } = await analyzeFromTree(page, 'summary')
+  const editor = area.getByLabel('血缘 SQL')
+  await expect(area.getByRole('button', { name: '仅看静态' })).toBeVisible()
+  await expect(editor).toContainText('CREATE VIEW `main`.`summary` AS')
+  await canvas.getByRole('button', { name: '字段 main.summary.total' }).click()
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['amount', 'total', 'total'])
+  await expect(canvas.getByRole('button', { name: '字段 totals.total' })).toBeVisible()
+  await editor.click()
+  await editor.press('Meta+a')
+  await page.keyboard.insertText('SELECT * FROM main.summary')
+  await editor.press('Meta+Enter')
+  await area.getByRole('button', { name: '补充元数据' }).click()
+  await expect(canvas.getByRole('button', { name: '字段 查询结果.total' })).toBeVisible()
+  await expect(editor).toHaveText('SELECT * FROM main.summary')
 })
 
 test('从对象树分析 MySQL 表只读取字段元数据', async ({ page }) => {
@@ -89,24 +202,64 @@ test('从对象树分析 MySQL 表只读取字段元数据', async ({ page }) =>
   expect(actions).toEqual(['lineageMetadata'])
 })
 
-test('视图定义不可见仍展开已知列，不按同名猜测上游字段', async ({ page }) => {
-  await connectTestSession(page, (request) => {
+for (const [definition, warning] of [
+  [null, '视图定义不可见'],
+  ['SELECT ( FROM orders', '无法核对视图列'],
+  ['SELECT id, amount FROM orders', '无法核对视图列'],
+] as const) {
+  test(`视图回退仍展开已知列，不猜测上游字段（${definition ?? '无权限'}）`, async ({ page }) => {
+    await connectTestSession(page, (request) => {
+      if (request.action === 'objects') return [['paid_orders', 'VIEW']]
+      if (request.action === 'viewDefinition') return definition
+      if (request.action !== 'lineageMetadata') throw Error('意外请求')
+      const view = request.table.name === 'paid_orders'
+      return {
+        kind: view ? 'view' : 'table',
+        columns: [{ name: 'id', ty: 'int' }],
+        dependencies: view ? [{ schema: 'main', name: 'orders' }] : [],
+      }
+    })
+    await page.locator('.tree').getByText('视图', { exact: true }).click()
+    const { area, canvas } = await analyzeFromTree(page, 'paid_orders')
+    await expect(area).toContainText(warning)
+    await expect(area.getByLabel('血缘 SQL')).toHaveText('SELECT * FROM `main`.`paid_orders`')
+    await expect(canvas.locator('.wire')).toHaveCount(1)
+    await canvas.getByRole('button', { name: '字段 查询结果.id' }).click()
+    await expect(canvas.getByRole('button', { name: '字段 main.orders.id' })).not.toHaveClass(/linked/)
+  })
+}
+
+test('视图定义返回前修改 SQL，不覆盖新输入或继续请求上游', async ({ page }) => {
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  const actions: string[] = []
+  await connectTestSession(page, async (request) => {
     if (request.action === 'objects') return [['paid_orders', 'VIEW']]
-    if (request.action === 'viewDefinition') return null
-    if (request.action !== 'lineageMetadata') throw Error('意外请求')
-    const view = request.table.name === 'paid_orders'
-    return {
-      kind: view ? 'view' : 'table',
-      columns: [{ name: 'id', ty: 'int' }],
-      dependencies: view ? [{ schema: 'main', name: 'orders' }] : [],
-    }
+    actions.push(request.action)
+    if (request.action === 'lineageMetadata')
+      return {
+        kind: 'view',
+        columns: [{ name: 'id', ty: 'int' }],
+        dependencies: [{ schema: 'main', name: 'orders' }],
+      }
+    if (request.action !== 'viewDefinition') throw Error('意外请求')
+    await pending
+    return 'SELECT id FROM orders'
   })
   await page.locator('.tree').getByText('视图', { exact: true }).click()
   const { area, canvas } = await analyzeFromTree(page, 'paid_orders')
-  await expect(area).toContainText('视图定义不可见')
-  await expect(canvas.locator('.wire')).toHaveCount(1)
-  await canvas.getByRole('button', { name: '字段 查询结果.id' }).click()
-  await expect(canvas.getByRole('button', { name: '字段 main.orders.id' })).not.toHaveClass(/linked/)
+  await expect.poll(() => actions).toEqual(['lineageMetadata', 'viewDefinition'])
+  const editor = area.getByLabel('血缘 SQL')
+  await editor.click()
+  await editor.press('Meta+a')
+  await page.keyboard.insertText('SELECT item FROM products')
+  finish()
+  await editor.press('Meta+Enter')
+  await expect(canvas.getByRole('button', { name: '字段 查询结果.item' })).toBeVisible()
+  await expect(editor).toHaveText('SELECT item FROM products')
+  expect(actions).toEqual(['lineageMetadata', 'viewDefinition'])
 })
 
 test('字段清单不可读时解释未展开原因，保留静态关系供核对', async ({ page }) => {
@@ -149,9 +302,9 @@ test('更改 SQL 后取消来自对象树的补充请求，迟到的字段不会
   expect(actions).toEqual(['lineageMetadata'])
 })
 
-test('元数据展开后小窗口自动折叠，专注看图时恢复字段并保留手动折叠', async ({ page }) => {
+test('小窗口下宽表自动折叠，增加画布高度后恢复字段并保留手动折叠', async ({ page }) => {
   await page.setViewportSize({ width: 880, height: 560 })
-  const columns = Array.from({ length: 18 }, (_, i) => ({ name: 'col_' + i, ty: 'int' }))
+  const columns = Array.from({ length: 30 }, (_, i) => ({ name: 'col_' + i, ty: 'int' }))
   await connectTestSession(page, (request) => {
     if (request.action === 'objects') return [['products', 'BASE TABLE']]
     if (request.action === 'lineageMetadata') return { kind: 'table', columns, dependencies: [] }
@@ -161,7 +314,8 @@ test('元数据展开后小窗口自动折叠，专注看图时恢复字段并�
   const compact = canvas.getByRole('button', { name: '折叠字段' })
   await expect(compact).toHaveAttribute('aria-pressed', 'true')
   await area.getByRole('button', { name: '专注看图' }).click()
-  await expect(canvas.locator('.wire.database')).toHaveCount(18)
+  await page.setViewportSize({ width: 880, height: 720 })
+  await expect(canvas.locator('.wire.database')).toHaveCount(columns.length)
   await compact.click()
   const scene = canvas.locator('.scene')
   const before = (await scene.boundingBox())!

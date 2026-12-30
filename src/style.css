@@ -40,6 +40,9 @@
   --select: #e6f1ff;
   --shadow: 0 10px 35px #1518291c, 0 2px 5px #10131e0c;
   --mono: 'SF Mono', Menlo, Monaco, Consolas, 'PingFang SC', monospace;
+  --panel-time: 200ms;
+  --panel-motion: var(--panel-time) cubic-bezier(0.2, 0, 0, 1);
+  --fold-motion: 160ms cubic-bezier(0.2, 0, 0, 1);
 }
 :root.dark {
   color-scheme: dark;
@@ -365,17 +368,92 @@ aside,
 .workspace {
   position: relative;
 }
+/* Clip the reserved column, keeping the panel and its resize handle at full width. */
+.panel-slot {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.panel-slot:not(.drawer) {
+  overflow: clip;
+  margin-right: calc(-1 * var(--panel-gap));
+}
+.panel-slot.from-right:not(.drawer) {
+  margin-right: 0;
+  margin-left: calc(-1 * var(--panel-gap));
+  justify-content: end;
+  justify-items: end;
+}
+.panel-slot.closed {
+  --hide-delay: var(--panel-time);
+  opacity: 0;
+  visibility: hidden;
+}
+.panel-slot.closed:not(.drawer) {
+  grid-template-columns: minmax(0, 0fr);
+}
 .side {
   display: flex;
   position: relative;
-  flex: none;
-  min-width: 184px;
-  max-width: 32vw;
+  min-width: var(--side-min, 184px);
+  max-width: var(--side-max, 32vw);
+}
+.side:not(.right) {
+  margin-right: var(--panel-gap);
+}
+.panel-slot:not(.drawer) > .side.right {
+  margin-left: var(--panel-gap);
 }
 .both-sides .side {
   /* Deduct the outer padding and three gaps, then reserve 390px for the workspace. */
   --panels-width: calc(100vw - var(--rail-width) - 5 * var(--panel-gap));
   max-width: min(32vw, (var(--panels-width) - 390px) / 2);
+}
+.panel-slot:not(.closed) .library-leave-active {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .panel-slot:not(.drawer) {
+    transition:
+      grid-template-columns var(--panel-motion),
+      opacity var(--panel-motion),
+      visibility 0s var(--hide-delay, 0s);
+  }
+  /* A second panel can reduce the available width. Dragging still sets width directly. */
+  .side {
+    transition: max-width var(--panel-motion);
+  }
+  .closed .library-leave-active {
+    transition: opacity var(--panel-motion);
+  }
+  .closed .library-leave-to {
+    opacity: 0;
+  }
+  .toolbar .appicon,
+  .module-rail {
+    transition: width var(--panel-motion);
+  }
+  .chev:not(.spin),
+  .notes summary svg:last-child {
+    transition: transform var(--fold-motion);
+  }
+  @supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+    .lineage details::details-content {
+      interpolate-size: allow-keywords;
+      height: 0;
+      overflow: clip;
+      opacity: 0;
+      transition:
+        height var(--fold-motion),
+        opacity var(--fold-motion),
+        content-visibility var(--fold-motion) allow-discrete;
+    }
+    .lineage details[open]::details-content {
+      height: auto;
+      opacity: 1;
+    }
+  }
 }
 .handle {
   display: block;

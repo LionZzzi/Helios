@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   Table2,
   Maximize2,
   Minimize2,
   ArrowDownUp,
   ArrowLeftRight,
+  Eye,
+  EyeOff,
+  ChevronsDownUp,
   FolderOpen,
   Filter,
   Columns3,
@@ -19,8 +22,10 @@ import {
   ArrowRight,
   ShieldCheck,
   Layers,
+  RefreshCw,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightOpen,
   Info,
   Unplug,
 } from '@lucide/vue'
@@ -71,6 +76,27 @@ const {
 } = useLineage()
 const editorWidth = ref(334)
 const editorOpen = ref(true)
+const detailsWidth = ref(352)
+const compactWindow = window.matchMedia('(max-width: 1199px)')
+const narrow = ref(compactWindow.matches)
+const dockedOpen = ref(true)
+const drawerOpen = ref(false)
+const detailsOpen = computed(() => (narrow.value ? drawerOpen.value : dockedOpen.value))
+const showDetailsButton = ref<HTMLButtonElement>()
+const details = ref<InstanceType<typeof LineageDetails>>()
+function changeLayout() {
+  narrow.value = compactWindow.matches
+  drawerOpen.value = false
+}
+compactWindow.addEventListener('change', changeLayout)
+onBeforeUnmount(() => compactWindow.removeEventListener('change', changeLayout))
+async function toggleDetails(open: boolean) {
+  if (narrow.value) drawerOpen.value = open
+  else dockedOpen.value = open
+  await nextTick()
+  if (open) details.value?.focus()
+  else showDetailsButton.value?.focus()
+}
 const editor = ref<InstanceType<typeof LineageEditor>>()
 const focus = ref(false)
 const vertical = ref(false)
@@ -108,6 +134,7 @@ async function appendSql() {
   }
 }
 function locate(range: SqlRange) {
+  drawerOpen.value = false
   focus.value = false
   editorOpen.value = true
   const from =
@@ -132,6 +159,39 @@ const labelMode = ref<LabelMode>('both')
 const fieldData = computed(() => (result.value ? fieldGraph(nodes.value, conditions.value) : undefined))
 const fields = computed(() => (fieldMode.value ? fieldData.value : undefined))
 const nav = useFieldNavigation(fields, selected)
+const ctes = computed(() => nodes.value.filter((n) => n.kind === 'cte'))
+const revealed = ref(new Set<string>())
+const hiddenCtes = computed(
+  () =>
+    new Set(w.lineageHideCtes ? ctes.value.filter((n) => !revealed.value.has(n.id)).map((n) => n.id) : []),
+)
+const cteAction = computed(() => (hiddenCtes.value.size ? '展开 CTE' : '隐藏 CTE'))
+function setCtesHidden(hide: boolean) {
+  w.lineageHideCtes = hide
+  revealed.value.clear()
+  const hidden = hiddenCtes.value
+  if (!hidden.has(selected.value)) return
+  // Keep the current field path if possible. A hidden object cannot be the
+  // center of a depth-limited view.
+  const visible = (row: FieldRow) => !hidden.has(row.nodeId)
+  const at = nav.active ? nav.path.indexOf(nav.active) : -1
+  const row = nav.path.slice(at + 1).find(visible) ?? nav.path.slice(0, at).reverse().find(visible)
+  if (row) return nav.select(row.nodeId, row)
+  const queue = new Set([selected.value])
+  for (const id of queue) {
+    if (!hidden.has(id)) return nav.select(id)
+    for (const edge of edges.value) if (edge.from === id) queue.add(edge.to)
+  }
+  const fallback = nodes.value.find((n) => !hidden.has(n.id))
+  if (fallback) nav.select(fallback.id)
+}
+function revealCtes(ids: string[]) {
+  for (const id of ids) revealed.value.add(id)
+}
+// Following a direct source, search result or breadcrumb reveals just that CTE.
+watch(selected, (id) => {
+  if (hiddenCtes.value.has(id)) revealed.value.add(id)
+})
 const mark = computed(() => (hovered.value ?? nav.active)?.ranges?.[0])
 const index = computed(() =>
   [...(fieldData.value?.rows.values() ?? [])]
@@ -153,6 +213,7 @@ function fromEditor(pos: number) {
   nextTick(() => nav.select(row.nodeId, row))
 }
 function pick(id: string, row?: FieldRow) {
+  drawerOpen.value = false
   if (row && !fieldMode.value) {
     fieldMode.value = true
     nextTick(() => nav.select(id, row))
@@ -170,12 +231,14 @@ watch(fieldData, () => {
   preview.value = undefined
 })
 watch(result, () => {
+  revealed.value.clear()
+  drawerOpen.value = false
   focus.value = false
   depth.value = -1
 })
 const finder = ref<InstanceType<typeof FieldSearch>>()
 function followSource(id: string, column: string) {
-  nav.select(id, fields.value?.find(id, column))
+  pick(id, fieldData.value?.find(id, column))
 }
 const issues = computed(() => supplement.value?.nodes.filter((n) => n.issue) ?? [])
 const emptyFieldHint = computed(() => {
@@ -202,6 +265,54 @@ const relationCount = computed(() => {
 const mismatches = computed(() =>
   [...(fieldData.value?.rows.values() ?? [])].flat().filter((r) => r.issue === '目录未匹配'),
 )
+const catalogFailure = computed(() => catalogError.value || (matched.value ? '' : issues.value[0]?.issue))
+const catalogOpen = ref(w.lineageCatalogOpen)
+// Reveal failed lookups without saving that automatic expansion as a preference.
+watch(
+  [catalogFailure, supplement, result],
+  ([failure, data, analysis]) => {
+    if (failure) catalogOpen.value = true
+    else if (data || !analysis) catalogOpen.value = w.lineageCatalogOpen
+  },
+  { immediate: true },
+)
+function toggleCatalog() {
+  catalogOpen.value = !catalogOpen.value
+  w.lineageCatalogOpen = catalogOpen.value
+}
+const catalogAction = computed(() => {
+  if (loading.value) return '停止补充'
+  if (objectMode.value) return '刷新视图依赖'
+  return supplement.value ? '刷新元数据' : '补充元数据'
+})
+function runCatalogAction() {
+  if (loading.value) resetCatalog()
+  else void supplementFromDatabase()
+}
+const catalogSummary = computed(() => {
+  if (catalogFailure.value) return '补充失败'
+  if (!supplement.value) return database.value || '没有可用数据库'
+  if (!catalogOpen.value) {
+    if (issues.value.length) return `已匹配 ${matched.value} · 未匹配 ${issues.value.length}`
+    if (mismatches.value.length) return `${mismatches.value.length} 个字段未匹配`
+  }
+  return [
+    `已匹配 ${matched.value} 个对象`,
+    issues.value.length && `${issues.value.length} 个未匹配`,
+    mismatches.value.length && `${mismatches.value.length} 个字段未匹配`,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+})
+const catalogTarget = computed(() =>
+  [
+    profile.value?.name,
+    database.value,
+    profile.value?.kind === 'postgres' ? schema.value.trim() || 'public' : '',
+  ]
+    .filter(Boolean)
+    .join(' / '),
+)
 const notes = computed(() => [
   ...(fieldData.value?.clipped ? ['条件连线过多，仅绘制前 4000 条，影响分析仍可查看其余条件'] : []),
   ...mismatches.value.map((row) => '目录未匹配 · ' + fieldData.value!.label(row) + '，仅保留 SQL 引用'),
@@ -220,9 +331,14 @@ function manageConnections() {
 </script>
 
 <template>
-  <section class="lineage" aria-label="血缘工作区">
+  <section
+    class="lineage"
+    :class="{ columns: !narrow && current && editorOpen && detailsOpen }"
+    aria-label="血缘工作区"
+  >
     <SidePanel
-      v-show="editorOpen && !focus"
+      :open="editorOpen && !focus"
+      :inert="drawerOpen"
       id="lineage-input"
       class="input-side"
       label="SQL 输入"
@@ -267,11 +383,12 @@ function manageConnections() {
           @edit="w.lineageDirty = !!sql.trim()"
         />
         <div v-if="!objectMode && !runtime" class="actions">
-          <button title="追加 SQL 文件并分析" @click="appendSql">
+          <button class="icon" aria-label="导入 SQL" title="导入 SQL（追加文件并分析）" @click="appendSql">
             <FolderOpen />
-            导入 SQL
           </button>
-          <button class="icon" title="清空 SQL" :disabled="!sql" @click="clearInput"><Eraser /></button>
+          <button class="icon" title="清空 SQL" aria-label="清空 SQL" :disabled="!sql" @click="clearInput">
+            <Eraser />
+          </button>
           <span class="grow" />
           <button
             class="btn primary analyze"
@@ -290,76 +407,131 @@ function manageConnections() {
           <ShieldCheck />
           本地解析，不执行 SQL
         </div>
-        <div v-if="!runtime" class="catalog">
-          <div class="line">
+        <div v-if="!runtime" class="catalog" :class="{ expanded: available.length && catalogOpen }">
+          <div
+            v-if="!available.length"
+            class="line offline"
+            title="连接后可补充表和字段备注、字段类型、主键及视图上游"
+          >
+            <Database class="sub" />
+            <strong>数据库补充</strong>
+            <small>未连接</small>
+          </div>
+          <button
+            v-else
+            class="catalog-toggle"
+            aria-label="数据库补充"
+            :aria-expanded="catalogOpen"
+            aria-controls="lineage-catalog-options"
+            :aria-describedby="!catalogOpen ? 'lineage-catalog-summary' : undefined"
+            :title="catalogTarget + ' · 只读取元数据，不读取数据行'"
+            @click="toggleCatalog"
+          >
             <Database class="green" />
             <strong>数据库补充</strong>
-            <small>可选</small>
-            <span class="grow" />
-            <button class="link" @click="manageConnections">
-              管理连接
-              <ArrowRight />
-            </button>
-          </div>
-          <template v-if="available.length">
-            <div class="drop">
-              <select
-                aria-label="补充连接"
-                :value="connection"
-                @change="setConnection(($event.target as HTMLSelectElement).value)"
-              >
-                <option v-for="item in available" :key="item.id" :value="item.id">{{ item.name }}</option>
-              </select>
-              <ChevronDown />
-            </div>
-            <div class="line">
-              <div class="drop">
-                <select aria-label="补充数据库" v-model="database">
-                  <option v-if="!databases.length" value="">没有可用数据库</option>
-                  <option v-for="db in databases" :key="db" :value="db">{{ db }}</option>
-                </select>
-                <ChevronDown />
-              </div>
-              <input
-                v-if="profile?.kind === 'postgres'"
-                type="text"
-                v-model="schema"
-                placeholder="public"
-                aria-label="默认模式"
-                title="未指定模式的对象按此模式查找"
-              />
-            </div>
-            <label
-              v-if="!objectMode"
-              class="definitions"
-              title="补充元数据时读取可见视图的定义并在本地解析"
+            <small
+              v-if="!catalogOpen"
+              id="lineage-catalog-summary"
+              role="status"
+              class="name"
+              :class="{
+                danger: catalogFailure,
+                amber: !catalogFailure && (issues.length || mismatches.length),
+              }"
             >
-              <input type="checkbox" v-model="definitions" :disabled="loading" @change="resetCatalog" />
-              解析视图定义
-            </label>
-            <button v-if="loading" class="btn" @click="resetCatalog">
-              <LoaderCircle class="spin" />
-              停止补充
-            </button>
-            <button v-else class="btn" :disabled="!database || !physical" @click="supplementFromDatabase">
-              <Layers />
-              {{ objectMode ? '刷新视图依赖' : supplement ? '刷新元数据' : '补充元数据' }}
-            </button>
-            <small v-if="supplement" role="status" class="summary">
-              已匹配 {{ matched }} 个对象{{ issues.length ? '，' + issues.length + ' 个未匹配' : ''
-              }}{{ mismatches.length ? ' · ' + mismatches.length + ' 个字段未匹配' : '' }}
+              {{ catalogSummary }}
             </small>
-            <small v-else-if="result && !physical">SQL 未引用可查询的表或视图。</small>
-            <small v-else>只读取字段、备注和视图依赖，不读取数据行。</small>
+            <ChevronDown class="chev" />
+          </button>
+          <button v-if="!available.length || catalogOpen" class="link" @click="manageConnections">
+            管理连接
+            <ArrowRight />
+          </button>
+          <span v-if="catalogFailure && !available.length" role="alert" class="danger">
+            {{ catalogFailure }}
+          </span>
+          <template v-if="available.length">
+            <button
+              v-if="!catalogOpen && physical"
+              :class="supplement ? 'icon' : 'link'"
+              :aria-label="catalogAction"
+              :title="catalogAction + ' · ' + catalogTarget"
+              :disabled="!database"
+              @click="runCatalogAction"
+            >
+              <LoaderCircle v-if="loading" class="spin" />
+              <RefreshCw v-else-if="supplement" />
+              <span v-if="!supplement">{{ catalogAction }}</span>
+            </button>
+            <div
+              id="lineage-catalog-options"
+              class="catalog-options"
+              :inert="!catalogOpen"
+              :aria-hidden="!catalogOpen"
+            >
+              <div>
+                <span v-if="catalogFailure" role="alert" class="danger">{{ catalogFailure }}</span>
+                <div class="drop">
+                  <select
+                    aria-label="补充连接"
+                    :value="connection"
+                    @change="setConnection(($event.target as HTMLSelectElement).value)"
+                  >
+                    <option v-for="item in available" :key="item.id" :value="item.id">
+                      {{ item.name }}
+                    </option>
+                  </select>
+                  <ChevronDown />
+                </div>
+                <div class="line">
+                  <div class="drop">
+                    <select aria-label="补充数据库" v-model="database">
+                      <option v-if="!databases.length" value="">没有可用数据库</option>
+                      <option v-for="db in databases" :key="db" :value="db">{{ db }}</option>
+                    </select>
+                    <ChevronDown />
+                  </div>
+                  <input
+                    v-if="profile?.kind === 'postgres'"
+                    type="text"
+                    v-model="schema"
+                    placeholder="public"
+                    aria-label="默认模式"
+                    title="未指定模式的对象按此模式查找"
+                  />
+                </div>
+                <label
+                  v-if="!objectMode"
+                  class="definitions"
+                  title="补充元数据时读取可见视图的定义并在本地解析"
+                >
+                  <input type="checkbox" v-model="definitions" :disabled="loading" @change="resetCatalog" />
+                  解析视图定义
+                </label>
+                <button
+                  class="btn"
+                  :aria-label="catalogAction"
+                  :title="catalogAction + ' · ' + catalogTarget"
+                  :disabled="!database || !physical"
+                  @click="runCatalogAction"
+                >
+                  <LoaderCircle v-if="loading" class="spin" />
+                  <RefreshCw v-else-if="supplement" />
+                  <Layers v-else />
+                  {{ catalogAction }}
+                </button>
+                <template v-if="!catalogFailure">
+                  <small v-if="supplement" role="status">{{ catalogSummary }}</small>
+                  <small v-else-if="result && !physical">SQL 未引用可查询的表或视图。</small>
+                  <small v-else>只读取字段、备注和视图依赖，不读取数据行。</small>
+                </template>
+              </div>
+            </div>
           </template>
-          <template v-else>
-            <p>当前没有活动连接。连接后可补充表和字段备注、字段类型、主键及视图上游。</p>
-          </template>
-          <span v-if="catalogError" role="alert" class="danger">{{ catalogError }}</span>
         </div>
       </aside>
     </SidePanel>
-    <div class="workspace lineage-output">
+    <div class="workspace lineage-output" :inert="drawerOpen">
       <div class="bar graph-head" :class="{ enhanced: showSupplement }">
         <button v-if="!editorOpen && !focus" class="icon" title="展开 SQL 面板" @click="editorOpen = true">
           <PanelLeftOpen />
@@ -374,9 +546,16 @@ function manageConnections() {
             字段血缘
           </button>
         </div>
-        <small v-if="result && !loading" class="counts">
+        <small
+          v-if="result && !loading"
+          class="counts"
+          :title="hiddenCtes.size ? '完整血缘 · ' + nodes.length + ' 个对象 · ' + relationCount : undefined"
+        >
           <template v-if="nav.isolated && nav.trace">
             {{ nav.trace.rows.size }} 个字段 · {{ nav.trace.links.size }} 条字段关系
+          </template>
+          <template v-else-if="hiddenCtes.size">
+            {{ nodes.length - hiddenCtes.size }} 个对象 · 已隐藏 {{ hiddenCtes.size }} 个 CTE
           </template>
           <template v-else>
             {{ nodes.length }} 个对象 ·
@@ -438,6 +617,18 @@ function manageConnections() {
           <Minimize2 v-if="focus" />
           <Maximize2 v-else />
         </button>
+        <button
+          v-if="current && !detailsOpen && !focus"
+          ref="showDetailsButton"
+          class="open-details"
+          title="展开详情"
+          aria-label="展开详情"
+          aria-controls="lineage-details"
+          @click="toggleDetails(true)"
+        >
+          <PanelRightOpen />
+          <span>详情</span>
+        </button>
       </div>
       <div v-if="result" class="legend" :class="{ navigating: fields }">
         <span v-if="!objectMode">
@@ -468,6 +659,31 @@ function manageConnections() {
           <option :value="0">全部</option>
         </select>
         <button
+          v-if="ctes.length"
+          class="legend-control cte-toggle"
+          :aria-label="cteAction"
+          :aria-expanded="!hiddenCtes.size"
+          :title="
+            hiddenCtes.size
+              ? '展开全部 CTE，当前隐藏 ' + hiddenCtes.size + ' 个'
+              : '隐藏全部 CTE，保留上下游关系'
+          "
+          @click="setCtesHidden(!hiddenCtes.size)"
+        >
+          <Eye v-if="hiddenCtes.size" />
+          <EyeOff v-else />
+          {{ cteAction }}
+        </button>
+        <button
+          v-if="revealed.size && hiddenCtes.size"
+          class="icon legend-control"
+          aria-label="重新隐藏 CTE"
+          title="重新隐藏已展开的 CTE"
+          @click="setCtesHidden(true)"
+        >
+          <ChevronsDownUp />
+        </button>
+        <button
           class="icon legend-control"
           :title="vertical ? '横向布局' : '纵向布局'"
           @click="vertical = !vertical"
@@ -475,10 +691,7 @@ function manageConnections() {
           <ArrowDownUp v-if="!vertical" />
           <ArrowLeftRight v-else />
         </button>
-        <span v-if="showSupplement" class="name target">
-          {{ profile?.name }} / {{ database
-          }}{{ profile?.kind === 'postgres' ? ' / ' + (schema.trim() || 'public') : '' }}
-        </span>
+        <span v-if="showSupplement" class="name target">{{ catalogTarget }}</span>
         <FieldNavigationBar v-if="fields" :fields :nav :empty-hint="emptyFieldHint">
           <FieldSearch ref="finder" :fields :nodes @select="nav.select" />
         </FieldNavigationBar>
@@ -496,55 +709,30 @@ function manageConnections() {
           </div>
         </details>
       </div>
-      <div v-if="result" class="split">
-        <LineageGraph
-          :nodes
-          :edges
-          :selected
-          :field-data
-          :field-mode
-          :depth
-          :vertical
-          :preview
-          @depth="depth = $event"
-          @preview="hovered = $event"
-          @edge="edge"
-          :label-mode
-          :active-row="nav.active"
-          :trace="nav.trace"
-          :path="nav.path"
-          :isolated="nav.isolated"
-          @browse="finder?.open($event)"
-          @select="nav.select"
-          @jump="nav.jump"
-        />
-        <LineageDetails
-          v-if="current"
-          :key="objectMode ? 1 : runtime ? 2 : 0"
-          v-show="!focus"
-          :object-mode
-          :scope
-          :target="
-            objectMode && profile ? { id: connection, db: database, kind: profile.kind, schema } : undefined
-          "
-          :reports="notes"
-          :statements="result.statements"
-          @pick="pick"
-          @locate="locate"
-          :node="current"
-          :rows="fieldData?.rows.get(current.id)"
-          :nodes
-          :edges
-          :active-row="nav.active"
-          :fields
-          :trace="nav.trace"
-          :root="nav.root"
-          @inspect="nav.inspect"
-          :related="nav.isolated ? nav.trace?.rows : undefined"
-          :enhanced="showSupplement"
-          @select="followSource"
-        />
-      </div>
+      <LineageGraph
+        v-if="result"
+        :nodes
+        :edges
+        :hidden-ctes
+        @reveal-ctes="revealCtes"
+        :selected
+        :field-data
+        :field-mode
+        :depth
+        :vertical
+        :preview
+        @depth="depth = $event"
+        @preview="hovered = $event"
+        @edge="edge"
+        :label-mode
+        :active-row="nav.active"
+        :trace="nav.trace"
+        :path="nav.path"
+        :isolated="nav.isolated"
+        @browse="finder?.open($event)"
+        @select="nav.select"
+        @jump="nav.jump"
+      />
       <div class="empty" v-else-if="parsing">
         <LoaderCircle class="spin" />
         正在本地解析…
@@ -562,11 +750,54 @@ function manageConnections() {
         <button v-else class="link" @click="analyze">重新分析</button>
       </div>
     </div>
+    <Transition name="shade">
+      <div v-if="drawerOpen" class="drawer-shade" @click="toggleDetails(false)" />
+    </Transition>
+    <SidePanel
+      v-if="result && current"
+      :open="detailsOpen && !focus"
+      id="lineage-details"
+      label="详情"
+      class="details-side"
+      :class="{ drawer: narrow }"
+      right
+      v-model="detailsWidth"
+      @keydown.esc="drawerOpen && toggleDetails(false)"
+    >
+      <LineageDetails
+        ref="details"
+        :key="objectMode ? 1 : runtime ? 2 : 0"
+        @close="toggleDetails(false)"
+        :object-mode
+        :scope
+        :target="
+          objectMode && profile ? { id: connection, db: database, kind: profile.kind, schema } : undefined
+        "
+        :reports="notes"
+        :statements="result.statements"
+        @pick="pick"
+        @locate="locate"
+        :node="current"
+        :rows="fieldData?.rows.get(current.id)"
+        :hidden-ctes
+        :nodes
+        :edges
+        :active-row="nav.active"
+        :fields
+        :trace="nav.trace"
+        :root="nav.root"
+        @inspect="nav.inspect"
+        :related="nav.isolated ? nav.trace?.rows : undefined"
+        :enhanced="showSupplement"
+        @select="followSource"
+      />
+    </SidePanel>
   </section>
 </template>
 
 <style scoped>
 .lineage {
+  position: relative;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -574,8 +805,8 @@ function manageConnections() {
   min-height: 0;
 }
 .lineage .input-side {
-  min-width: 272px;
-  max-width: 42vw;
+  --side-min: 272px;
+  --side-max: 42vw;
 }
 .input-head,
 .graph-head {
@@ -638,11 +869,20 @@ input {
 }
 .actions {
   border-top: 1px solid var(--line);
-  padding: 10px 12px 6px;
+  padding: 8px 12px 4px 7px;
   gap: 2px;
 }
-.actions button:not(.analyze) {
+.actions .icon {
+  width: 30px;
+  height: 30px;
   color: var(--sub);
+}
+.actions .icon:hover:not(:disabled) {
+  color: var(--fg);
+}
+.actions .icon svg {
+  width: 16px;
+  height: 16px;
 }
 .actions svg,
 .catalog svg,
@@ -651,7 +891,8 @@ input {
   height: 14px;
 }
 .analyze {
-  padding: 7px 10px;
+  min-height: 30px;
+  padding: 5px 10px;
 }
 kbd {
   font: 11px var(--mono);
@@ -660,14 +901,13 @@ kbd {
 }
 .privacy,
 .static-key,
-.legend,
-.catalog p {
+.legend {
   font-size: 12px;
   color: var(--sub);
 }
 .privacy {
   font-size: 11px;
-  padding: 2px 14px 12px;
+  padding: 0 14px 8px;
 }
 .privacy svg,
 .catalog .link svg {
@@ -675,11 +915,11 @@ kbd {
   height: 13px;
 }
 .catalog {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  border-top: 1px solid var(--line);
-  padding: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 4px;
+  padding: 6px 9px;
   background: var(--chrome);
   font-size: 12px;
   flex: none;
@@ -687,39 +927,144 @@ kbd {
   max-height: 54%;
   overflow: auto;
 }
-.catalog .drop {
-  flex-shrink: 0;
+.catalog strong {
+  font-size: 12px;
+}
+.catalog-toggle,
+.offline {
+  padding: 0 5px;
+  min-width: 0;
+  justify-content: flex-start;
+  height: 26px;
+}
+.catalog-toggle[aria-expanded='true'] .chev {
+  transform: rotate(180deg);
+}
+.catalog-toggle .amber {
+  color: color-mix(in srgb, var(--amber) 70%, var(--fg));
 }
 .catalog .link {
-  font-size: 11px;
-  padding: 1px;
+  justify-self: end;
+  padding: 0 4px;
+  height: 26px;
   gap: 2px;
 }
-.catalog p {
-  margin: 0;
-  line-height: 1.7;
+.catalog .icon {
+  color: var(--sub);
+}
+.catalog-options {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  opacity: 0;
+}
+.expanded .catalog-options {
+  grid-template-rows: 1fr;
+  visibility: visible;
+  opacity: 1;
+}
+.catalog-options > div {
+  min-height: 0;
+  overflow: clip;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 4px;
+}
+.catalog-options > div > :first-child,
+.catalog > .danger {
+  margin-top: 8px;
+}
+.catalog-options > div > :last-child {
+  margin-bottom: 6px;
+}
+.catalog-options > div > .drop,
+.catalog-options .line,
+.catalog:not(:has(.definitions)) .btn,
+.catalog-options small,
+.catalog .danger {
+  grid-column: 1 / -1;
+  margin-inline: 5px;
 }
 .catalog .btn {
-  width: 100%;
-  min-height: 30px;
+  margin-right: 5px;
 }
-.catalog .btn:hover:not(:disabled) {
-  background: var(--hover);
-}
-.catalog small {
-  font-size: 11px;
+@media (prefers-reduced-motion: no-preference) {
+  .catalog-options {
+    transition:
+      grid-template-rows var(--fold-motion),
+      opacity var(--fold-motion),
+      visibility var(--fold-motion);
+  }
 }
 .lineage-output {
   container-type: inline-size;
 }
-.split {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  flex: 1;
+.lineage .details-side {
+  --side-min: 288px;
+  --side-max: 42vw;
+}
+.drawer-shade {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
+  background: #10131e26;
+  border-radius: 8px;
+}
+.lineage .drawer {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 8;
+  --side-max: 55vw;
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .drawer {
+    transition:
+      transform var(--panel-motion),
+      opacity var(--panel-motion),
+      visibility 0s var(--hide-delay, 0s);
+  }
+  .drawer.closed {
+    transform: translateX(28px);
+  }
+  .shade-enter-active,
+  .shade-leave-active {
+    transition: opacity var(--fold-motion);
+  }
+  .shade-enter-from,
+  .shade-leave-to {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+.columns .input-side,
+.columns .details-side {
+  /* Leave enough room for both sets of canvas controls. */
+  --side-max: min(42vw, (100vw - var(--rail-width) - 5 * var(--panel-gap) - 424px) / 2);
+}
+.open-details {
+  flex: none;
+  gap: 4px;
+  padding-inline: 4px;
+  color: var(--blue);
+}
+@container (max-width: 600px) {
+  .graph-head:has(.open-details) .compact-labels {
+    display: flex;
+  }
+  .graph-head:has(.open-details) .labels {
+    display: none;
+  }
 }
 .graph-head {
   padding-right: 14px;
+}
+.counts {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .segments {
   padding: 2px;
@@ -834,53 +1179,14 @@ kbd {
   max-width: 440px;
   overflow-wrap: anywhere;
 }
-@container (max-width:740px) {
-  .enhanced .counts {
-    display: none;
-  }
-}
-@container (max-width:600px) {
-  .compact-labels {
-    display: flex;
-  }
-  .labels {
-    display: none;
-  }
-}
-@container (max-width:540px) {
+@container (max-width:515px) {
   .counts {
     display: none;
-  }
-  .graph-head .segments button {
-    padding-inline: 7px;
-  }
-  .legend {
-    gap: 10px;
-    padding-inline: 11px;
   }
 }
 @container (max-width:480px) {
   .modes svg {
     display: none;
-  }
-  .graph-head {
-    gap: 4px;
-    padding-inline: 7px;
-  }
-  .graph-head .segments button {
-    padding-inline: 5px;
-  }
-}
-@media (max-height: 640px) {
-  .catalog {
-    padding: 10px 12px;
-    gap: 6px;
-  }
-  .actions {
-    padding: 6px 9px;
-  }
-  .privacy {
-    padding: 0 12px 6px;
   }
 }
 .object-mode {
@@ -904,6 +1210,7 @@ kbd {
   align-items: center;
   gap: 6px;
   font-size: 12px;
+  margin-left: 5px;
 }
 .definitions input {
   appearance: auto;
@@ -940,24 +1247,24 @@ kbd {
   color: var(--amber);
   background: color-mix(in srgb, var(--amber) 11%, transparent);
 }
+.cte-toggle {
+  flex: none;
+}
+.cte-toggle[aria-expanded='false'] {
+  color: var(--blue);
+  background: var(--select);
+}
 @container (max-width:875px) {
   .enhanced .counts {
     display: none;
   }
+}
+@container (width < 480px) or (615px < width <= 875px) {
   .legend-control b {
     display: none;
   }
 }
 @container (max-width:680px) {
-  .compact-labels {
-    display: flex;
-  }
-  .labels {
-    display: none;
-  }
-  .counts {
-    display: none;
-  }
   .legend {
     gap: 4px;
     padding-inline: 6px;
@@ -971,8 +1278,20 @@ kbd {
   .graph-head {
     gap: 4px;
   }
+  .enhanced {
+    padding-inline: 7px;
+  }
+  .enhanced .segments button {
+    padding-inline: 4px;
+  }
 }
 @container (max-width:515px) {
+  .compact-labels {
+    display: flex;
+  }
+  .labels {
+    display: none;
+  }
   .graph-head {
     padding-inline: 4px;
   }
@@ -993,6 +1312,30 @@ kbd {
   }
   .compact-labels svg {
     right: 2px;
+  }
+}
+@container (max-width: 820px) {
+  .navigating:has(.cte-toggle) :deep(.tools button span) {
+    display: none;
+  }
+}
+@container (max-width: 570px) {
+  .navigating:has(.cte-toggle) .legend-control b {
+    display: none;
+  }
+}
+@container (max-width: 515px) {
+  .navigating:has(.cte-toggle) {
+    gap: 2px;
+  }
+  .navigating .cte-toggle svg {
+    display: none;
+  }
+  .navigating:has(.cte-toggle) .icon {
+    width: 22px;
+  }
+  .navigating:has(.cte-toggle) :deep(.tools button) {
+    padding-inline: 3px;
   }
 }
 </style>

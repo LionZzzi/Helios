@@ -1,11 +1,15 @@
 import { parseBatch } from './batch'
+import { fieldGraph } from './fields'
 import { mapView } from './views'
 import { message, run } from '../api'
+import { quoted } from '../connections'
 import type { Kind, Table } from '../types'
 import type { DiagramEdge, DiagramNode, LineageMetadata, LineageResult } from './model'
 
 export type Target = { id: string; db: string; schema: string; kind: Kind }
 export type Supplement = { nodes: DiagramNode[]; edges: DiagramEdge[]; warnings: string[] }
+type ViewInput = { sql: string; result: LineageResult; selected: string }
+type CatalogEntry = { metadata?: LineageMetadata; definition?: string | null; issue?: string }
 
 function resolve(node: DiagramNode, target: Target): Table | undefined {
   const { db, kind, schema } = target
@@ -18,6 +22,51 @@ function resolve(node: DiagramNode, target: Target): Table | undefined {
 }
 
 const keyOf = (table: Table) => JSON.stringify([table.schema, table.name])
+const limit = 50
+
+// Only an explicit tree action can replace the generated SELECT. Parse the
+// editable CREATE statement itself so all projection ranges point into it.
+async function viewInput(
+  table: Table,
+  target: Target,
+  signal: AbortSignal,
+  load: (table: Table) => Promise<CatalogEntry>,
+): Promise<ViewInput | undefined> {
+  const { metadata, definition } = await load(table)
+  if (signal.aborted || !metadata || !definition || metadata.dependencies.length >= limit) return
+  const path = [table.schema, table.name].map((name) => quoted(target.kind, name)).join('.')
+  const sql = 'CREATE VIEW ' + path + ' AS\n' + definition
+  const [parsed] = await parseBatch([sql], target.kind, signal)
+  const result = parsed?.result
+  if (!result || result.warnings.length || result.statements?.length !== 1) return
+  const view = result.nodes.find((n) => n.kind === 'view' && n.write === 'CREATE')
+  if (!view || view.name !== table.name || (view.schema ?? view.database) !== table.schema) return
+  // Do not follow a name that resolves outside the visible catalog dependencies.
+  const dependencies = new Set(metadata.dependencies.map(keyOf))
+  const references = new Set<string>()
+  const nodes: DiagramNode[] = result.nodes.map((node) => ({ ...node }))
+  for (const node of nodes) {
+    if (node.kind !== 'table') continue
+    const input = resolve(node, target)
+    if (signal.aborted || !input || !dependencies.has(keyOf(input))) return
+    references.add(keyOf(input))
+    node.metadata = (await load(input)).metadata
+    if (!node.metadata) return
+  }
+  if (signal.aborted || references.size !== dependencies.size) return
+  // Check the actual projection (including expanded stars) without adding
+  // catalog columns to the output. They would mask missing SQL fields.
+  const graph = fieldGraph(nodes)
+  const rows = graph.rows.get(view.id)!
+  if (
+    rows.length !== metadata.columns.length ||
+    rows.some((row, i) => row.name !== metadata.columns[i].name)
+  )
+    return
+  for (const fields of graph.rows.values())
+    if (fields.some((row) => row.issue || row.pending || row.name === '*')) return
+  return { sql, result, selected: view.id }
+}
 
 // Keep the SQL result immutable. Fetch each physical object at most once, including
 // upstream relations revealed by views. Never pass SQL text to the session.
@@ -25,13 +74,49 @@ export async function enrich(
   result: LineageResult,
   target: Target,
   signal: AbortSignal,
-  options: { definitions?: boolean; downstream?: string } = {},
-): Promise<Supplement> {
-  const nodes: DiagramNode[] = result.nodes.map((node) => ({ ...node }))
-  const edges: DiagramEdge[] = [...result.edges]
+  options: { definitions?: boolean; downstream?: string; treeView?: DiagramNode } = {},
+): Promise<Supplement & { input?: ViewInput }> {
   const warnings: string[] = []
+  async function read(table: Table, withDefinition: boolean) {
+    let metadata: LineageMetadata
+    try {
+      metadata = await run<LineageMetadata>(target.id, target.db, { action: 'lineageMetadata', table })
+    } catch (e) {
+      return { issue: message(e).slice(0, 200) }
+    }
+    let definition: string | null = null
+    if (!signal.aborted && withDefinition && metadata.kind === 'view' && !metadata.warning) {
+      try {
+        definition = await run<string | null>(target.id, target.db, { action: 'viewDefinition', table })
+        if (!definition) warnings.push(table.name + ' · 视图定义不可见，仅表级')
+      } catch {
+        warnings.push(table.name + ' · 无法读取视图定义，仅表级')
+      }
+    }
+    return { metadata, definition }
+  }
+
+  // Reuse the view and its direct inputs in either the CREATE or SELECT graph.
+  const catalog = new Map<string, CatalogEntry>()
+  async function load(table: Table, withDefinition = true) {
+    const key = keyOf(table)
+    const entry = catalog.get(key) ?? (await read(table, withDefinition))
+    catalog.set(key, entry)
+    return entry
+  }
+  const root = options.treeView && resolve(options.treeView, target)
+  let input: ViewInput | undefined
+  if (root && !signal.aborted) {
+    try {
+      input = await viewInput(root, target, signal, load)
+    } catch {
+      warnings.push(root.name + ' · 无法解析 CREATE VIEW，保留 SELECT * 查询')
+    }
+  }
+  const analysis = input?.result ?? result
+  const nodes: DiagramNode[] = analysis.nodes.map((node) => ({ ...node }))
+  const edges: DiagramEdge[] = [...analysis.edges]
   const objects = new Map<string, { table: Table; refs: DiagramNode[] }>()
-  const limit = 50
   for (const node of nodes) {
     if (node.kind !== 'table' && node.kind !== 'view') continue
     const table = resolve(node, target)
@@ -79,67 +164,52 @@ export async function enrich(
       for (const ref of refs) ref.issue = '已达到本次元数据读取上限'
       continue
     }
-    try {
-      const metadata = await run<LineageMetadata>(target.id, target.db, {
-        action: 'lineageMetadata',
-        table,
-      })
-      if (signal.aborted) break
-      let definition: string | null = null
-      if (
-        options.definitions &&
-        metadata.kind === 'view' &&
-        !metadata.warning &&
-        refs.some((n) => !n.write)
-      ) {
+    const { metadata, definition, issue } = await load(
+      table,
+      !!options.definitions && refs.some((n) => !n.write),
+    )
+    if (signal.aborted) break
+    if (!metadata) {
+      for (const node of refs) node.issue = issue
+      continue
+    }
+    for (const node of refs) {
+      node.metadata = metadata
+      node.catalogSchema = table.schema
+      if (definition && !node.write) definitions.set(node, definition)
+      if (scan.has(node.id)) {
         try {
-          definition = await run<string | null>(target.id, target.db, { action: 'viewDefinition', table })
-          if (!definition) warnings.push(table.name + ' · 视图定义不可见，仅表级')
-        } catch {
-          warnings.push(table.name + ' · 无法读取视图定义，仅表级')
-        }
-      }
-      if (signal.aborted) break
-      for (const node of refs) {
-        node.metadata = metadata
-        node.catalogSchema = table.schema
-        if (definition && !node.write) definitions.set(node, definition)
-        if (scan.has(node.id)) {
-          try {
-            const consumers = await run<Table[]>(target.id, target.db, { action: 'viewConsumers', table })
-            if (signal.aborted) break
-            for (const child of consumers) {
-              const consumer = catalogObject(child)
-              if (!consumer) break
-              if (consumer === node) continue
-              if (edges.length >= 500) {
-                warnings.push('依赖过多，部分下游未展开')
-                break
-              }
-              if (!edges.some((e) => e.from === node.id && e.to === consumer.id))
-                edges.push({ from: node.id, to: consumer.id, origin: 'database' })
-              scan.add(consumer.id)
+          const consumers = await run<Table[]>(target.id, target.db, { action: 'viewConsumers', table })
+          if (signal.aborted) break
+          for (const child of consumers) {
+            const consumer = catalogObject(child)
+            if (!consumer) break
+            if (consumer === node) continue
+            if (edges.length >= 500) {
+              warnings.push('依赖过多，部分下游未展开')
+              break
             }
-          } catch {
-            warnings.push(node.name + ' · 下游视图未检查，请核对权限和版本')
+            if (!edges.some((e) => e.from === node.id && e.to === consumer.id))
+              edges.push({ from: node.id, to: consumer.id, origin: 'database' })
+            scan.add(consumer.id)
           }
-        }
-        if (node.write) continue
-        if (metadata.warning) warnings.push(node.name + ' · ' + metadata.warning)
-        for (const dependency of metadata.dependencies) {
-          if (edges.length >= 500) {
-            warnings.push('依赖过多，部分上游未展开。')
-            break
-          }
-          const upstream = catalogObject(dependency)
-          if (!upstream) break
-          const from = upstream.id
-          if (from !== node.id && !edges.some((e) => e.from === from && e.to === node.id))
-            edges.push({ from, to: node.id, origin: 'database' })
+        } catch {
+          warnings.push(node.name + ' · 下游视图未检查，请核对权限和版本')
         }
       }
-    } catch (e) {
-      for (const node of refs) node.issue = message(e).slice(0, 200)
+      if (node.write) continue
+      if (metadata.warning) warnings.push(node.name + ' · ' + metadata.warning)
+      for (const dependency of metadata.dependencies) {
+        if (edges.length >= 500) {
+          warnings.push('依赖过多，部分上游未展开。')
+          break
+        }
+        const upstream = catalogObject(dependency)
+        if (!upstream) break
+        const from = upstream.id
+        if (from !== node.id && !edges.some((e) => e.from === from && e.to === node.id))
+          edges.push({ from, to: node.id, origin: 'database' })
+      }
     }
   }
   if (definitions.size && !signal.aborted) {
@@ -163,5 +233,5 @@ export async function enrich(
       if (input) input.incompleteDownstream = true
     }
   }
-  return { nodes, edges, warnings: [...new Set(warnings)] }
+  return { nodes, edges, warnings: [...new Set(warnings)], input }
 }

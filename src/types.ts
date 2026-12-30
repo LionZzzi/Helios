@@ -1,3 +1,5 @@
+import type { Filter } from './gridFilter'
+
 export type Kind = 'mysql' | 'postgres'
 export type Jump = { host: string; port: number; user: string; key: string }
 export type ServerInfo = { version: string; database: string | null }
@@ -16,6 +18,9 @@ export type Profile = {
   note?: string
   group?: string
   pinned?: boolean
+  objectPins?: string[]
+  hideUsers?: boolean
+  simpleTree?: boolean
   schema?: string
   ca?: string
   cert?: string
@@ -54,7 +59,6 @@ export type Change =
   | { kind: 'insert'; values: Row }
   | { kind: 'update'; before: Row; values: Row }
   | { kind: 'delete'; before: Row }
-export type Filter = { column: string; op: 'eq' | 'null' | 'contains'; value: string }
 export type Page = {
   action: 'page'
   table: Table
@@ -64,9 +68,29 @@ export type Page = {
   desc: boolean
   filter: Filter | null
 }
+export type RelationGroup = 'tables' | 'views' | 'materialized'
+export type MetadataGroup =
+  | 'procedures'
+  | 'functions'
+  | 'aggregates'
+  | 'sequences'
+  | 'types'
+  | 'events'
+  | 'extensions'
+  | 'eventTriggers'
+  | 'indexes'
+  | 'foreignKeys'
+  | 'constraints'
+  | 'triggers'
+  | 'partitions'
 export type Request =
   | { action: 'databases' | 'schemas' }
-  | { action: 'objects'; schema: string }
+  | { action: 'objects'; schema: string; group: RelationGroup; offset: number }
+  | { action: 'accounts' }
+  | { action: 'grants'; name: string; host: string }
+  | { action: 'findObjects'; term: string; offset: number }
+  | { action: 'browse'; group: MetadataGroup; schema: string; parent: string; offset: number }
+  | { action: 'objectSource'; group: MetadataGroup; schema: string; name: string; identity?: string }
   | { action: 'columns'; table: Table }
   | { action: 'viewDefinition' | 'viewConsumers'; table: Table }
   | { action: 'lineageMetadata'; table: Table }

@@ -133,6 +133,14 @@ const filtered = computed(() =>
       [r.name, r.via, r.reason].join(' ').toLowerCase().includes(query.value.trim().toLowerCase()),
   ),
 )
+const levels = computed(() => {
+  const groups = new Map<number, ImpactRow[]>()
+  for (const row of filtered.value.slice(0, limit.value)) {
+    if (!groups.has(row.depth)) groups.set(row.depth, [])
+    groups.get(row.depth)!.push(row)
+  }
+  return groups
+})
 watch([direction, depth, query, type, () => props.active, () => props.node], () => (limit.value = 80))
 watch([direction, depth, () => props.node], () => (type.value = ''))
 async function download() {
@@ -155,7 +163,7 @@ async function download() {
 }
 </script>
 <template>
-  <div class="filters">
+  <div class="impact-filters">
     <select v-model="direction" aria-label="影响方向">
       <option value="down">下游</option>
       <option value="up">上游</option>
@@ -170,9 +178,14 @@ async function download() {
       <option v-for="label in new Set(all.map((r) => r.type))" :key="label">{{ label }}</option>
     </select>
     <input type="search" v-model="query" placeholder="筛选名称、路径或条件" aria-label="筛选影响对象" />
+    <button @click="download" :disabled="!filtered.length" title="导出筛选后的全部影响记录">
+      <Download />
+      导出 CSV
+    </button>
     <template v-if="target && direction === 'down'">
       <button
         :disabled="checking"
+        class="local"
         @click="checkWorkspace"
         title="检查当前连接、数据库下打开的查询、SQL 库及成功的执行历史"
       >
@@ -189,40 +202,32 @@ async function download() {
       </button>
       <input hidden type="file" accept=".sql" multiple ref="files" @change="checkFiles" />
     </template>
-    <button @click="download" :disabled="!filtered.length" title="导出筛选后的全部影响记录">
-      <Download />
-      导出 CSV
-    </button>
   </div>
   <p>
-    {{ scope }} · {{ name }} · {{ filtered.length }} 项{{
-      active ? '（含间接影响，不计入未核实连线）' : ''
-    }}
+    {{ scope }} · {{ filtered.length }} 项
+    <span v-if="active">含间接影响，不计入未核实连线</span>
   </p>
   <p v-if="direction === 'down' && (checking || summary)">{{ checking ? '正在本地分析…' : summary }}</p>
-  <Modal v-if="selectedQuery" :title="selectedQuery.name" :width="640" @close="selectedQuery = undefined">
-    <pre>{{ selectedQuery.sql }}</pre>
-  </Modal>
+  <Teleport v-if="selectedQuery" to="body">
+    <Modal :title="selectedQuery.name" :width="640" @close="selectedQuery = undefined">
+      <pre>{{ selectedQuery.sql }}</pre>
+    </Modal>
+  </Teleport>
   <table v-if="filtered.length" aria-label="影响清单">
-    <thead>
-      <tr>
-        <th>对象或字段</th>
-        <th>类型</th>
-        <th>层数</th>
-        <th>经由</th>
-        <th>关联原因</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr v-for="r in filtered.slice(0, limit)" :key="r.name + r.id">
+    <tbody v-for="[level, rows] in levels" :key="level" :aria-label="'第 ' + level + ' 层'">
+      <tr v-for="(r, i) in rows" :key="r.name + r.id">
         <td>
-          <button v-if="isLocal(r)" @click="selectedQuery = r">{{ r.name }}</button>
-          <button v-else @click="$emit('pick', r.id, r.field)">{{ r.name }}</button>
+          <div v-if="!i" class="level">第 {{ level }} 层</div>
+          <div class="result">
+            <div class="line">
+              <button v-if="isLocal(r)" @click="selectedQuery = r">{{ r.name }}</button>
+              <button v-else @click="$emit('pick', r.id, r.field)">{{ r.name }}</button>
+              <small>{{ r.type }}</small>
+            </div>
+            <small>{{ r.reason }} · {{ r.origin }}</small>
+            <small v-if="r.depth > 1 || r.via !== name">经由 {{ r.via }}</small>
+          </div>
         </td>
-        <td>{{ r.type }}</td>
-        <td>{{ r.depth }}</td>
-        <td>{{ r.via }}</td>
-        <td>{{ r.reason }} · {{ r.origin }}</td>
       </tr>
     </tbody>
   </table>
@@ -230,28 +235,27 @@ async function download() {
   <button v-if="limit < filtered.length" @click="limit += 80">显示更多</button>
 </template>
 <style scoped>
-.filters {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 7px 12px 2px;
+.impact-filters {
+  display: grid;
+  grid-template-columns: 0.8fr 1fr 1fr;
+  gap: 7px 6px;
+  padding: 12px 12px 2px;
 }
-.filters :is(select, input, button) {
+.impact-filters :is(select, input, button) {
   height: 26px;
   min-width: 0;
   font-size: 12px;
   padding-inline: 6px;
 }
 select {
-  width: auto;
   appearance: auto;
+  text-overflow: ellipsis;
 }
 input {
-  flex: 1;
-  min-width: 86px !important;
+  grid-column: span 2;
 }
 button {
+  padding-inline: 0;
   font-size: 12px;
   color: var(--blue);
   gap: 4px;
@@ -262,29 +266,57 @@ svg {
 p {
   color: var(--sub);
   font-size: 11px;
-  margin: 6px 14px;
+  margin: 8px 13px;
+}
+p span {
+  display: block;
 }
 table {
-  border-collapse: collapse;
+  table-layout: fixed;
+  border-spacing: 0;
   width: 100%;
   font-size: 12px;
 }
-td,
-th {
-  text-align: left;
-  padding: 6px 12px;
-  border-block: 1px solid var(--line);
-  overflow-wrap: anywhere;
+td {
+  padding: 0;
+  border-bottom: 1px solid var(--line);
 }
-th {
+.level {
   background: var(--stripe);
-  font-weight: 500;
-  white-space: nowrap;
+  color: var(--sub);
+  font-size: 11px;
+  padding: 5px 13px;
+  border-bottom: 1px solid var(--line);
+}
+.result {
+  padding: 8px 13px;
+}
+.result .line {
+  justify-content: space-between;
+  margin-bottom: 3px;
+}
+.line small {
+  flex: none;
+}
+.result > small {
+  display: block;
 }
 td button {
+  padding: 1px 0;
+  min-width: 0;
+  font-family: var(--mono);
   white-space: normal;
   text-align: left;
   overflow-wrap: anywhere;
+}
+td button:hover {
+  text-decoration: underline;
+}
+.impact-filters button {
+  padding-inline: 2px;
+}
+.impact-filters .local {
+  grid-column: span 2;
 }
 pre {
   white-space: pre-wrap;

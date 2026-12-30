@@ -1,4 +1,5 @@
 import { openWorkspace } from './grid-session'
+import { connectTestSession } from './session'
 import { test, expect, type Page } from '@playwright/test'
 
 test.beforeEach(async ({ page }) => {
@@ -228,15 +229,81 @@ test('系统剪贴板不可用时保留原值，提示填写手动主键并由�
   await page.keyboard.press('Meta+c')
   await grid.getByText('新增行').click()
   await page.keyboard.press('Meta+v')
-  await expect(rows.first().locator('td')).toHaveText(['+', 'DEFAULT', "''", 'NULL', 'NULL', 'DEFAULT'])
+  await expect(rows.first().locator('td')).toHaveText(['+', 'DEFAULT', '', 'NULL', 'NULL', 'DEFAULT'])
   await expect(page.getByRole('status')).toContainText('请填写主键 code')
   await edit(page, 0, 1, 'B')
   await grid.getByRole('button', { name: '粘贴整行' }).click()
   await commit(page)
   const cells = rows.last().locator('td')
-  await expect(cells).toHaveText(['2', 'B', "''", 'NULL', 'NULL', 'B-label'])
+  await expect(cells).toHaveText(['2', 'B', '', 'NULL', 'NULL', 'B-label'])
+  await expect(cells.nth(2)).not.toHaveClass(/muted/)
   await expect(cells.nth(3)).toHaveClass(/muted/)
   await expect(cells.nth(4)).not.toHaveClass(/muted/)
+})
+test('表格只预览第一行非空文本，多行 JSON 和长文本保持单行高度', async ({ page }) => {
+  const json = '{\n  "input": "第一行",\n  "model": "demo"\n}'
+  const long = '长'.repeat(256)
+  await connectTestSession(page, (request) => {
+    if (request.action === 'objects') return [['jobs', 'BASE TABLE']]
+    if (request.action !== 'page') throw Error(request.action)
+    return {
+      columns: [{ name: 'executor_param', ty: 'text' }],
+      rows: [['普通文本'], [json], [' \r\n\t\r\n  标题\r正文'], ['\n \n'], [long + '结尾']],
+    }
+  })
+  await page.locator('.tree-row').getByText('jobs').click()
+  const rows = page.locator('.grid-view tbody tr')
+  await expect(rows).toHaveCount(5)
+  expect(await rows.locator('td:last-child').allTextContents()).toEqual([
+    '普通文本',
+    '{',
+    '  标题',
+    '',
+    long + '...',
+  ])
+  const heights = await rows.evaluateAll((list) => list.map((row) => row.clientHeight))
+  expect(heights).toEqual([26, 26, 26, 26, 26])
+})
+test('查询结果的单行预览可打开完整 JSON，复制保留原始换行', async ({ page }) => {
+  await openWorkspace(page)
+  const sql = page.locator('.cm-content:visible')
+  await sql.click()
+  await page.keyboard.press('Meta+a')
+  await page.keyboard.insertText(`SELECT '{' || char(10) || '"input":"测试"}' AS executor_param`)
+  await page.keyboard.press('Meta+Enter')
+  const cell = page.locator('.results:visible tbody td:last-child')
+  await expect(cell).toHaveText('{')
+  await cell.hover()
+  await cell.getByRole('button', { name: '单元格详情' }).click()
+  const dialog = page.getByRole('dialog', { name: '单元格详情' })
+  expect(await dialog.locator('pre').textContent()).toBe('{\n  "input": "测试"\n}')
+  await dialog.getByRole('button', { name: '复制原文' }).click()
+  await dialog.locator('footer').getByText('关闭').click()
+  await sql.click()
+  await page.keyboard.press('Meta+a')
+  await page.keyboard.press('Meta+v')
+  await expect(sql.locator('.cm-line')).toHaveText(['{', '"input":"测试"}'])
+})
+test('双击多行单元格时编辑完整原文，提交后仍只预览第一行', async ({ page }) => {
+  await openWorkspace(page)
+  await page.locator('.cm-content:visible').click()
+  await page.keyboard.press('Meta+a')
+  await page.keyboard.insertText("UPDATE codes SET name='标题' || char(10) || '内容' WHERE id=1")
+  await page.keyboard.press('Meta+Enter')
+  await page.getByText('确认执行', { exact: true }).click()
+  await page.locator('.tree-row').getByText('codes', { exact: true }).click()
+  const cell = page.locator('.grid-view:visible tbody tr:first-child td:last-child')
+  await expect(cell).toHaveText('标题')
+  await cell.dblclick()
+  const editor = page.getByRole('dialog', { name: '编辑单元格' })
+  await expect(editor.getByRole('textbox')).toHaveValue('标题\n内容')
+  await editor.getByRole('textbox').fill('标题\n修改后的内容')
+  await editor.getByText('暂存').click()
+  await commit(page)
+  await expect(cell).toHaveText('标题')
+  await cell.click({ button: 'right' })
+  await page.getByText('单元格详情', { exact: true }).click()
+  expect(await page.locator('dialog pre').textContent()).toBe('标题\n修改后的内容')
 })
 test('表分页、排序、筛选、只读视图与主题', async ({ page }) => {
   await openWorkspace(page)
@@ -252,6 +319,8 @@ test('表分页、排序、筛选、只读视图与主题', async ({ page }) => 
   await page.locator('.data:visible th').nth(1).click()
   await expect(rows.first()).toContainText('101')
   await page.locator('.clause:visible').first().click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.locator('.grid-view:visible').getByRole('form', { name: '筛选记录' })).toBeVisible()
   await page.getByLabel('筛选字段').selectOption('status')
   await page.getByPlaceholder('筛选值').fill('s1')
   await page.getByText('应用', { exact: true }).click()
@@ -267,6 +336,117 @@ test('表分页、排序、筛选、只读视图与主题', async ({ page }) => 
   await page.getByTitle('收起连接栏').click()
   await expect(page.locator('.sidebar')).toBeHidden()
 })
+test('WHERE 带入选中列，组合条件后回到首页，收起筛选条保留已应用条件', async ({ page }) => {
+  await openWorkspace(page)
+  await page.locator('.tab').first().click()
+  const grid = page.locator('.grid-view:visible')
+  const rows = grid.locator('tbody tr')
+  const where = grid.getByRole('button', { name: /^WHERE/ })
+  const form = grid.getByRole('form', { name: '筛选记录' })
+  const fields = form.getByLabel('筛选字段')
+  const ops = form.getByLabel('条件', { exact: true })
+  const values = form.getByLabel('筛选值')
+  await grid.getByTitle('下一页').click()
+  await expect(rows).toHaveCount(1)
+  await rows.getByText('s1').click()
+  await where.click()
+  await expect(fields).toHaveValue('status')
+  await expect(values).toBeFocused()
+  await ops.selectOption('eq')
+  await values.fill('s1')
+  await form.getByText('添加条件').click()
+  await fields.last().selectOption('id')
+  await ops.last().selectOption('gt')
+  await values.last().fill('95')
+  await values.last().press('Enter')
+  await expect(rows.locator('td.row-index')).toHaveText(['1', '2', '3'])
+  await expect(rows.first().locator('td').nth(1)).toHaveText('97')
+  await expect(form).toBeVisible()
+  await form.getByLabel('匹配方式').selectOption('OR')
+  await form.getByText('应用').click()
+  await expect(rows).toHaveCount(54)
+  await values.first().fill('未应用')
+  await values.first().press('Escape')
+  await expect(where).toBeFocused()
+  await expect(where).toHaveAttribute('aria-expanded', 'false')
+  await expect(where).toContainText('status = s1 OR id > 95')
+  await where.click()
+  await expect(values.first()).toHaveValue('s1')
+  await form.getByTitle('移除条件').last().click()
+  await expect(fields).toHaveCount(1)
+  await form.getByText('清除筛选').click()
+  await expect(rows).toHaveCount(100)
+  await expect(values).toHaveValue('')
+})
+
+test('按此值筛选与 WHERE 同步，NULL 无需输入，应用时保留未提交的表格修改', async ({ page }) => {
+  await page.setViewportSize({ width: 880, height: 560 })
+  await openWorkspace(page)
+  await page.locator('.tab').first().click()
+  const grid = page.locator('.grid-view:visible')
+  const rows = grid.locator('tbody tr')
+  const where = grid.getByRole('button', { name: /^WHERE/ })
+  await rows.first().locator('td').last().click({ button: 'right' })
+  await page.getByText('按此值筛选').click()
+  await expect(where).toContainText('note IS NULL')
+  await where.click()
+  const form = grid.getByRole('form', { name: '筛选记录' })
+  await expect(form.getByLabel('筛选字段')).toHaveValue('note')
+  await expect(form.getByLabel('筛选值')).toHaveCount(0)
+  await form.getByLabel('条件', { exact: true }).selectOption('notNull')
+  await form.getByText('应用').click()
+  await expect(rows).toHaveCount(0)
+  await form.getByText('清除筛选').click()
+  await expect(rows).toHaveCount(100)
+  await edit(page, 0, 2, '123')
+  await form.getByLabel('筛选值').fill('100')
+  await form.getByText('应用').click()
+  await expect(page.getByRole('status')).toContainText('请先提交或回滚')
+  await expect(grid.locator('td.modified')).toHaveText('123')
+  await expect(rows).toHaveCount(100)
+  await form.getByText('添加条件').click()
+  for (const control of await form.locator('select, input, button').all())
+    await expect(control).toBeInViewport({ ratio: 1 })
+})
+
+test('数据库拒绝筛选值时保留原结果，可以直接改值重试', async ({ page }) => {
+  await connectTestSession(
+    page,
+    (request) => {
+      if (request.action === 'schemas') return [['sales']]
+      if (request.action === 'objects') return [['orders', 'BASE TABLE']]
+      if (request.action !== 'page') throw Error(request.action)
+      const min = request.filter?.conditions[0].value
+      if (min && !Number.isInteger(Number(min))) throw Error('无效的整数')
+      return {
+        columns: [{ name: 'id', ty: 'integer', pk: true }],
+        rows: [1, 2, 3].filter((id) => id > Number(min ?? 0)).map((id) => [String(id)]),
+      }
+    },
+    'postgres',
+  )
+  await page.locator('.tree-row').getByText('sales', { exact: true }).click()
+  await page.locator('.tree-row').getByText('orders').click()
+  const grid = page.locator('.grid-view:visible')
+  const where = grid.getByRole('button', { name: /^WHERE/ })
+  await where.click()
+  await grid.getByLabel('条件', { exact: true }).selectOption('gt')
+  const input = grid.getByLabel('筛选值')
+  await input.fill('1')
+  await input.press('Enter')
+  await expect(grid.locator('tbody tr')).toHaveCount(2)
+  await input.fill('abc')
+  await input.press('Enter')
+  await expect(grid.locator('.failure')).toContainText('无效的整数')
+  await expect(grid.locator('tbody tr')).toHaveCount(2)
+  await expect(where).toContainText('id > 1')
+  await expect(input).toHaveValue('abc')
+  await input.fill('2')
+  await input.press('Enter')
+  await expect(grid.locator('tbody tr')).toHaveCount(1)
+  await expect(grid.locator('.failure')).toHaveCount(0)
+})
+
 test('同一批变更违反约束时完整回滚，保留待提交草稿', async ({ page }) => {
   await openWorkspace(page)
   await page.locator('.tree-row').getByText('codes', { exact: true }).click()

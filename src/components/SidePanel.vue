@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { resize } from '../work'
 
-const props = defineProps<{ id: string; label: string; right?: boolean }>()
+const props = defineProps<{ id: string; label: string; open: boolean; right?: boolean; inert?: boolean }>()
 const width = defineModel<number>({ required: true })
 const panel = ref<HTMLDivElement>()
 const size = ref({ min: 0, max: 0, current: 0 })
@@ -41,24 +41,26 @@ function nudge(dx: number) {
 </script>
 
 <template>
-  <div ref="panel" :id class="side" :class="{ right }" :style="{ width: width + 'px' }">
-    <slot />
-    <div
-      class="handle x"
-      role="separator"
-      tabindex="0"
-      aria-orientation="vertical"
-      :aria-controls="id"
-      :aria-label="label + '面板宽度'"
-      :aria-valuemin="size.min"
-      :aria-valuemax="size.max"
-      :aria-valuenow="size.current"
-      :aria-valuetext="size.current + ' 像素'"
-      :title="'调整' + label + '面板宽度（拖动或按 ← →）'"
-      @focus="measure"
-      @pointerdown="drag"
-      @keydown.left.prevent="nudge(-8)"
-      @keydown.right.prevent="nudge(8)"
-    />
+  <div class="panel-slot" :class="{ 'from-right': right, closed: !open }" :inert="!open || inert">
+    <div ref="panel" :id class="side" :class="{ right }" :style="{ width: width + 'px' }">
+      <slot />
+      <div
+        class="handle x"
+        role="separator"
+        tabindex="0"
+        aria-orientation="vertical"
+        :aria-controls="id"
+        :aria-label="label + '面板宽度'"
+        :aria-valuemin="size.min"
+        :aria-valuemax="size.max"
+        :aria-valuenow="size.current"
+        :aria-valuetext="size.current + ' 像素'"
+        :title="'调整' + label + '面板宽度（拖动或按 ← →）'"
+        @focus="measure"
+        @pointerdown="drag"
+        @keydown.left.prevent="nudge(-8)"
+        @keydown.right.prevent="nudge(8)"
+      />
+    </div>
   </div>
 </template>

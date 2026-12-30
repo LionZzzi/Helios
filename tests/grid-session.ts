@@ -88,10 +88,27 @@ function gridSession(page: Page) {
             default: c.pk && c.type === 'INTEGER' ? 'auto' : null,
           }))
         let sql = 'SELECT * FROM ' + table
-        if (r.filter) sql += ' WHERE ' + quote(r.filter.column) + ' = ?'
+        const params: string[] = []
+        if (r.filter) {
+          const clauses = r.filter.conditions.map(({ column, op, value }) => {
+            const col = quote(column)
+            if (op === 'null') return col + ' IS NULL'
+            if (op === 'notNull') return col + ' IS NOT NULL'
+            params.push(value)
+            if (op === 'contains') return 'instr(' + col + ', ?) > 0'
+            if (op === 'notContains') return 'instr(' + col + ', ?) = 0'
+            if (op === 'startsWith') return 'instr(' + col + ', ?) = 1'
+            if (op === 'endsWith') {
+              params.push(value)
+              return 'substr(' + col + ', -length(?)) = ?'
+            }
+            return col + ' ' + { eq: '=', ne: '<>', gt: '>', gte: '>=', lt: '<', lte: '<=' }[op] + ' ?'
+          })
+          sql += ' WHERE ' + clauses.join(r.filter.logic === 'OR' ? ' OR ' : ' AND ')
+        }
         if (r.sort) sql += ' ORDER BY ' + quote(r.sort) + (r.desc ? ' DESC' : ' ASC')
         sql += ' LIMIT ' + (r.size + 1) + ' OFFSET ' + (r.page - 1) * r.size
-        const { rows } = query(sql, r.filter ? [r.filter.value] : [])
+        const { rows } = query(sql, params)
         return {
           columns,
           rows: rows.slice(0, r.size),

@@ -177,6 +177,7 @@ impl Session {
 
 #[tauri::command]
 async fn connect(
+    app: tauri::AppHandle,
     sessions: tauri::State<'_, Sessions>,
     profile: Profile,
     password: Option<String>,
@@ -184,7 +185,7 @@ async fn connect(
 ) -> Output<Value> {
     let password = match password {
         Some(v) => v,
-        None if profile.remember => secrets::get(&profile)?,
+        None if profile.remember => secrets::get(&app, &profile).await?,
         None => String::new(),
     };
     let id = profile.id.clone();
@@ -284,6 +285,7 @@ fn main() {
             secrets::save_secret,
             files::pick_path,
             files::save_text,
+            files::export_table,
             files::open_sql
         ])
         .build(tauri::generate_context!())

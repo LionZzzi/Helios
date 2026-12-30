@@ -12,6 +12,7 @@ import {
   Columns3,
   Copy,
   Filter as FilterIcon,
+  Info,
   KeyRound,
   LoaderCircle,
   LockKeyhole,
@@ -26,8 +27,11 @@ import {
 } from '@lucide/vue'
 import { w, recover, profileFor, label, notify, copy, copiedRow, ask, resize } from '../work'
 import { run, message } from '../api'
-import type { Cell, Change, Column, Filter, Grid, Row, Tab } from '../types'
+import type { Cell, Change, Column, Grid, Row, Tab } from '../types'
+import { describeFilter, type Filter } from '../gridFilter'
 import ExportGrid from './ExportGrid.vue'
+import Fold from './Fold.vue'
+import GridFilter from './GridFilter.vue'
 import { hasProduction, isProduction } from '../connections'
 import Modal from './Modal.vue'
 
@@ -50,9 +54,10 @@ const error = ref(''),
   sort = ref(''),
   desc = ref(false)
 const filter = ref<Filter | null>(null)
-const filterDraft = reactive<Filter>({ column: '', op: 'contains', value: '' })
+const filterText = computed(() => filter.value && describeFilter(filter.value))
+const whereButton = ref<HTMLButtonElement>()
 const selected = ref<{ r: number; c: number }>(),
-  editing = ref<{ r: number; c: number }>(),
+  editing = ref<{ r: number; c: number; expanded: boolean }>(),
   input = ref('')
 const preview = ref(false),
   structure = ref(false),
@@ -72,7 +77,7 @@ const canPasteRow = computed(
 )
 const visible = computed(() => [...added.value, ...(grid.value?.rows.map((_, i) => i) ?? [])])
 const readonly = computed(() => (profile.value?.readOnly ? '只读连接' : grid.value?.reason))
-const detail = ref<string>()
+const detail = ref<{ raw: string; text: string }>()
 const contextMenu = ref<{ x: number; y: number; r: number; c: number }>()
 function showMenu(e: MouseEvent, r: number, c: number) {
   selected.value = { r, c }
@@ -88,23 +93,27 @@ function hideMenu() {
 }
 onMounted(() => window.addEventListener('click', hideMenu))
 onBeforeUnmount(() => window.removeEventListener('click', hideMenu))
-function cellDetail() {
-  const v = pick.value
-  if (!v) return
-  let text = display(value(v.r, v.c))
-  if (/^[{[]/.test(text))
+function cellDetail(r: number, c: number) {
+  selected.value = { r, c }
+  const v = value(r, c)
+  const raw = v ?? display(v)
+  let text = raw
+  if (/^\s*[{[]/.test(text))
     try {
       text = JSON.stringify(JSON.parse(text), null, 2)
     } catch {
       /* plain text */
     }
-  detail.value = text
+  detail.value = { raw, text }
 }
 function filterSelection() {
   const v = pick.value
   if (!v) return
   const data = value(v.r, v.c)
-  setFilter({ column: cols.value[v.c].name, op: data === null ? 'null' : 'eq', value: data ?? '' })
+  setFilter({
+    logic: 'AND',
+    conditions: [{ column: cols.value[v.c].name, op: data === null ? 'null' : 'eq', value: data ?? '' }],
+  })
 }
 const pending = computed(() => Array.from(drafts.entries()))
 const pages = [25, 50, 100, 200, 500, 1000]
@@ -141,7 +150,7 @@ async function rollback() {
   )
     reset()
 }
-async function load() {
+async function load(nextFilter?: Filter | null) {
   if (!table || t.busy || !w.online.has(t.id)) return
   t.busy = true
   error.value = ''
@@ -151,28 +160,36 @@ async function load() {
     loaded.value = await run<Grid>(t.id, t.db, {
       action: 'page',
       table,
-      page: page.value,
+      page: nextFilter === undefined ? page.value : 1,
       size: size.value,
       sort: sort.value,
       desc: desc.value,
-      filter: filter.value,
+      filter: nextFilter === undefined ? filter.value : nextFilter,
     })
+    if (nextFilter !== undefined) {
+      filter.value = nextFilter
+      page.value = 1
+    }
     ms.value = Math.round(performance.now() - start)
     if (scroller.value) scroller.value.scrollTop = 0
-    if (!filterDraft.column) filterDraft.column = cols.value[0]?.name ?? ''
   } catch (e) {
     error.value = message(e)
-    loaded.value = undefined
+    // A rejected predicate leaves the previous page and its field list available for correction.
+    if (nextFilter === undefined) loaded.value = undefined
   } finally {
     t.busy = false
   }
 }
-function reload(fn?: () => void) {
-  if (t.busy) return
+function canReload() {
+  if (t.busy) return false
   if (t.dirty) {
     notify('请先提交或回滚表格变更')
-    return
+    return false
   }
+  return true
+}
+function reload(fn?: () => void) {
+  if (!canReload()) return
   fn?.()
   void load()
 }
@@ -201,12 +218,12 @@ function changeSize(e: Event) {
     page.value = 1
   })
 }
-function setFilter(f: Filter | null) {
+function setFilter(next: Filter | null) {
+  if (canReload()) void load(next)
+}
+function closeFilter() {
   filtering.value = false
-  reload(() => {
-    filter.value = f ? { ...f } : null
-    page.value = 1
-  })
+  whereButton.value?.focus()
 }
 function canEdit(r: number, c: number) {
   const col = cols.value[c]
@@ -221,8 +238,9 @@ async function edit(r: number, c: number) {
     return
   }
   selected.value = { r, c }
-  editing.value = { r, c }
   input.value = value(r, c) ?? ''
+  editing.value = { r, c, expanded: needsExpandedCell(input.value) }
+  if (editing.value.expanded) return
   await nextTick()
   const field = scroller.value?.querySelector<HTMLInputElement>('.cell-editor')
   field?.focus()
@@ -271,10 +289,21 @@ function rowNum(r: number) {
 function display(v: Cell | undefined) {
   return v === null ? 'NULL' : v === undefined ? 'DEFAULT' : v === '' ? "''" : v
 }
+const previewLimit = 256
+function needsExpandedCell(v: Cell | undefined) {
+  return v != null && (v.length > previewLimit || /[\r\n]/.test(v))
+}
+function cellPreview(v: Cell | undefined) {
+  if (v == null) return display(v)
+  const text =
+    v.length > previewLimit ? v.slice(0, previewLimit).replace(/[\uD800-\uDBFF]$/, '') + '...' : v
+  if (!/[\r\n]/.test(text)) return text
+  return text.split(/[\r\n]/).find((line) => /\S/.test(line)) ?? ''
+}
 function width(c: number, i: Column) {
   if (widths[c]) return widths[c]
   const len = (s: string) => s.replace(/[^\x00-\xff]/g, 'xx').length
-  const cellLengths = grid.value?.rows.slice(0, 30).map((r) => len(r[c] ?? '')) ?? []
+  const cellLengths = grid.value?.rows.slice(0, 30).map((r) => len(cellPreview(r[c]))) ?? []
   return Math.min(290, Math.max(94, len(i.name) * 8 + 50, Math.max(...cellLengths) * 7.6 + 30))
 }
 function drag(e: PointerEvent, c: number, col: Column) {
@@ -426,15 +455,23 @@ watch(
         </button>
       </div>
       <div class="bar grid-actions">
-        <button class="clause" :class="{ on: filter }" :disabled="!grid" @click="filtering = true">
+        <button
+          ref="whereButton"
+          class="clause"
+          :class="{ on: filter }"
+          :disabled="!cols.length && !filtering"
+          :aria-expanded="filtering"
+          :aria-controls="'where-' + t.key"
+          @click="filtering = !filtering"
+        >
           <FilterIcon />
           WHERE
-          <span v-if="filter" class="name">
-            {{ filter.column }} {{ filter.op === 'eq' ? '=' : filter.op === 'null' ? 'IS NULL' : '包含' }}
-            {{ filter.op === 'null' ? '' : filter.value }}
-          </span>
+          <ChevronRight class="chev" :class="{ rotated: filtering }" />
+          <span v-if="filterText" class="name" :title="filterText">{{ filterText }}</span>
         </button>
-        <button v-if="filter" class="icon" title="清除筛选" @click="setFilter(null)"><X /></button>
+        <button v-if="filter && !filtering" class="icon" title="清除筛选" @click="setFilter(null)">
+          <X />
+        </button>
         <label class="clause order">
           ORDER BY
           <select
@@ -511,6 +548,17 @@ watch(
           </button>
         </template>
       </div>
+      <Fold :open="filtering">
+        <GridFilter
+          :id="'where-' + t.key"
+          :columns="cols"
+          :selected="pick && cols[pick.c]?.name"
+          :filter="filter"
+          :busy="t.busy"
+          @apply="setFilter"
+          @close="closeFilter"
+        />
+      </Fold>
     </template>
     <div v-if="error && !preview" class="failure">{{ error }}</div>
     <div v-if="!grid" class="center sub">
@@ -592,14 +640,26 @@ watch(
                 @dblclick="edit(r, c)"
               >
                 <input
-                  v-if="editing?.r === r && editing.c === c"
+                  v-if="editing?.r === r && editing.c === c && !editing.expanded"
                   class="cell-editor"
                   v-model="input"
                   @blur="finish()"
                   @keydown.enter.stop.prevent="endInput(true)"
                   @keydown.esc.stop.prevent="endInput(false)"
                 />
-                <template v-else>{{ display(value(r, c)) }}</template>
+                <template v-else>
+                  <span>{{ cellPreview(value(r, c)) }}</span>
+                  <button
+                    v-if="needsExpandedCell(value(r, c))"
+                    class="cell-detail"
+                    title="单元格详情"
+                    @click.stop="cellDetail(r, c)"
+                    @dblclick.stop
+                    @keydown.stop
+                  >
+                    <Info />
+                  </button>
+                </template>
               </td>
             </tr>
           </tbody>
@@ -703,7 +763,7 @@ watch(
           </button>
           <hr />
         </template>
-        <button @click="cellDetail">
+        <button @click="cellDetail(contextMenu!.r, contextMenu!.c)">
           <Columns3 />
           单元格详情
         </button>
@@ -721,40 +781,34 @@ watch(
         </button>
       </div>
     </Teleport>
-    <Modal v-if="detail !== undefined" title="单元格详情" :width="620" @close="detail = undefined">
-      <pre class="preview">{{ detail }}</pre>
+    <Modal
+      v-if="editing?.expanded"
+      :title="'编辑单元格 · ' + cols[editing.c].name"
+      :width="620"
+      @close="endInput(false)"
+    >
+      <textarea
+        v-model="input"
+        class="preview cell-text-editor"
+        aria-label="单元格原文"
+        autofocus
+        spellcheck="false"
+        @keydown.meta.enter.prevent="endInput(true)"
+      />
       <footer>
-        <button class="btn" @click="copy(detail!)">
+        <button class="btn" @click="endInput(false)">取消</button>
+        <button class="btn primary" @click="endInput(true)">暂存</button>
+      </footer>
+    </Modal>
+    <Modal v-if="detail !== undefined" title="单元格详情" :width="620" @close="detail = undefined">
+      <pre class="preview">{{ detail.text }}</pre>
+      <footer>
+        <button class="btn" @click="copy(detail!.raw)">
           <Copy />
-          复制
+          复制原文
         </button>
         <button class="btn primary" @click="detail = undefined">关闭</button>
       </footer>
-    </Modal>
-    <Modal v-if="filtering" title="筛选记录" @close="filtering = false">
-      <form @submit.prevent="setFilter(filterDraft)">
-        <div class="filters">
-          <select v-model="filterDraft.column" aria-label="筛选字段">
-            <option v-for="col in cols" :key="col.name">{{ col.name }}</option>
-          </select>
-          <select v-model="filterDraft.op" aria-label="条件">
-            <option value="contains">包含</option>
-            <option value="eq">等于</option>
-            <option value="null">为 NULL</option>
-          </select>
-          <input
-            v-if="filterDraft.op !== 'null'"
-            v-model="filterDraft.value"
-            autofocus
-            placeholder="筛选值"
-          />
-        </div>
-        <footer>
-          <button type="button" class="btn" @click="setFilter(null)">清除筛选</button>
-          <span class="grow" />
-          <button class="btn primary">应用</button>
-        </footer>
-      </form>
     </Modal>
     <Modal v-if="structure" title="表结构" :width="620" @close="structure = false">
       <div class="dialog-scroll">

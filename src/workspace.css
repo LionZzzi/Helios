@@ -54,11 +54,17 @@
 .tab > .name {
   margin-right: 16px;
 }
+.tabs .expand-connections,
 .tabs .all-tabs {
   flex: none;
-  border-left: 1px solid var(--line);
   border-radius: 0;
   width: 32px;
+}
+.tabs .expand-connections {
+  border-right: 1px solid var(--line);
+}
+.tabs .all-tabs {
+  border-left: 1px solid var(--line);
 }
 .tabs-menu {
   position: absolute;
@@ -195,6 +201,42 @@
   border-top: 1px solid var(--line);
   gap: 10px;
   color: var(--sub);
+}
+.query:not(:has(> .result-content)) > .editor {
+  flex-grow: 1;
+}
+.result-content {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow: clip;
+}
+.result-bar [aria-expanded='false'] svg {
+  transform: rotate(180deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+  /* Share the remaining height without animating the draggable split itself. */
+  .query > .editor {
+    transition: flex-grow var(--panel-motion);
+  }
+  .query:has(> .results-enter-from, > .results-leave-to) > .editor {
+    flex-grow: 1;
+  }
+  .results-enter-active,
+  .results-leave-active {
+    transition:
+      flex-grow var(--panel-motion),
+      opacity var(--panel-motion);
+  }
+  .results-enter-from,
+  .results-leave-to {
+    flex-grow: 0;
+    opacity: 0;
+  }
+  .result-bar [aria-expanded] svg {
+    transition: transform var(--fold-motion);
+  }
 }
 .result-bar strong {
   font-size: 11px;
@@ -373,13 +415,33 @@ table {
   height: 12px;
 }
 .data td {
+  height: 26px;
   font: 12.5px/1.45 var(--mono);
-  white-space: pre;
   cursor: cell;
 }
 .data td.row-index {
   font-family: inherit;
   cursor: pointer;
+}
+.data .cell-detail {
+  display: none;
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 2px;
+  color: var(--sub);
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.data td:is(:hover, .sel):has(> .cell-detail) {
+  padding-right: 30px;
+}
+.data td:is(:hover, .sel) .cell-detail {
+  display: flex;
+}
+.data .cell-detail:hover {
+  color: var(--blue);
 }
 .data tbody tr:nth-child(even) {
   background: var(--stripe);
@@ -424,6 +486,14 @@ table {
   background: var(--surface);
   padding: 0 8px;
 }
+.cell-text-editor {
+  display: block;
+  width: 100%;
+  height: min(40vh, 320px);
+  resize: vertical;
+  border: 1px solid var(--strong);
+  outline-color: var(--blue);
+}
 .grid-foot {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -456,17 +526,6 @@ table {
   padding: 0 3px;
   width: 78px;
   font-size: 11px;
-}
-.filters {
-  display: grid;
-  grid-template-columns: 3fr 2fr;
-  gap: 10px;
-}
-.filters input {
-  grid-column: 1/-1;
-}
-.filters select {
-  appearance: auto;
 }
 .info {
   width: 100%;
@@ -523,7 +582,14 @@ table {
   }
 }
 @container (max-width:490px) {
-  .grid-actions .refresh-label {
+  .grid-actions button {
+    padding-inline: 3px;
+  }
+  .grid-actions button.icon {
+    width: 22px;
+  }
+  .grid-actions .refresh-label,
+  .grid-actions .clause .name {
     display: none;
   }
   .grid-view .grid-actions {

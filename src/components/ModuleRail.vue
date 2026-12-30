@@ -40,7 +40,7 @@ watch(
       @click="openDatabase"
     >
       <Database aria-hidden="true" />
-      <span v-if="w.moduleLabels">数据库连接</span>
+      <span>数据库连接</span>
     </button>
     <button
       type="button"
@@ -51,11 +51,11 @@ watch(
       @click="w.module = 'lineage'"
     >
       <Network aria-hidden="true" />
-      <span v-if="w.moduleLabels">血缘分析</span>
+      <span>血缘分析</span>
     </button>
     <button type="button" class="module" aria-label="监控" title="监控 · 规划中" disabled>
       <Activity aria-hidden="true" />
-      <span v-if="w.moduleLabels">监控</span>
+      <span>监控</span>
     </button>
     <button
       type="button"
@@ -81,14 +81,37 @@ watch(
 .module {
   flex-direction: column;
   gap: 4px;
+  overflow: hidden;
   padding: 8px 0;
   border-radius: 8px;
   font-size: 11px;
   line-height: 14px;
   font-weight: 500;
 }
+.module span {
+  height: 14px;
+}
 .compact .module {
+  gap: 0;
   padding-block: 11px;
+}
+.compact .module span {
+  height: 0;
+  opacity: 0;
+  visibility: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .module {
+    transition:
+      gap var(--panel-motion),
+      padding-block var(--panel-motion);
+  }
+  .module span {
+    transition:
+      height var(--panel-motion),
+      opacity var(--fold-motion),
+      visibility var(--fold-motion);
+  }
 }
 .module svg {
   width: 18px;

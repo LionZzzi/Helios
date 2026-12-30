@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } fro
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronsLeftRight,
   Braces,
   CodeXml,
   Eye,
@@ -19,6 +20,7 @@ import {
 } from '@lucide/vue'
 import { objectName, type DiagramNode, type DiagramEdge, type LabelMode } from '../lineage/model'
 import type { Direction, FieldGraph, FieldRow, FieldTrace } from '../lineage/fields'
+import { collapseCtes, objectPathKey } from '../lineage/cte'
 import {
   neighborhood,
   layoutGraph,
@@ -29,11 +31,13 @@ import {
 } from '../lineage/layout'
 import { w } from '../work'
 import { useViewport } from '../lineage/viewport'
+import { moveCards } from '../lineage/motion'
 import LineageMap from './LineageMap.vue'
 
 const props = defineProps<{
   nodes: DiagramNode[]
   edges: DiagramEdge[]
+  hiddenCtes: Set<string>
   selected: string
   fieldData?: FieldGraph
   fieldMode: boolean
@@ -53,6 +57,7 @@ const emit = defineEmits<{
   edge: [id: string, row?: FieldRow]
   depth: [value: number]
   jump: [row: FieldRow, direction: Direction]
+  revealCtes: [ids: string[]]
 }>()
 const kinds = {
   source: { icon: Table2, label: '数据源' },
@@ -71,29 +76,50 @@ const flowing = computed(() => w.lineageFlow ?? !reducedMotion.value)
 const flowAction = computed(() => (flowing.value ? '关闭连线动画' : '开启连线动画'))
 const fields = computed(() => (props.fieldMode ? props.fieldData : undefined))
 const perLayer = ref(4)
+// Keep both endpoints when inserting intermediate steps into a limited view.
+const expandedPath = ref(new Set<string>())
+function revealPath(edge: DiagramEdge) {
+  if (!edge.via) return
+  for (const id of [edge.from, ...edge.via, edge.to]) expandedPath.value.add(id)
+  emit('revealCtes', edge.via)
+}
+watch([() => props.selected, () => props.nodes, () => props.depth], () => expandedPath.value.clear())
+const objectEdges = computed(() => collapseCtes(props.edges, props.hiddenCtes))
+const drawnFields = computed(() => {
+  if (!fields.value) return
+  return { rows: fields.value.rows, links: collapseCtes(fields.value.links, props.hiddenCtes) }
+})
+const drawnTrace = computed(() => {
+  const trace = props.trace
+  if (!trace || !drawnFields.value || !props.hiddenCtes.size) return trace
+  return { ...trace, links: new Set<DiagramEdge>(drawnFields.value.links.filter(trace.includes)) }
+})
 const display = computed(() => {
   const selection =
     props.isolated && props.trace ? new Set([...props.trace.rows].map((r) => r.nodeId)) : undefined
-  const nodes = selection ? props.nodes.filter((n) => selection.has(n.id)) : props.nodes
+  const nodes = props.nodes.filter(
+    (n) => !props.hiddenCtes.has(n.id) && (!selection || selection.has(n.id)),
+  )
   const edges = selection
-    ? props.edges.filter((e) => selection.has(e.from) && selection.has(e.to))
-    : props.edges
+    ? objectEdges.value.filter((e) => selection.has(e.from) && selection.has(e.to))
+    : objectEdges.value
   const depth = props.depth < 0 ? (nodes.length > 12 ? 1 : 0) : props.depth
   const section = depth
-    ? neighborhood(nodes, edges, props.selected, depth, perLayer.value)
+    ? neighborhood(nodes, edges, props.selected, depth, perLayer.value, expandedPath.value)
     : { nodes, edges }
   const moreBranches =
     depth &&
     section.nodes.length < nodes.length &&
-    neighborhood(nodes, edges, props.selected, depth, nodes.length).nodes.length > section.nodes.length
+    neighborhood(nodes, edges, props.selected, depth, nodes.length, expandedPath.value).nodes.length >
+      section.nodes.length
   return { ...section, depth, moreBranches, hidden: nodes.length - section.nodes.length }
 })
 const detailed = computed(() =>
   layoutGraph(
     display.value.nodes,
     display.value.edges,
-    fields.value,
-    props.isolated ? props.trace : undefined,
+    drawnFields.value,
+    props.isolated ? drawnTrace.value : undefined,
     undefined,
     props.vertical,
   ),
@@ -105,22 +131,28 @@ const graph = computed(() =>
     ? layoutGraph(display.value.nodes, display.value.edges, undefined, undefined, undefined, props.vertical)
     : detailed.value,
 )
-const tracedObjects = computed(() => new Set(Array.from(props.trace?.rows ?? [], (row) => row.nodeId)))
-const tracedEdges = computed(() => {
-  const pairs = new Map<string, Set<string>>()
-  for (const edge of props.trace?.links ?? []) {
-    if (!pairs.has(edge.from)) pairs.set(edge.from, new Set())
-    pairs.get(edge.from)!.add(edge.to)
-  }
-  return pairs
+const badges = computed(() => {
+  if (!props.hiddenCtes.size) return []
+  const names = new Map(props.nodes.map((n) => [n.id, objectName(n)]))
+  return graph.value.badges.flatMap(({ edge, x, y }) => {
+    if (!edge.via) return []
+    const route = names.get(edge.from) + ' → ' + names.get(edge.to)
+    const steps = edge.via.map((id) => names.get(id)).join('、')
+    const label = '经 ' + edge.via.length + ' 个 CTE'
+    const title = route + ' · ' + label + '，展开 ' + steps
+    return [{ edge, key: objectPathKey(edge), label, x, y, title }]
+  })
 })
+const tracedObjects = computed(() => new Set(Array.from(props.trace?.rows ?? [], (row) => row.nodeId)))
+const tracedEdges = computed(() => new Set(Array.from(drawnTrace.value?.links ?? [], objectPathKey)))
 function related(edge: DiagramEdge) {
   if (!props.trace) return props.selected === edge.from || props.selected === edge.to
-  return compact.value ? tracedEdges.value.get(edge.from)?.has(edge.to) : props.trace.links.has(edge)
+  return compact.value ? tracedEdges.value.has(objectPathKey(edge)) : drawnTrace.value?.links.has(edge)
 }
 const nextOnPath = computed(() => {
   const next = new Map<FieldRow, FieldRow>()
-  props.path.slice(1).forEach((row, i) => next.set(props.path[i], row))
+  const path = props.path.filter((row) => !props.hiddenCtes.has(row.nodeId))
+  path.slice(1).forEach((row, i) => next.set(path[i], row))
   return next
 })
 const directions = {
@@ -230,10 +262,21 @@ const {
   pan,
   key,
   keepVisible,
-} = useViewport(48, fit, zoom, () => {
+} = useViewport(48, fit, zoom, refit)
+function refit() {
   if (collapseMode.value === 'manual') frame(graph.value)
   else fit()
-})
+}
+const scene = ref<HTMLElement>()
+watch(
+  [reducedMotion, () => props.hiddenCtes.size, compact, () => props.isolated, perLayer],
+  ([reduce], [wasReduced], cleanup) => {
+    if (reduce || wasReduced || !scene.value) return
+    const controller = new AbortController()
+    cleanup(() => controller.abort())
+    void moveCards(scene.value, controller.signal)
+  },
+)
 const minScale = computed(() => Math.min(0.25, fitScale(graph.value)))
 const maxScale = 2.5
 const collapseBelow = 0.4
@@ -303,14 +346,16 @@ function zoom(scale: number, x?: number, y?: number) {
   if (canCollapse.value && !compact.value && scale < collapseBelow) return collapse()
   scaleAt(Math.min(maxScale, Math.max(minScale.value, scale)), x, y)
 }
-function reveal(e: FocusEvent, x: number, y: number, height = nodeHeight) {
-  if ((e.target as HTMLElement).matches(':focus-visible')) keepVisible(x, y, nodeWidth, height)
+function reveal(e: FocusEvent, x: number, y: number, height = nodeHeight, width = nodeWidth) {
+  if ((e.target as HTMLElement).matches(':focus-visible')) keepVisible(x, y, width, height)
 }
-function locate(row: FieldRow) {
-  const card = graph.value.nodes.find((v) => v.node.id === row.nodeId)
+function locate(row?: FieldRow) {
+  const card = graph.value.nodes.find((v) => v.node.id === (row?.nodeId ?? props.selected))
   if (!card) return
+  const before = view.x
   gliding.value = !reducedMotion.value
-  if (compact.value) keepVisible(card.x, card.y, nodeWidth, card.height)
+  if (!row || compact.value)
+    keepVisible(card.x, card.y, nodeWidth, !compact.value && fields.value ? fieldHeader : card.height)
   else
     keepVisible(
       card.x,
@@ -318,6 +363,9 @@ function locate(row: FieldRow) {
       nodeWidth,
       fieldHeight,
     )
+  // At either end of the chain, use the space beside the selection for its neighbors.
+  const overflow = graph.value.width * view.scale - size.width
+  if (view.x !== before && overflow > 0) view.x = Math.max(-overflow - 14, Math.min(14, view.x))
 }
 onMounted(() => {
   motionPreference.onchange = (event) => (reducedMotion.value = event.matches)
@@ -330,13 +378,36 @@ watch(
   () => (perLayer.value = 4),
 )
 watch(
+  () => props.hiddenCtes,
+  (hidden, previous) => {
+    if (hidden.size > previous.size) expandedPath.value.clear()
+    refit()
+  },
+)
+watch(
   [() => props.nodes, fields, () => props.isolated, () => props.vertical, () => props.depth, perLayer],
   fit,
 )
 watch(
   () => props.selected,
   () => {
-    if (display.value.hidden || props.depth > 0) fit()
+    if (display.value.hidden || props.depth > 0) refit()
+    else if (!props.activeRow) locate()
+  },
+)
+// Opening a side panel narrows a manually zoomed view. Keep the selected card
+// in sight without fitting the entire graph or changing the vertical position.
+watch(
+  () => size.width,
+  (width, previous) => {
+    if (width >= previous) return
+    const card = graph.value.nodes.find((v) => v.node.id === props.selected)
+    if (!card) return
+    const left = view.x + card.x * view.scale
+    const cardWidth = nodeWidth * view.scale
+    const margin = Math.min(14, (width - cardWidth) / 2)
+    view.x += Math.max(margin - left, Math.min(0, width - margin - left - cardWidth))
+    gliding.value = false
   },
 )
 watch(
@@ -373,6 +444,7 @@ watch(
   >
     <div
       v-if="size.width"
+      ref="scene"
       class="scene"
       :class="{ overview: view.scale < 0.78, compact, tracing: trace }"
       :style="{
@@ -445,6 +517,22 @@ watch(
           </g>
         </g>
       </svg>
+      <button
+        v-for="{ edge, key: pathKey, label, x, y, title } in badges"
+        :key="pathKey"
+        type="button"
+        class="cte-badge"
+        :class="{ involved: tracedEdges.has(pathKey) }"
+        :style="{ left: x + 'px', top: y + 'px' }"
+        :title
+        :aria-label="title"
+        aria-expanded="false"
+        @focus="reveal($event, x - 54, y - 12, 24, 108)"
+        @click="revealPath(edge)"
+      >
+        <ChevronsLeftRight aria-hidden="true" />
+        {{ label }}
+      </button>
       <template
         v-for="{
           node,
@@ -469,6 +557,7 @@ watch(
           v-if="rows"
           class="field-card"
           :class="[node.origin, { selected: selected === node.id, involved: tracedObjects.has(node.id) }]"
+          :data-node="node.id"
           :style="position"
         >
           <button
@@ -562,6 +651,7 @@ watch(
           type="button"
           class="card"
           :class="[node.origin, { involved: tracedObjects.has(node.id) }]"
+          :data-node="node.id"
           :style="position"
           :aria-label="name"
           :aria-pressed="selected === node.id"
@@ -606,23 +696,25 @@ watch(
       还有 {{ display.hidden }} 个对象 ·
       {{ display.moreBranches ? '展开更多' : display.depth >= 3 ? '显示全部' : '再看一层' }}
     </button>
-    <LineageMap
-      v-if="clipped && !mapClosed"
-      :graph
-      :view
-      :size
-      :selected
-      :traced="tracedObjects"
-      :active="activeRow"
-      @move="
-        (x, y) => {
-          manual()
-          view.x = x
-          view.y = y
-        }
-      "
-      @hide="hideMap = true"
-    />
+    <Transition name="map">
+      <LineageMap
+        v-if="clipped && !mapClosed"
+        :graph
+        :view
+        :size
+        :selected
+        :traced="tracedObjects"
+        :active="activeRow"
+        @move="
+          (x, y) => {
+            manual()
+            view.x = x
+            view.y = y
+          }
+        "
+        @hide="hideMap = true"
+      />
+    </Transition>
     <button
       v-if="clipped && mapClosed"
       class="icon show-map"
@@ -740,6 +832,15 @@ watch(
   transform-origin: 0 0;
 }
 @media (prefers-reduced-motion: no-preference) {
+  .map-enter-active,
+  .map-leave-active {
+    transition: opacity var(--fold-motion);
+  }
+  .map-enter-from,
+  .map-leave-to {
+    opacity: 0;
+    pointer-events: none;
+  }
   .gliding .scene {
     transition: transform 230ms ease-out;
   }
@@ -761,6 +862,30 @@ marker {
 .wire {
   fill: none;
   stroke: var(--ink);
+}
+.cte-badge {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 15px;
+  border: 1px solid color-mix(in srgb, var(--blue) 42%, var(--line));
+  background: var(--raised);
+  color: var(--blue);
+  font-size: clamp(11px, 11px / var(--zoom), 14px);
+  height: 24px;
+  gap: 3px;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.cte-badge svg {
+  width: 13px;
+  height: 13px;
+}
+.overview .cte-badge svg {
+  display: none;
+}
+.cte-badge:hover {
+  background: var(--select);
+  border-color: var(--blue);
 }
 .edge {
   stroke-width: 1.7;
@@ -1098,10 +1223,10 @@ marker {
 .compact .card {
   gap: 5px;
 }
-.tracing :is(.field-card, .card):not(.involved) {
+.tracing :is(.field-card, .card, .cte-badge):not(.involved) {
   opacity: 0.53;
 }
-.tracing :is(.field-card, .card):hover {
+.tracing :is(.field-card, .card, .cte-badge):hover {
   opacity: 1;
 }
 .compact .involved {

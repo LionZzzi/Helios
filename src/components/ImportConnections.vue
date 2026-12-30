@@ -53,6 +53,7 @@ function readProfile(value: unknown): Profile | undefined {
     readOnly: src.read_only === true || src.readOnly === true,
     production: src.is_production === true || src.production === true,
     productionDatabases: names(src.production_databases ?? src.productionDatabases),
+    hideUsers: src.show_user_admin === false,
     visibleDatabases: names(src.visible_databases ?? src.visibleDatabases),
     schema: kind === 'postgres' ? text(src.default_schema ?? src.schema) : '',
     note: text(src.note),

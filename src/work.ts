@@ -59,6 +59,8 @@ export const w = reactive({
   dark: stored('dark', false),
   moduleLabels: stored('moduleLabels', true),
   lineageFlow: stored<boolean | null>('lineageFlow', null),
+  lineageHideCtes: stored('lineageHideCtes', false),
+  lineageCatalogOpen: stored('lineageCatalogOpen', false),
   module: 'database' as 'database' | 'lineage',
   lineageInput: null as null | {
     source: LineageSource
@@ -103,6 +105,8 @@ for (const k of [
   'dark',
   'moduleLabels',
   'lineageFlow',
+  'lineageHideCtes',
+  'lineageCatalogOpen',
   'leftWidth',
   'rightWidth',
 ] as const) {

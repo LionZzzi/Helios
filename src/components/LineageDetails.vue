@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
-  ChevronDown,
-  ChevronUp,
+  ListTree,
+  Columns3,
+  Table2,
+  PanelRightClose,
   KeyRound,
   CornerUpLeft,
   Workflow,
@@ -10,12 +12,14 @@ import {
   Minus,
   Plus,
   Scan,
+  Maximize2,
 } from '@lucide/vue'
 import type { FieldGraph, FieldTrace, FieldRow } from '../lineage/fields'
-import { resize } from '../work'
 import type { Target } from '../lineage/enrich'
 import LineageImpact from './LineageImpact.vue'
 import FieldFlow from './FieldFlow.vue'
+import Fold from './Fold.vue'
+import Modal from './Modal.vue'
 import {
   objectName,
   type StatementInfo,
@@ -31,6 +35,7 @@ const props = defineProps<{
   rows?: FieldRow[]
   nodes: DiagramNode[]
   edges: DiagramEdge[]
+  hiddenCtes: Set<string>
   activeRow?: FieldRow
   root?: FieldRow
   fields?: FieldGraph
@@ -48,10 +53,12 @@ const emit = defineEmits<{
   locate: [range: SqlRange]
   select: [id: string, column: string]
   inspect: [row: FieldRow]
+  close: []
 }>()
-const collapsed = ref(false)
-const panel = ref<HTMLElement>()
+const closeButton = ref<HTMLButtonElement>()
+defineExpose({ focus: () => closeButton.value?.focus() })
 const flow = ref<InstanceType<typeof FieldFlow>>()
+const expanded = ref(false)
 const tab = ref<'source' | 'impact' | 'issues'>(props.objectMode ? 'impact' : 'source')
 const flowPreference = ref<boolean>()
 const showFlow = computed(
@@ -79,41 +86,49 @@ const influences = computed(() => {
     }) ?? []
   )
 })
-function openTab(section: typeof tab.value) {
-  tab.value = section
-  collapsed.value = false
-}
-function toggleFlow() {
-  flowPreference.value = !showFlow.value
-  collapsed.value = false
-}
-const height = ref<number>()
-const actual = ref(0)
-const maximum = ref(0)
-const minimum = 155
-const observer = new ResizeObserver(() => {
-  const el = panel.value!
-  actual.value = el.offsetHeight
-  maximum.value = Math.max(minimum, el.parentElement!.clientHeight - 134)
-  scrollToField()
-})
-onMounted(() => {
-  observer.observe(panel.value!)
-  observer.observe(panel.value!.parentElement!)
+const body = ref<HTMLElement>()
+const observer = new ResizeObserver(scrollToField)
+watch(body, (el) => {
+  observer.disconnect()
+  if (el) observer.observe(el)
 })
 onBeforeUnmount(() => observer.disconnect())
-function setHeight(value: number) {
-  height.value = Math.min(maximum.value, Math.max(minimum, value))
-}
-function drag(e: PointerEvent) {
-  if (e.button || !e.isPrimary) return
-  const start = actual.value
-  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-  resize(e, (_, dy) => setHeight(start - dy))
-}
-const body = ref<HTMLElement>()
 const catalog = ref(false)
 const nodeMap = computed(() => new Map(props.nodes.map((node) => [node.id, node])))
+const hiddenSteps = computed(() => {
+  const hidden = props.hiddenCtes
+  if (!hidden.size) return []
+  const steps = new Map<string, FieldRow[]>()
+  if (props.trace) {
+    for (const row of props.trace.rows) {
+      if (!hidden.has(row.nodeId)) continue
+      if (!steps.has(row.nodeId)) steps.set(row.nodeId, [])
+      steps.get(row.nodeId)!.push(row)
+    }
+  } else {
+    // For an object, show the hidden steps up to the next visible objects.
+    for (const direction of ['from', 'to'] as const) {
+      const queue = new Set([props.node.id])
+      for (const id of queue) {
+        for (const edge of props.edges) {
+          const next = direction === 'from' ? edge.to : edge.from
+          if (edge[direction] !== id || !hidden.has(next)) continue
+          queue.add(next)
+          steps.set(next, [])
+        }
+      }
+    }
+  }
+  return props.nodes
+    .filter((node) => steps.has(node.id))
+    .map((node) => {
+      const rows = steps.get(node.id)!
+      const indices = new Set(rows.map((r) => r.sqlIndex))
+      const fields = rows.length ? node.fields.filter((_, i) => indices.has(i)) : node.fields
+      const conditions = [...(node.conditions ?? []), ...fields.flatMap((f) => f.conditions ?? [])]
+      return { node, fields, conditions, row: rows.length === 1 ? rows[0] : undefined }
+    })
+})
 const parents = computed(() =>
   props.edges
     .filter((edge) => edge.to === props.node.id && !edge.origin)
@@ -143,10 +158,8 @@ const formula = computed(() => {
 })
 watch(
   () => props.node,
-  (node, old) => {
-    if (props.objectMode && !old) tab.value = 'impact'
+  (node) => {
     catalog.value = !!node.metadata && !node.fromView && !node.write
-    if (node.id !== old?.id) collapsed.value = false
   },
   { immediate: true },
 )
@@ -155,11 +168,13 @@ watch(
   (row) => {
     if (!row) return
     catalog.value = !!props.node.metadata && (row.sqlIndex === undefined || (reads.value && !!row.column))
-    collapsed.value = false
   },
 )
+watch([() => props.activeRow, () => props.node], () => {
+  if (tab.value === 'impact') body.value?.scrollTo(0, 0)
+})
 function scrollToField() {
-  if (collapsed.value || !props.activeRow || !body.value) return
+  if (!props.activeRow || !body.value) return
   const active = body.value.querySelector('tr.highlight')
   if (!active) return
   const bounds = body.value.getBoundingClientRect()
@@ -168,7 +183,9 @@ function scrollToField() {
   if (rect.top < bounds.top + header || rect.bottom > bounds.bottom)
     body.value.scrollTop += rect.top - bounds.top - Math.max(header, (bounds.height - rect.height) / 2)
 }
-watch([() => props.activeRow, () => props.related, showFlow, catalog], scrollToField, { flush: 'post' })
+watch([() => props.activeRow, () => props.related, showFlow, catalog, tab], scrollToField, {
+  flush: 'post',
+})
 
 const relatedRows = computed(
   () =>
@@ -234,132 +251,112 @@ function hints(field: LineageField) {
 </script>
 
 <template>
-  <section
-    ref="panel"
-    id="lineage-details"
-    class="details"
-    :class="{ collapsed, tracing: activeRow && showFlow }"
-    aria-label="血缘详情"
-    :style="{ height: !collapsed && height ? height + 'px' : undefined }"
-  >
-    <div
-      v-if="!collapsed"
-      class="handle y"
-      role="separator"
-      tabindex="0"
-      aria-label="上下分区高度"
-      aria-orientation="horizontal"
-      aria-controls="lineage-details"
-      :aria-valuemin="minimum"
-      :aria-valuemax="maximum"
-      :aria-valuenow="actual"
-      title="拖动调整高度，双击恢复"
-      @pointerdown="drag"
-      @dblclick="height = undefined"
-      @keydown.up.prevent="setHeight(actual + 16)"
-      @keydown.down.prevent="setHeight(actual - 16)"
-      @keydown.home.prevent="height = undefined"
-    />
-    <div class="bar detail-head">
+  <aside class="details" aria-label="血缘详情">
+    <div class="bar panel-head">
+      <ListTree class="blue" />
+      <strong>血缘详情</strong>
+      <span class="grow" />
+      <small
+        v-if="
+          objectMode || node.origin || (tab === 'source' && catalog) || activeRow?.expanded === 'database'
+        "
+        class="green"
+      >
+        数据库补充
+      </small>
+      <small v-else class="blue">
+        {{ node.kind === 'job' || node.kind === 'dataset' ? '运行事件' : 'SQL 静态' }}
+      </small>
+      <button ref="closeButton" class="icon" title="收起详情" @click="emit('close')">
+        <PanelRightClose />
+      </button>
+    </div>
+    <div class="detail-head">
       <div class="segments sections" role="group" aria-label="详情内容">
-        <button
-          :aria-pressed="tab === 'source'"
-          :class="{ on: tab === 'source' }"
-          @click="openTab('source')"
-        >
+        <button :aria-pressed="tab === 'source'" :class="{ on: tab === 'source' }" @click="tab = 'source'">
           来源与计算
         </button>
-        <button
-          :aria-pressed="tab === 'impact'"
-          :class="{ on: tab === 'impact' }"
-          @click="openTab('impact')"
-        >
+        <button :aria-pressed="tab === 'impact'" :class="{ on: tab === 'impact' }" @click="tab = 'impact'">
           影响分析
         </button>
-        <button
-          :aria-pressed="tab === 'issues'"
-          :class="{ on: tab === 'issues' }"
-          @click="openTab('issues')"
-        >
+        <button :aria-pressed="tab === 'issues'" :class="{ on: tab === 'issues' }" @click="tab = 'issues'">
           诊断{{ reports.length ? ' · ' + reports.length : '' }}
         </button>
       </div>
-      <button
-        v-if="activeRow && tab === 'source'"
-        class="toggle"
-        :aria-pressed="showFlow"
-        aria-label="字段流向"
-        :title="showFlow ? '隐藏字段流向' : '显示字段流向'"
-        @click="toggleFlow"
-      >
-        <Workflow />
-        字段流向
-      </button>
-
-      <span class="name object" :title="[selectedName, formula].filter(Boolean).join('\n')">
-        {{ selectedName }}
-        <template v-if="formula">· {{ formula }}</template>
-      </span>
-      <span class="grow" />
-      <button
-        v-if="flow && root && root !== activeRow && fields && !collapsed"
-        class="anchor"
-        :aria-label="'返回追踪字段 ' + fields.label(root)"
-        :title="'返回追踪字段 ' + fields.label(root)"
-        @click="emit('inspect', root)"
-      >
-        <Pin />
-        <span class="name">{{ fields.label(root) }}</span>
-      </button>
-      <div v-if="flow && !collapsed" class="flow-tools" role="group" aria-label="流向图缩放">
-        <button class="icon" title="缩小流向图" @click="flow.zoom(flow.view.scale / 1.2)"><Minus /></button>
-        <button class="percent" title="流向图实际大小" @click="flow.zoom(1)">
-          {{ Math.round(flow.view.scale * 100) }}%
-        </button>
+      <div v-if="tab !== 'issues'" class="selection line">
+        <Columns3 v-if="activeRow" class="sub" />
+        <Table2 v-else class="sub" />
+        <strong class="name grow" :title="[selectedName, formula].filter(Boolean).join('\n')">
+          {{ selectedName }}
+        </strong>
         <button
-          class="icon"
-          title="放大流向图"
-          :disabled="flow.view.scale >= 2.5"
-          @click="flow.zoom(flow.view.scale * 1.2)"
+          v-if="activeRow && tab === 'source'"
+          class="toggle"
+          :aria-pressed="showFlow"
+          aria-label="字段流向"
+          :title="showFlow ? '隐藏字段流向' : '显示字段流向'"
+          @click="flowPreference = !showFlow"
         >
-          <Plus />
-        </button>
-        <button class="icon" title="适应流向图" @click="flow.fit()"><Scan /></button>
-      </div>
-      <div v-if="tab === 'source' && node.metadata && (!node.origin || node.fromView)" class="segments">
-        <button :aria-pressed="!catalog" :class="{ on: !catalog }" @click="catalog = false">
-          {{ node.fromView ? '视图定义' : objectMode ? '引用信息' : 'SQL 静态' }}
-        </button>
-        <button :aria-pressed="catalog" :class="{ on: catalog }" @click="catalog = true">
-          数据库字段 · {{ columns.length }}
+          <Workflow />
+          字段流向
         </button>
       </div>
-      <span
-        v-else-if="objectMode || node.origin || activeRow?.expanded === 'database'"
-        class="green source-key"
-      >
-        数据库补充
-      </span>
-      <span v-else class="blue source-key">
-        {{ node.kind === 'job' || node.kind === 'dataset' ? '运行事件' : 'SQL 静态' }}
-      </span>
-      <button class="icon" :title="collapsed ? '展开详情' : '收起详情'" @click="collapsed = !collapsed">
-        <ChevronUp v-if="collapsed" />
-        <ChevronDown v-else />
-      </button>
     </div>
-    <FieldFlow
-      v-if="activeRow && trace && fields && showFlow"
-      v-show="!collapsed"
-      ref="flow"
-      :nodes
-      :fields
-      :trace
-      :active="activeRow"
-      :aria-description="root && '追踪 ' + fields.label(root)"
-      @inspect="emit('inspect', $event)"
-    />
-    <div ref="body" class="body" :key="node.id + tab" v-show="!collapsed">
+    <Fold v-if="activeRow && trace && fields" :open="showFlow">
+      <Teleport to="body" :disabled="!expanded">
+        <component
+          :is="expanded ? Modal : 'div'"
+          v-bind="expanded ? { title: '字段流向', width: 960 } : {}"
+          class="flow-panel"
+          @close="expanded = false"
+        >
+          <div class="flow-bar line">
+            <strong v-if="expanded" class="name" :title="selectedName">{{ selectedName }}</strong>
+            <code class="name grow" :title="formula">{{ formula }}</code>
+            <button
+              v-if="root && root !== activeRow"
+              class="anchor"
+              :aria-label="'返回追踪字段 ' + fields.label(root)"
+              :title="'返回追踪字段 ' + fields.label(root)"
+              @click="emit('inspect', root)"
+            >
+              <Pin />
+              <span class="name">{{ fields.label(root) }}</span>
+            </button>
+            <div v-if="flow" class="flow-tools" role="group" aria-label="流向图缩放">
+              <button class="icon" title="缩小流向图" @click="flow.zoom(flow.view.scale / 1.2)">
+                <Minus />
+              </button>
+              <button class="percent" title="流向图实际大小" @click="flow.zoom(1)">
+                {{ Math.round(flow.view.scale * 100) }}%
+              </button>
+              <button
+                class="icon"
+                title="放大流向图"
+                :disabled="flow.view.scale >= 2.5"
+                @click="flow.zoom(flow.view.scale * 1.2)"
+              >
+                <Plus />
+              </button>
+              <button class="icon" title="适应流向图" @click="flow.fit()"><Scan /></button>
+              <button v-if="!expanded" class="icon" title="展开流向图" @click="expanded = true">
+                <Maximize2 />
+              </button>
+            </div>
+          </div>
+          <FieldFlow
+            ref="flow"
+            :nodes
+            :fields
+            :trace
+            :active="activeRow"
+            :aria-description="root && '追踪 ' + fields.label(root)"
+            @inspect="emit('inspect', $event)"
+          />
+        </component>
+      </Teleport>
+    </Fold>
+    <div ref="body" class="body" :key="tab === 'source' ? node.id + tab : tab">
       <LineageImpact
         v-if="tab === 'impact'"
         :node
@@ -386,16 +383,15 @@ function hints(field: LineageField) {
         </button>
       </template>
       <template v-else>
-        <div class="explanation" v-if="activeRow && !showFlow">
-          <strong>{{ selectedName }}</strong>
-          <span class="badge">{{ activeRow.transformation || '源字段' }}</span>
-          <button
-            v-if="activeRow.ranges?.length"
-            class="source"
-            @click="emit('locate', activeRow.ranges[0])"
-          >
-            第 {{ activeRow.ranges[0].line }} 行
+        <div v-if="node.metadata && (!node.origin || node.fromView)" class="segments data-source">
+          <button :aria-pressed="!catalog" :class="{ on: !catalog }" @click="catalog = false">
+            {{ node.fromView ? '视图定义' : objectMode ? '引用信息' : 'SQL 静态' }}
           </button>
+          <button :aria-pressed="catalog" :class="{ on: catalog }" @click="catalog = true">
+            数据库字段 · {{ columns.length }}
+          </button>
+        </div>
+        <div v-if="activeRow" class="warnings">
           <span v-if="activeRow.issue || activeRow.pending" class="amber">
             {{ activeRow.issue || '来源待定' }} · 不计入已确认关系
           </span>
@@ -405,10 +401,9 @@ function hints(field: LineageField) {
           <span v-if="activeRow.transformation === '行数统计'">
             统计当前查询处理后的行数，不依赖单个列值
           </span>
-          <span v-if="node.fromView" class="green">视图定义</span>
         </div>
-        <div v-if="!showFlow && influences.length" class="explanation">
-          <span class="sub">影响条件</span>
+        <div v-if="influences.length" class="conditions">
+          <small>影响条件</small>
           <button
             class="condition"
             v-for="({ condition, source }, index) of influences"
@@ -419,6 +414,38 @@ function hints(field: LineageField) {
             }}{{ condition.range ? ' · 第 ' + condition.range.line + ' 行' : '' }}
           </button>
         </div>
+        <details v-if="hiddenSteps.length" open class="cte-steps" aria-label="隐藏的 CTE">
+          <summary>隐藏的 CTE · {{ hiddenSteps.length }}</summary>
+          <div v-for="step in hiddenSteps" :key="step.node.id" class="cte-step">
+            <button
+              class="source column-name"
+              :aria-label="'定位 CTE ' + step.node.name"
+              title="在图中展开并定位"
+              @click="emit('pick', step.node.id, step.row)"
+            >
+              {{ step.node.name }}
+              <CornerUpLeft />
+            </button>
+            <div v-for="(field, i) in step.fields" :key="i" class="cte-expression">
+              <small v-if="field.transformation" class="badge">{{ field.transformation }}</small>
+              <code>{{ field.name }} = {{ field.expression }}</code>
+            </div>
+            <div v-if="step.conditions.length" class="conditions">
+              <button
+                v-for="(condition, i) in step.conditions"
+                :key="i"
+                class="condition"
+                @click="
+                  condition.range
+                    ? emit('locate', condition.range)
+                    : emit('select', condition.nodeId, condition.column)
+                "
+              >
+                {{ condition.role }} · {{ sourceLabel(condition) }}
+              </button>
+            </div>
+          </div>
+        </details>
         <div class="note" v-if="node.run">作业完成 · {{ node.run.time }} · 运行 ID {{ node.run.id }}</div>
         <div class="note" v-if="node.write">
           第 {{ node.statement }} 句 · {{ node.write }}
@@ -442,11 +469,8 @@ function hints(field: LineageField) {
           <table aria-label="数据库字段">
             <thead>
               <tr>
-                <th>字段名</th>
+                <th>字段名 / 数据类型</th>
                 <th>字段备注</th>
-                <th>数据类型</th>
-                <th>约束</th>
-                <th>允许为空</th>
               </tr>
             </thead>
             <tbody>
@@ -456,20 +480,18 @@ function hints(field: LineageField) {
                 :class="{ highlight: activeRow?.name === col.name }"
               >
                 <td>
-                  <code>{{ col.name }}</code>
+                  <code class="column-name">{{ col.name }}</code>
+                  <small class="attributes">
+                    <code>{{ col.ty || '—' }}</code>
+                    <span v-if="col.pk">
+                      <KeyRound class="amber" />
+                      主键
+                    </span>
+                    <span v-if="col.generated">自动生成</span>
+                    <span v-if="col.nullable != null">{{ col.nullable ? '允许为空' : '非空' }}</span>
+                  </small>
                 </td>
                 <td class="comment">{{ col.comment?.trim() || '—' }}</td>
-                <td>
-                  <code>{{ col.ty || '—' }}</code>
-                </td>
-                <td>
-                  <span v-if="col.pk">
-                    <KeyRound class="amber" />
-                    主键
-                  </span>
-                  <span v-else>{{ col.generated ? '自动生成' : '—' }}</span>
-                </td>
-                <td>{{ col.nullable == null ? '—' : col.nullable ? '是' : '否' }}</td>
               </tr>
             </tbody>
           </table>
@@ -477,68 +499,79 @@ function hints(field: LineageField) {
         <table v-else-if="displayFields.length" aria-label="SQL 静态字段">
           <thead>
             <tr>
-              <th>{{ reads ? '引用字段' : '输出字段' }}</th>
-              <th v-if="enhanced">字段备注</th>
-              <th v-if="!reads">直接来源</th>
-              <th>{{ reads ? 'SQL 引用' : '转换表达式' }}</th>
-              <th v-if="enhanced && !reads" class="green">数据库补充 · 源字段</th>
+              <th>
+                <div class="line">
+                  {{ reads ? '引用字段' : '输出字段' }} · {{ displayFields.length }}
+                  <span class="grow" />
+                  <span v-if="enhanced && !reads" class="green">数据库补充 · 源字段</span>
+                </div>
+              </th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="({ field, row, highlight }, i) in displayFields" :key="i" :class="{ highlight }">
               <td>
-                <button v-if="row" class="source" @click="emit('pick', node.id, row)">
-                  {{ field.name }}
-                </button>
-                <code v-else>{{ field.name }}</code>
-              </td>
-              <td v-if="enhanced">
-                <span class="comment">{{ row?.comment?.text || '—' }}</span>
-                <small
-                  v-if="row?.comment && row.comment.column !== row.column"
-                  class="origin"
-                  :title="row.comment.label"
-                >
-                  沿用源字段备注
-                </small>
-              </td>
-              <td v-if="!reads">
-                <button
-                  class="source"
-                  v-for="(from, j) in field.sources"
-                  :key="j"
-                  @click="emit('select', from.nodeId, from.column)"
-                >
-                  {{ sourceLabel(from) }}
-                </button>
-                <span v-for="name in field.unresolved" :key="name" class="amber">
-                  {{ name }} · 来源待定
-                </span>
-                <span v-if="!field.sources.length && !field.unresolved?.length" class="sub">
-                  {{ field.transformation === '行数统计' ? '当前行集' : '—' }}
-                </span>
-              </td>
-              <td>
-                <small v-if="field.transformation" class="badge">{{ field.transformation }}</small>
-                <code>
-                  {{ reads ? (field.name === '*' ? '全部字段（未展开）' : '显式引用') : field.expression }}
-                </code>
-              </td>
-              <td v-if="enhanced && !reads">
-                {{ hints(field).join('，') || '—' }}
-                <div
-                  v-for="note in row?.sourceComments"
-                  :key="note.label"
-                  class="source-note"
-                  :title="note.label"
-                >
-                  <small class="sub">
-                    来源备注{{
-                      field.sources.length > 1 || row!.sourceComments!.length > 1 ? ' · ' + note.label : ''
-                    }}
-                  </small>
-                  <span class="comment">{{ note.text }}</span>
+                <div class="field-title line">
+                  <button v-if="row" class="source column-name" @click="emit('pick', node.id, row)">
+                    {{ field.name }}
+                  </button>
+                  <code v-else class="column-name">{{ field.name }}</code>
+                  <small v-if="reads">{{ field.name === '*' ? '全部字段（未展开）' : '显式引用' }}</small>
+                  <small v-else-if="field.transformation" class="badge">{{ field.transformation }}</small>
+                  <span class="grow" />
+                  <button
+                    v-if="field.ranges?.length"
+                    class="line-link link"
+                    title="定位到 SQL"
+                    @click="emit('locate', field.ranges[0])"
+                  >
+                    第 {{ field.ranges[0].line }} 行
+                  </button>
                 </div>
+                <code v-if="!reads && field.expression" class="expression">{{ field.expression }}</code>
+                <div v-if="!reads" class="sources">
+                  <small>直接来源</small>
+                  <div>
+                    <button
+                      class="source"
+                      v-for="(from, j) in field.sources"
+                      :key="j"
+                      @click="emit('select', from.nodeId, from.column)"
+                    >
+                      {{ sourceLabel(from) }}
+                    </button>
+                    <div v-for="name in field.unresolved" :key="name" class="amber">
+                      {{ name }} · 来源待定
+                    </div>
+                    <span v-if="!field.sources.length && !field.unresolved?.length" class="sub">
+                      {{ field.transformation === '行数统计' ? '当前行集' : '—' }}
+                    </span>
+                  </div>
+                </div>
+                <div v-if="enhanced && row?.comment" class="source-note">
+                  <small :title="row.comment.label">
+                    {{ row.comment.column !== row.column ? '沿用源字段备注' : '字段备注' }}
+                  </small>
+                  <span class="comment">{{ row.comment.text }}</span>
+                </div>
+                <template v-if="enhanced && !reads">
+                  <small class="metadata">{{ hints(field).join('，') }}</small>
+                  <div
+                    v-for="note in row?.sourceComments"
+                    :key="note.label"
+                    class="source-note"
+                    :title="note.label"
+                  >
+                    <small>
+                      来源备注{{
+                        field.sources.length > 1 || row!.sourceComments!.length > 1
+                          ? ' · ' + note.label
+                          : ''
+                      }}
+                    </small>
+                    <span class="comment">{{ note.text }}</span>
+                  </div>
+                </template>
               </td>
             </tr>
           </tbody>
@@ -546,61 +579,62 @@ function hints(field: LineageField) {
         <div v-else class="note sub">没有可单独识别的字段。</div>
       </template>
     </div>
-  </section>
+  </aside>
 </template>
 <style scoped>
-.details {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--line);
-  height: clamp(178px, 37.5%, 310px);
-  max-height: max(155px, 100% - 134px);
-  min-width: 0;
+.details,
+.details button {
+  font-size: 12px;
+}
+.panel-head {
+  gap: 8px;
+  height: 43px;
+  padding-inline: 13px 8px;
+}
+.panel-head strong {
+  font-size: 13px;
+}
+.detail-head {
   flex: none;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
 }
-.details.collapsed {
-  height: 39px;
+.segments {
+  padding: 2px;
 }
-.handle.y {
-  touch-action: none;
-  height: 7px;
-  top: -4px;
-  display: grid;
-  place-items: center;
+.segments .on {
+  color: var(--blue);
+  font-weight: 600;
 }
-.handle.y::after {
-  content: '';
-  width: 38px;
-  height: 3px;
-  border-radius: 3px;
-  background: var(--strong);
+.segments button {
+  height: 25px;
+  padding-inline: 5px;
 }
-.handle.y:is(:hover, :focus-visible)::after {
-  background: var(--blue);
+.selection {
+  min-height: 25px;
+  margin-top: 9px;
 }
-.tracing .body {
-  flex: 0 0 clamp(66px, 36%, 115px);
+.selection strong {
+  font-family: var(--mono);
+  user-select: text;
+  -webkit-user-select: text;
 }
-.tracing th,
-.tracing td {
-  padding-block: 4px;
+.details svg:not(.panel-head svg) {
+  width: 14px;
+  height: 14px;
 }
 .toggle {
-  flex: none;
-  font-size: 12px;
-  height: 25px;
-  font-weight: 600;
-  padding-inline: 6px;
   gap: 4px;
+  padding: 4px 6px;
+  color: var(--sub);
+  flex: none;
 }
 .toggle[aria-pressed='true'] {
-  color: var(--blue);
   background: var(--select);
+  color: var(--blue);
 }
 .flow-tools {
   display: flex;
-  align-items: center;
   flex: none;
 }
 .anchor {
@@ -609,59 +643,30 @@ function hints(field: LineageField) {
   max-width: 25%;
   gap: 4px;
   padding: 4px 6px;
-  font: 11px var(--mono);
-}
-.anchor svg {
-  width: 13px;
-  height: 13px;
-}
-.flow-tools svg,
-.toggle svg {
-  width: 14px;
-  height: 14px;
 }
 .flow-tools .percent {
   width: 41px;
   font: 11px var(--mono);
 }
-.detail-head .segments {
+.flow-panel {
   flex: none;
 }
-.tracing .object {
-  color: var(--fg);
-  user-select: text;
-  -webkit-user-select: text;
+.flow-bar {
+  padding: 4px 8px 4px 13px;
+  border-bottom: 1px solid var(--line);
 }
-@container (max-width:600px) {
-  .anchor span {
-    display: none;
-  }
-  .tracing .source-key,
-  .toggle svg {
-    display: none;
-  }
-  .tracing .detail-head {
-    padding-inline: 5px;
-    gap: 3px;
-  }
-  .tracing .detail-head .segments button {
-    padding-inline: 4px;
-  }
-  .flow-tools .percent {
-    display: none;
-  }
+.flow-bar code {
+  font-family: var(--mono);
+  font-size: 11px;
 }
-.detail-head {
-  height: 38px;
-  gap: 8px;
-  padding-inline: 14px 8px;
+.flow-bar strong {
+  max-width: 36%;
 }
-.detail-head strong {
-  font-size: 13px;
+.flow-canvas {
+  height: clamp(120px, 23vh, 260px);
 }
-.object {
-  font: 12px var(--mono);
-  color: var(--sub);
+dialog .flow-canvas {
+  height: 59vh;
 }
 .body {
   overflow: auto;
@@ -669,195 +674,162 @@ function hints(field: LineageField) {
   flex: 1;
   -webkit-user-select: text;
   user-select: text;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
 }
-.segments {
-  padding: 2px;
+.note,
+.warnings > span {
+  display: block;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--line);
 }
-.segments button {
-  height: 22px;
+.note code,
+.note span {
+  display: block;
+}
+.note.statement {
+  width: 100%;
+  white-space: normal;
+  color: var(--blue);
+  text-align: left;
+  border-radius: 0;
+}
+.data-source {
+  margin: 9px 12px;
+}
+.conditions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--line);
+}
+.cte-steps {
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--line);
+}
+.cte-steps summary {
+  color: var(--sub);
+  cursor: pointer;
   font-size: 11px;
 }
-.note {
+.cte-step {
+  margin-top: 8px;
+  padding-left: 9px;
+  border-left: 2px solid var(--select);
+}
+.cte-step svg {
+  vertical-align: middle;
+}
+.cte-expression {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  overflow-wrap: anywhere;
-  padding: 8px 14px;
-  font-size: 12px;
-}
-.object-note {
   align-items: baseline;
-  flex-wrap: nowrap;
+  gap: 6px;
+  margin-top: 4px;
 }
-.object-note .sub {
+.cte-expression code {
+  font-family: var(--mono);
+  white-space: pre-wrap;
+}
+.cte-expression small {
   flex: none;
 }
-.comment {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.origin {
-  display: block;
-  color: var(--sub);
-}
-.source-note {
-  margin-top: 3px;
-}
-.source-note small {
-  margin-right: 5px;
-}
-table {
-  width: 100%;
-  font-size: 12px;
-  line-height: 1.5;
-  table-layout: fixed;
-}
-th,
-td {
-  padding: 7px 14px;
-  vertical-align: top;
-  text-align: left;
-  border-bottom: 1px solid var(--line);
-  overflow-wrap: anywhere;
-}
-th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--stripe);
-  font-weight: 500;
-  font-size: 11px;
-  color: var(--sub);
-}
-th:first-child {
-  width: 21%;
-}
-th.green {
-  color: var(--green);
-}
-tr.highlight {
-  background: var(--select);
-}
-td svg {
-  height: 13px;
-  width: 13px;
-}
-.source {
-  display: block;
-  color: var(--blue);
-  font-family: var(--mono);
-  font-size: 12px;
-  padding: 1px 0;
-  white-space: normal;
-  text-align: left;
-  overflow-wrap: anywhere;
-  max-width: 100%;
-}
-.source:hover {
-  text-decoration: underline;
-}
-@media (max-width: 1050px) {
-  th,
-  td {
-    padding-inline: 8px;
-  }
-  .detail-head {
-    gap: 5px;
-  }
-  th:first-child {
-    width: 27%;
-  }
-}
-@media (max-height: 650px) {
-  .tracing .detail-head {
-    height: 31px;
-  }
-  .tracing .body {
-    flex-basis: clamp(57px, 32%, 100px);
-  }
-  .tracing th,
-  .tracing td {
-    padding-block: 2px;
-  }
-}
-
-.explanation {
-  padding: 6px 13px;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12px;
-  border-bottom: 1px solid var(--line);
+.cte-step .conditions {
+  margin-top: 5px;
+  padding: 0;
+  border: none;
 }
 .condition,
 .badge {
   border-radius: 4px;
-  background: var(--stripe);
-  padding: 3px 6px;
-  font-size: 11px;
-  color: var(--sub);
+  padding: 2px 6px;
+  background: var(--strip);
 }
-.condition {
+.details .condition {
   color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 8%, var(--surface));
+  font-size: 11px;
   white-space: normal;
+  text-align: left;
+  max-width: 100%;
 }
-.badge {
-  display: inline-block;
-  margin-right: 4px;
+table {
+  width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
 }
-.statement {
+th,
+td {
+  padding: 10px 13px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+th {
+  position: sticky;
+  top: 0;
+  background: var(--stripe);
+  font-size: 11px;
+  padding-block: 6px;
+  color: var(--sub);
+  font-weight: 500;
+}
+tr.highlight {
+  background: var(--select);
+  box-shadow: inset 3px 0 var(--blue);
+}
+.column-name {
+  font: 600 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+.attributes,
+.field-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+}
+.attributes {
+  margin-top: 4px;
+}
+.source {
+  display: block;
+  text-align: left;
+  white-space: normal;
+  font-family: var(--mono);
+  padding: 1px 0;
+  max-width: 100%;
   color: var(--blue);
 }
-.sections button {
-  padding-inline: 8px;
+.source:hover {
+  text-decoration: underline;
 }
-.sections .on {
-  color: var(--blue);
+.details .line-link {
+  padding: 2px 4px;
+  font-size: 11px;
 }
-@container (max-width:780px) {
-  .source-key {
-    display: none;
-  }
-  .sections button {
-    padding-inline: 5px;
-  }
-  .detail-head {
-    gap: 4px;
-    padding-inline: 6px;
-  }
-  .object {
-    min-width: 0;
-  }
-  .tracing .sections {
-    display: none;
-  }
+.expression,
+.comment {
+  white-space: pre-wrap;
 }
-@container (max-width:550px) {
-  .detail-head .segments:not(.sections) {
-    max-width: 37%;
-    overflow: auto;
-  }
-  .detail-head {
-    overflow: auto;
-  }
-  .toggle {
-    padding-inline: 4px;
-  }
-  .sections button {
-    padding-inline: 4px;
-  }
-  .object {
-    display: none;
-  }
+.expression {
+  display: block;
+  margin: 5px 0;
+  font-family: var(--mono);
 }
-@container (max-width:560px) {
-  .body table {
-    min-width: 520px;
-  }
-  .body table:has(th.green) {
-    min-width: 635px;
-  }
+.sources {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+.source-note,
+.metadata:not(:empty) {
+  display: block;
+  margin-top: 4px;
+}
+.source-note small {
+  margin-right: 7px;
 }
 </style>

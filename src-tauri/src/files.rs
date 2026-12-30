@@ -50,3 +50,66 @@ pub async fn save_text(name: String, content: String) -> Output<bool> {
         .map_err(|e| e.to_string())?;
     Ok(true)
 }
+
+struct StagingFile(std::path::PathBuf);
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tauri::command]
+pub async fn export_table(
+    sessions: tauri::State<'_, crate::Sessions>,
+    id: String,
+    database: String,
+    table: crate::db::Table,
+    format: String,
+) -> Output<Option<u64>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if !matches!(format.as_str(), "csv" | "tsv" | "json") {
+        return Err("不支持该导出格式".into());
+    }
+    let session = crate::current(&sessions, &id).await?;
+    let Some(file) = AsyncFileDialog::new()
+        .add_filter(format.to_uppercase(), &[format.as_str()])
+        .set_file_name(format!(
+            "{}.{}",
+            table.name.replace(['/', '\\'], "_"),
+            format
+        ))
+        .save_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    if !std::sync::Arc::ptr_eq(&session, &crate::current(&sessions, &id).await?) {
+        return Err("连接已变更".into());
+    }
+    let db = session.database(&database).await?;
+    let path = file.path();
+    let tmp = path.with_file_name(format!(
+        ".helios-export-{}-{}.tmp",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = std::io::BufWriter::new(options.open(&tmp).map_err(|e| e.to_string())?);
+    let stage = StagingFile(tmp);
+    let count = tokio::time::timeout(
+        session.profile.duration(),
+        db.export_rows(&table, &format, &mut output),
+    )
+    .await
+    .map_err(|_| "导出超时，请调整查询超时后重试".to_owned())??;
+    drop(output);
+    std::fs::rename(&stage.0, path).map_err(|e| e.to_string())?;
+    Ok(Some(count))
+}
