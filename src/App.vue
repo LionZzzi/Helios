@@ -6,18 +6,11 @@ import {
   Network,
   FileInput,
   FolderOpen,
-  LockKeyhole,
   FilePlus2,
   History,
   BookMarked,
   Sun,
   Moon,
-  CodeXml,
-  Table2,
-  X,
-  ChevronDown,
-  ChevronsRight,
-  LoaderCircle,
   CheckCircle2,
   AlertCircle,
 } from '@lucide/vue'
@@ -31,27 +24,22 @@ import Query from './components/Query.vue'
 import DataGrid from './components/DataGrid.vue'
 import Modal from './components/Modal.vue'
 import ImportConnections from './components/ImportConnections.vue'
-import { isProduction } from './connections'
+import WorkspaceTabs from './components/WorkspaceTabs.vue'
 import Welcome from './components/Welcome.vue'
 import {
   w,
   active,
-  activate,
   newQuery,
-  closeTab,
+  closeTabs,
   openScript,
   flushDrafts,
-  profileFor,
   ask,
   notify,
   inspectLineage,
 } from './work'
 import { desktop } from './api'
-import type { Tab } from './types'
 
-const strip = ref<HTMLDivElement>()
 const inDatabase = computed(() => w.module === 'database')
-const tabList = ref(false)
 const appWindow = desktop ? getCurrentWindow() : undefined
 const macOS = navigator.platform.startsWith('Mac')
 const windowMode = ref<'normal' | 'maximized' | 'fullscreen'>('normal')
@@ -70,10 +58,7 @@ function toggle(name: 'library' | 'history') {
 }
 function key(e: KeyboardEvent) {
   if (e.defaultPrevented || document.querySelector('dialog[open]')) return
-  if (e.key === 'Escape' && inDatabase.value) {
-    w.panel = ''
-    tabList.value = false
-  }
+  if (e.key === 'Escape' && inDatabase.value) w.panel = ''
   if (!(e.metaKey || e.ctrlKey)) return
   const key = e.key.toLowerCase()
   if (!inDatabase.value) {
@@ -91,24 +76,10 @@ function key(e: KeyboardEvent) {
   else if (key === 'b') w.sidebar = !w.sidebar
   else if (e.shiftKey && key === 'l') toggle('library')
   else if (e.shiftKey && key === 'h') toggle('history')
-  else if (key === 'w' && active.value) void closeTab(active.value)
+  else if (key === 'w' && active.value) void closeTabs([active.value])
   else return
   e.preventDefault()
 }
-function title(t: Tab) {
-  if (t.table) return t.table.name + '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')
-  return t.title + (t.db ? '@' + t.db : '') + (t.schema ? '.' + t.schema : '')
-}
-function closeList() {
-  tabList.value = false
-}
-watch(
-  () => w.current,
-  () => {
-    strip.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  },
-  { flush: 'post' },
-)
 watch(
   () => w.dark,
   (dark) => {
@@ -141,7 +112,6 @@ async function guard(e: CloseRequestedEvent) {
 }
 onMounted(async () => {
   window.addEventListener('keydown', key)
-  window.addEventListener('click', closeList)
   if (!appWindow) return
   unlistenClose = await appWindow.onCloseRequested(guard)
   if (macOS) {
@@ -151,7 +121,6 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', key)
-  window.removeEventListener('click', closeList)
   unlistenClose?.()
   unlistenResize?.()
 })
@@ -222,52 +191,7 @@ onBeforeUnmount(() => {
       <Sidebar aria-label="连接" />
     </SidePanel>
     <div class="workspace" role="region" aria-label="工作区" v-show="inDatabase">
-      <div v-if="w.tabs.length || !w.sidebar" class="tabs">
-        <button
-          v-if="!w.sidebar"
-          class="expand-connections"
-          aria-label="展开连接栏"
-          aria-controls="connections"
-          @click="w.sidebar = true"
-        >
-          <ChevronsRight aria-hidden="true" />
-        </button>
-        <div
-          class="strip"
-          ref="strip"
-          @wheel="
-            (e) => {
-              if (strip && !e.deltaX) strip.scrollLeft += e.deltaY
-            }
-          "
-        >
-          <div
-            v-for="t in w.tabs"
-            :key="t.key"
-            class="tab"
-            :class="{ active: w.current === t.key }"
-            @click="activate(t)"
-            :title="[profileFor(t.id)?.name, title(t)].filter(Boolean).join(' / ')"
-            @auxclick.middle="closeTab(t)"
-          >
-            <LoaderCircle v-if="t.busy" class="spin" />
-            <CodeXml v-else-if="t.type === 'query'" class="blue" />
-            <Table2 v-else class="green" />
-            <span class="env-tag" v-if="isProduction(profileFor(t.id), t.db)">生产</span>
-            <LockKeyhole v-if="profileFor(t.id)?.readOnly" class="amber" />
-            <span class="name">{{ title(t) }}</span>
-            <span class="tx-label" v-if="t.transaction">事务</span>
-            <i v-if="t.dirty" class="dirty" />
-            <button class="icon" title="关闭标签" @click.stop="closeTab(t)"><X /></button>
-          </div>
-        </div>
-        <button v-if="w.tabs.length" class="all-tabs" title="打开的标签页" @click.stop="tabList = !tabList">
-          <ChevronDown />
-        </button>
-        <div v-if="tabList && w.tabs.length" class="menu tabs-menu">
-          <button v-for="t in w.tabs" :key="t.key" @click="activate(t)">{{ title(t) }}</button>
-        </div>
-      </div>
+      <WorkspaceTabs v-if="w.tabs.length || !w.sidebar" />
       <Welcome v-if="!w.tabs.length" />
       <template v-for="t in w.tabs" :key="t.key">
         <component :is="t.type === 'query' ? Query : DataGrid" v-show="t.key === w.current" :tab="t" />

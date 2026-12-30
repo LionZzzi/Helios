@@ -91,8 +91,14 @@ function showMenu(e: MouseEvent, r: number, c: number) {
 function hideMenu() {
   contextMenu.value = undefined
 }
-onMounted(() => window.addEventListener('click', hideMenu))
-onBeforeUnmount(() => window.removeEventListener('click', hideMenu))
+onMounted(() => {
+  window.addEventListener('click', hideMenu)
+  window.addEventListener('contextmenu', hideMenu, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('click', hideMenu)
+  window.removeEventListener('contextmenu', hideMenu, true)
+})
 function cellDetail(r: number, c: number) {
   selected.value = { r, c }
   const v = value(r, c)

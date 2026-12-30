@@ -310,6 +310,14 @@ export function newQuery(
     schema: profileFor(id)?.kind === 'postgres' ? schema : '',
   })
 }
+export function duplicateQuery(t: Tab) {
+  add({
+    ...tab(t.id, t.db, t.title.replace(/\.sql$/i, '') + ' 副本'),
+    schema: t.schema,
+    sql: t.sql,
+    dirty: !!t.sql,
+  })
+}
 export function openTable(id: string, db: string, table: Table) {
   const match = w.tabs.find(
     (t) => t.id === id && t.db === db && t.table?.schema === table.schema && t.table.name === table.name,
@@ -322,28 +330,61 @@ export function openSnippet(s: Snippet) {
   s.lastOpened = Date.now()
   newQuery(s.sql, s.id, s.db, s.schema ?? '', s.title + '.sql')
 }
-export async function closeTab(t: Tab) {
-  if (t.busy) return notify('操作进行中，请稍后关闭')
-  if (t.transaction && !(await rollbackTab(t))) return
-  if (
-    t.dirty &&
-    !(await ask(
-      '关闭标签页？',
-      t.table ? '尚未提交的表格变更会被丢弃。' : '尚未保存的 SQL 会被丢弃。',
-      '丢弃并关闭',
-      undefined,
+export function tabTitle(t: Tab) {
+  if (t.table) return t.table.name + '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')
+  return t.title + (t.db ? '@' + t.db : '') + (t.schema ? '.' + t.schema : '')
+}
+export async function closeTabs(tabs: Tab[]) {
+  const keys = new Set(tabs.map((t) => t.key))
+  const targets = w.tabs.filter((t) => keys.has(t.key))
+  if (!targets.length) return
+  if (targets.some((t) => t.busy)) return notify('操作进行中，请稍后关闭')
+  const transactions = targets.filter((t) => t.transaction)
+  const warnings = [
+    targets.some((t) => t.dirty && !t.table) && '尚未保存的 SQL 会被丢弃。',
+    targets.some((t) => t.dirty && t.table) && '尚未提交的表格变更会被丢弃。',
+    transactions.length > 0 && '未提交的事务会回滚。',
+  ].filter(Boolean)
+  if (warnings.length) {
+    const affected = targets
+      .filter((t) => t.dirty || t.transaction)
+      .map((t) => [profileFor(t.id)?.name, tabTitle(t)].filter(Boolean).join(' / '))
+    const confirmed = await ask(
+      targets.length === 1 ? '关闭标签页？' : '关闭 ' + targets.length + ' 个标签页？',
+      warnings.join(''),
+      transactions.length ? '回滚并关闭' : '丢弃并关闭',
+      affected.join('\n'),
       true,
-    ))
-  )
-    return
-  const i = w.tabs.findIndex((a) => a.key === t.key)
-  if (i < 0) return
-  w.tabs.splice(i, 1)
-  if (w.current === t.key) {
-    const next = w.tabs[Math.min(i, w.tabs.length - 1)]
+    )
+    if (!confirmed || targets.some((t) => t.busy)) return
+  }
+  if (transactions.length) {
+    // Close only after all rollbacks finish. An editor can still receive input while waiting.
+    const sql = targets.map((t) => t.sql)
+    for (const t of targets) t.busy = true
+    try {
+      for (const t of transactions) {
+        try {
+          await run(t.id, t.db, { action: 'transaction', token: t.transaction!, op: 'rollback' })
+        } finally {
+          t.transaction = undefined
+        }
+      }
+    } catch (e) {
+      return notify('回滚失败，标签页已保留。' + message(e), true)
+    } finally {
+      for (const t of targets) t.busy = false
+    }
+    if (targets.some((t, i) => t.sql !== sql[i])) return notify('回滚期间 SQL 有改动，标签页已保留')
+  }
+  const current = w.tabs.findIndex((t) => t.key === w.current)
+  const remaining = w.tabs.filter((t) => !keys.has(t.key))
+  if (keys.has(w.current)) {
+    const next = w.tabs.slice(current + 1).find((t) => !keys.has(t.key)) ?? remaining.at(-1)
     if (next) activate(next)
     else w.current = ''
   }
+  w.tabs = remaining
 }
 export async function reloadDbs(p: Profile) {
   const rows = await run<string[][]>(p.id, '', { action: 'databases' })
@@ -532,20 +573,6 @@ export async function openScript() {
     }
   } catch (e) {
     notify(message(e), true)
-  }
-}
-export async function rollbackTab(t: Tab) {
-  if (!t.transaction) return true
-  if (!(await ask('回滚当前事务？', '关闭前会回滚当前查询页的整个事务。', '回滚', undefined, true)))
-    return false
-  try {
-    await run(t.id, t.db, { action: 'transaction', token: t.transaction, op: 'rollback' })
-    t.transaction = undefined
-    return true
-  } catch (e) {
-    t.transaction = undefined
-    notify(message(e), true)
-    return false
   }
 }
 const checking = new Set<string>()

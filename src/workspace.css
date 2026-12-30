@@ -66,11 +66,12 @@
 .tabs .all-tabs {
   border-left: 1px solid var(--line);
 }
-.tabs-menu {
+.tabs > .tabs-menu {
   position: absolute;
   top: 34px;
   right: 0;
-  width: auto;
+  width: max-content;
+  min-width: min(166px, 95%);
   max-width: 95%;
   max-height: 60vh;
   overflow: auto;
