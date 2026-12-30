@@ -34,9 +34,12 @@ Helios 是独立实现的 macOS 数据库客户端。工作区参考 [DBX 中文
 
 #### 已保存的密码
 
-Helios 首次使用已保存的密码时才读取主密钥。同一进程中的其他连接、断开后再连和测试连接都会复用它。主密钥保存在 macOS 钥匙串的 `app.helios.database.secret-store.v1` 条目中。每个密码以 AES-256-GCM 单独加密并绑定到连接目标，密文位于 `~/Library/Application Support/app.helios.database/secrets/credentials.sqlite3`。只复制这个文件无法恢复密码，请保留原钥匙串。
+Helios 按连接目标用 AES-256-GCM 单独加密每个数据库密码。首次使用密码库时读取主密钥，同一进程内的连接和测试会复用它。取消“记住密码”并保存或删除连接会移除相应密码。主密钥缺失或不匹配时，Helios 会保留原密码库，拒绝用新密钥覆盖。
 
-从旧版升级后，每个旧连接首次使用时可能会请你授权读取原密码。Helios 会在本地密码库提交成功后才清理该条旧记录，未使用的连接保持原样。确认请求来自自己构建的 Helios 后，可以选择“始终允许”。如果主密钥丢失或不匹配，Helios 会拒绝用新密钥覆盖原数据。取消“记住密码”并保存或删除连接会移除相应密码。
+- **Windows** 使用当前用户的 [DPAPI](https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护主密钥。受保护的主密钥和密码密文一起保存在 `%LOCALAPPDATA%\app.helios.database\secrets\credentials.sqlite3`。换电脑或 Windows 账户后请重新输入密码。
+- **macOS** 主密钥保存在钥匙串的 `app.helios.database.secret-store.v1` 条目中。密文位于 `~/Library/Application Support/app.helios.database/secrets/credentials.sqlite3`。只复制文件无法恢复密码，请保留原钥匙串。从旧版升级后，首次使用旧连接时可能需要授权读取原密码。Helios 会在本地密码库提交成功后才清理该条旧记录，未使用的连接保持原样。确认请求来自自己构建的 Helios 后，可以选择“始终允许”。
+
+#### 连接设置
 
 | 连接页签 | 操作 |
 | --- | --- |
@@ -244,7 +247,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --release
 cargo clippy --manifest-path src-tauri/Cargo.toml --release --all-targets -- -D warnings
 ```
 
-WebKit 测试使用独立的测试环境，覆盖查询、收藏、编辑、事务冲突、连接目标和对象树。Rust 默认测试检查写入 SQL 的构造和参数，并使用内存数据库和模拟钥匙串检查密码加密、主密钥缓存与迁移失败恢复。macOS 签名测试使用临时钥匙串，在禁止交互时验证再次编译后的访问权限，不读取已保存的连接。
+WebKit 测试使用独立的测试环境，覆盖查询、收藏、编辑、事务冲突、连接目标和对象树。Rust 默认测试检查写入 SQL 的构造和参数，并使用内存数据库和模拟钥匙串检查密码加密、主密钥缓存与迁移失败恢复。Windows 还会在内存数据库上用真实 DPAPI 验证保存、重新打开和删除密码。签名测试只在 macOS 上运行，使用临时钥匙串，在禁止交互时验证再次编译后的访问权限，不读取已保存的连接。
 
 `connection_tests` 集成测试使用隔离的本地 `helios_check` 测试库，会新建和删除测试表、模式、例程和临时账号，覆盖 MySQL 和 PostgreSQL 的对象树、受限账号、搜索、导出、多结果、执行计划、事务隔离、取消、超时和只读保护。仅对可丢弃的测试实例运行。旧记录首次授权和 SSH 原生密码输入窗口需单独手动验证。
 

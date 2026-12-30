@@ -1,5 +1,5 @@
-//! Only the encryption key lives in Keychain. SQLite holds authenticated ciphertext,
-//! indexed by an opaque digest of the same endpoint used by the old Keychain items.
+//! The OS protects the master key. SQLite holds authenticated ciphertext indexed
+//! by an opaque digest of the same endpoint used by the old macOS Keychain items.
 use crate::Output;
 use ring::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN},
@@ -10,10 +10,15 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
 pub(super) trait Keychain {
-    fn master(&mut self) -> Output<Option<Vec<u8>>>;
-    fn create(&mut self, bytes: &[u8]) -> Output<()>;
-    fn legacy(&mut self, name: &str) -> Output<Option<Vec<u8>>>;
-    fn forget(&mut self, name: &str) -> Output<()>;
+    // Windows stores the wrapped key in the same transaction as the first password.
+    fn master(&mut self, db: &Connection) -> Output<Option<Vec<u8>>>;
+    fn create(&mut self, db: &Connection, bytes: &[u8]) -> Output<()>;
+    fn legacy(&mut self, _: &str) -> Output<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn forget(&mut self, _: &str) -> Output<()> {
+        Ok(())
+    }
 }
 
 pub(super) struct Vault<K> {
@@ -22,11 +27,12 @@ pub(super) struct Vault<K> {
     key: Option<LessSafeKey>,
 }
 
-fn storage_error(error: rusqlite::Error) -> String {
+pub(super) fn storage_error(error: rusqlite::Error) -> String {
     format!("无法访问本地密码库。{error}")
 }
 
-const INVALID: &str = "密码库损坏或主密钥不匹配，已保留原数据。请检查本机钥匙串和密码库。";
+const INVALID: &str = "密码库损坏或主密钥不匹配，已保留原数据。请检查本机密钥和密码库。";
+const KEY_CHECK: &str = "helios-key-check-v1";
 
 fn random(bytes: &mut [u8]) -> Output<()> {
     SystemRandom::new()
@@ -75,8 +81,11 @@ fn unlock<'a, K: Keychain>(
     cached: &'a mut Option<LessSafeKey>,
 ) -> Output<&'a LessSafeKey> {
     let check = read(db, &[])?;
-    if check.is_some() {
+    if let Some(bytes) = &check {
         if let Some(key) = cached {
+            // A first write can roll back after caching a key, and another
+            // process can then initialize the vault with a different key.
+            open(key, KEY_CHECK, bytes.clone())?;
             return Ok(key);
         }
     }
@@ -89,21 +98,21 @@ fn unlock<'a, K: Keychain>(
     {
         return Err(INVALID.into());
     }
-    let raw = match keys.master()? {
+    let raw = match keys.master(db)? {
         Some(raw) => Zeroizing::new(raw),
         None if check.is_none() => {
             let mut fresh = Zeroizing::new(vec![0; AES_256_GCM.key_len()]);
             random(&mut fresh)?;
-            keys.create(&fresh)?;
+            keys.create(db, &fresh)?;
             fresh
         }
-        None => return Err("钥匙串中缺少主密钥，已保留原密码库。请恢复原钥匙串。".into()),
+        None => return Err("缺少主密钥，已保留原密码库。请恢复原主密钥后重试。".into()),
     };
     let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &raw).map_err(|_| INVALID)?);
     if let Some(bytes) = check {
-        open(&key, "helios-key-check-v1", bytes)?;
+        open(&key, KEY_CHECK, bytes)?;
     } else {
-        let sealed = seal(&key, "helios-key-check-v1", &[])?;
+        let sealed = seal(&key, KEY_CHECK, &[])?;
         db.execute(
             "INSERT INTO passwords_v1 (id, sealed) VALUES (X'', ?1)",
             [sealed],

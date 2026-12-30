@@ -14,14 +14,14 @@ struct Keys {
     deny_delete: bool,
 }
 impl Keychain for Keys {
-    fn master(&mut self) -> Output<Option<Vec<u8>>> {
+    fn master(&mut self, _: &Connection) -> Output<Option<Vec<u8>>> {
         self.reads += 1;
         if self.denied {
             return Err("denied".into());
         }
         Ok(self.master.clone())
     }
-    fn create(&mut self, bytes: &[u8]) -> Output<()> {
+    fn create(&mut self, _: &Connection, bytes: &[u8]) -> Output<()> {
         assert!(self.master.is_none());
         self.creates += 1;
         self.master = Some(bytes.to_vec());
@@ -104,22 +104,43 @@ fn missing_denied_or_wrong_key_never_replaces_existing_data() -> Output<()> {
     assert!(v.save(Some("one"), Some("one"), Some("replace")).is_err());
     v.keys.master = key;
     assert_eq!(v.get("one")?, "saved");
+    // A cached key must still match the database before replacing a password.
+    v.db.execute("UPDATE passwords_v1 SET sealed=X'00' WHERE id=X''", [])
+        .unwrap();
+    assert!(v
+        .save(Some("one"), Some("one"), Some("replacement"))
+        .is_err());
     Ok(())
 }
 
 #[test]
 fn changes_require_new_password_and_forgetting_removes_it() -> Output<()> {
-    let mut v = fixture();
-    v.save(None, Some("one"), Some("first"))?;
+    check_saved_password(fixture())?;
+    // Exercise real DPAPI on Windows without touching any persistent user data.
+    #[cfg(windows)]
+    check_saved_password(Vault::new(
+        Connection::open_in_memory().unwrap(),
+        SystemKeys,
+    )?)?;
+    Ok(())
+}
+
+fn check_saved_password<K: Keychain>(mut v: Vault<K>) -> Output<()> {
+    v.save(None, Some("one"), Some("密码🔑"))?;
+    let mut v = Vault::new(v.db, v.keys)?;
     assert!(v.save(Some("one"), Some("two"), None).is_err());
-    assert_eq!(v.get("one")?, "first");
+    assert_eq!(v.get("one")?, "密码🔑");
     assert!(v.get("two").is_err());
     v.save(Some("one"), Some("one"), None)?;
-    assert_eq!(v.get("one")?, "first");
+    assert_eq!(v.get("one")?, "密码🔑");
+    v.save(Some("one"), Some("one"), Some("updated"))?;
+    assert_eq!(v.get("one")?, "updated");
     v.save(Some("one"), Some("two"), Some("replacement"))?;
+    let mut v = Vault::new(v.db, v.keys)?;
     assert!(v.get("one").is_err());
     assert_eq!(v.get("two")?, "replacement");
     v.save(Some("two"), None, None)?;
+    let mut v = Vault::new(v.db, v.keys)?;
     assert!(v.get("two").is_err());
     Ok(())
 }
