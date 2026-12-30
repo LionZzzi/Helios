@@ -65,7 +65,10 @@ async fn exercise(mysql: bool) -> Output<()> {
         p.settings.ssh = Some(tunnel::Jump {
             host: "127.0.0.1".into(),
             port: env::var("HELIOS_TEST_SSH_PORT").unwrap().parse().unwrap(),
-            user: env::var("USER").unwrap(),
+            user: env::var("HELIOS_TEST_SSH_USER")
+                .or_else(|_| env::var("USER"))
+                .or_else(|_| env::var("USERNAME"))
+                .unwrap(),
             key,
         });
     }
@@ -277,7 +280,8 @@ async fn exercise(mysql: bool) -> Output<()> {
             ),
         )
         .await;
-    assert!(timed.unwrap_err().contains("超时"));
+    let error = timed.unwrap_err();
+    assert!(error.contains("超时"), "{error}");
     p.settings.query_timeout = 12;
     p.settings.read_only = true;
     let (ro, _) = Session::create(p.clone(), password.clone()).await?;

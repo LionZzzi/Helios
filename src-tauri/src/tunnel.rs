@@ -1,12 +1,17 @@
 //! Managed OpenSSH forwarding. Only the database endpoint is exposed, on loopback.
 use crate::{Output, Profile};
 use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
+use std::process::Command;
 use std::{
     io::{BufRead, BufReader, Read},
     net::TcpListener,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::Duration,
 };
+
+#[cfg(windows)]
+mod windows;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +25,8 @@ pub struct Jump {
 
 pub struct Tunnel {
     child: Child,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
     pub port: u16,
 }
 impl Drop for Tunnel {
@@ -38,6 +45,15 @@ pub fn askpass() {
     let prompt = std::env::args().nth(1).unwrap_or_default();
     let confirm = std::env::var("SSH_ASKPASS_PROMPT").is_ok_and(|s| s == "confirm")
         || prompt.contains("yes/no");
+    #[cfg(windows)]
+    let answered = windows::answer(&prompt, confirm);
+    #[cfg(not(windows))]
+    let answered = answer(&prompt, confirm);
+    std::process::exit(if answered { 0 } else { 1 });
+}
+
+#[cfg(not(windows))]
+fn answer(prompt: &str, confirm: bool) -> bool {
     let script = if confirm {
         r#"display dialog (system attribute "HELIOS_PROMPT") with title "Helios · 核对 SSH 主机指纹" buttons {"取消", "信任并连接"} default button "取消" cancel button "取消"
 return "yes""#
@@ -53,10 +69,10 @@ return text returned of answer"#
     {
         if r.status.success() {
             print!("{}", String::from_utf8_lossy(&r.stdout));
-            std::process::exit(0);
+            return true;
         }
     }
-    std::process::exit(1);
+    false
 }
 
 pub fn valid_host(host: &str) -> bool {
@@ -99,10 +115,13 @@ impl Tunnel {
                 .and_then(|s| s.local_addr())
                 .map_err(|e| e.to_string())?
                 .port();
+            #[cfg(windows)]
+            let mut cmd = windows::ssh(&jump.user)?;
+            #[cfg(not(windows))]
             let mut cmd = Command::new("/usr/bin/ssh");
             cmd.args([
                 "-F",
-                "/dev/null",
+                "none",
                 "-N",
                 "-T",
                 "-o",
@@ -129,7 +148,18 @@ impl Tunnel {
                 &format!("127.0.0.1:{port}:{target}:{target_port}"),
             ]);
             if passive {
-                cmd.args(["-o", "BatchMode=yes"]);
+                cmd.args(["-o", "BatchMode=yes"])
+                    .env("SSH_ASKPASS_REQUIRE", "never")
+                    .env_remove("SSH_ASKPASS");
+            } else {
+                cmd.env("HELIOS_SSH_PROMPT", "1")
+                    .env(
+                        "SSH_ASKPASS",
+                        std::env::current_exe().map_err(|e| e.to_string())?,
+                    )
+                    .env_remove("SSH_ASKPASS_PROMPT")
+                    .env("SSH_ASKPASS_REQUIRE", "force")
+                    .env("DISPLAY", "helios");
             }
             #[cfg(test)]
             if let Ok(path) = std::env::var("HELIOS_TEST_KNOWN_HOSTS") {
@@ -145,18 +175,18 @@ impl Tunnel {
             }
             cmd.arg("--")
                 .arg(jump.host)
-                .env("HELIOS_SSH_PROMPT", "1")
-                .env(
-                    "SSH_ASKPASS",
-                    std::env::current_exe().map_err(|e| e.to_string())?,
-                )
-                .env("SSH_ASKPASS_REQUIRE", "force")
-                .env("DISPLAY", "helios")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let child = cmd.spawn().map_err(|e| format!("无法启动 OpenSSH：{e}"))?;
-            let mut tunnel = Self { child, port };
+            #[cfg(windows)]
+            let (child, job) = windows::manage(child)?;
+            let mut tunnel = Self {
+                child,
+                port,
+                #[cfg(windows)]
+                _job: job,
+            };
             let output = tunnel.child.stdout.take().unwrap();
             let stderr = tunnel.child.stderr.take().unwrap();
             let (send, recv) = std::sync::mpsc::channel();
@@ -166,19 +196,20 @@ impl Tunnel {
                 let _ = send.send(line);
             });
             let errors = std::thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = stderr.take(8192).read_to_string(&mut buf);
-                buf
+                let mut buf = Vec::new();
+                let _ = stderr.take(8192).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).trim().to_owned()
             });
             let ready = recv
                 .recv_timeout(Duration::from_secs(seconds + 90))
                 .map_err(|_| "SSH 认证超时")?;
             if ready.trim() != "HELIOS_READY" {
                 drop(tunnel);
-                return Err(format!(
-                    "SSH 隧道未建立：{}",
-                    errors.join().unwrap_or_default().trim()
-                ));
+                let reason = errors.join().unwrap_or_default();
+                if reason.is_empty() {
+                    return Err("OpenSSH 在隧道就绪前退出，请检查客户端和跳板机认证设置。".into());
+                }
+                return Err(format!("SSH 隧道未建立：{reason}"));
             }
             Ok(Some(tunnel))
         })
