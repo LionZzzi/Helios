@@ -22,6 +22,30 @@ const PG_RELATIONS: &str = "FROM pg_catalog.pg_class t
 const PG_TYPE: &str =
     "CASE t.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'BASE TABLE' END";
 
+// Both axes of the permission editor share this snapshot. Keep visible relations
+// even when no one has a table-level grant. Never expand inherited privileges.
+pub(super) fn access_matrix(kind: Kind, schema: &str) -> String {
+    let scope = kind.literal(schema);
+    if kind == Kind::Mysql {
+        format!("SELECT t.table_name,t.table_type,p.grantee,p.privilege_type,p.is_grantable
+            FROM information_schema.tables t
+            LEFT JOIN information_schema.table_privileges p
+              ON BINARY p.table_schema=BINARY t.table_schema AND BINARY p.table_name=BINARY t.table_name
+            WHERE BINARY t.table_schema=BINARY {scope}
+            ORDER BY BINARY t.table_name")
+    } else {
+        format!(
+            "WITH visible AS (SELECT t.relname, {PG_TYPE} AS kind, t.relacl
+            {PG_RELATIONS} AND n.nspname={scope})
+            SELECT v.relname,v.kind,r.rolname,a.privilege_type,
+                CASE WHEN a.is_grantable THEN 'YES' ELSE 'NO' END
+            FROM visible v LEFT JOIN LATERAL pg_catalog.aclexplode(v.relacl) a ON a.grantee<>0
+            LEFT JOIN pg_catalog.pg_roles r ON r.oid=a.grantee
+            ORDER BY v.relname"
+        )
+    }
+}
+
 pub(super) fn relations(
     kind: Kind,
     schema: &str,

@@ -47,20 +47,11 @@ impl Database {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!("SELECT {columns} FROM {}", k.path(table));
-        let json = format == "json";
-        let sep = if format == "tsv" { b'\t' } else { b',' };
-        if json {
-            out.write_all(b"[").map_err(err)?
-        } else {
-            out.write_all("\u{feff}".as_bytes()).map_err(err)?;
-            let names = meta
-                .cols
-                .iter()
-                .map(|c| Some(c.name.clone()))
-                .collect::<Vec<_>>();
-            delimited(out, sep, &names).map_err(err)?;
-        }
-        let mut count = 0;
+        let mut writer = RowWriter::new(
+            out,
+            format,
+            meta.cols.iter().map(|c| c.name.clone()).collect(),
+        )?;
         macro_rules! stream {
             ($pool:expr,$cell:ident) => {{
                 let mut rows = sqlx::raw_sql(AssertSqlSafe(sql)).fetch($pool);
@@ -68,21 +59,7 @@ impl Database {
                     let values: Vec<Cell> = (0..meta.cols.len())
                         .map(|i| $cell(&row, i))
                         .collect::<Output<_>>()?;
-                    if json {
-                        if count > 0 {
-                            out.write_all(b",\n").map_err(err)?
-                        }
-                        let record = meta
-                            .cols
-                            .iter()
-                            .zip(values)
-                            .map(|(c, v)| (&c.name, v))
-                            .collect::<std::collections::BTreeMap<_, _>>();
-                        serde_json::to_writer(&mut *out, &record).map_err(err)?;
-                    } else {
-                        delimited(out, sep, &values).map_err(err)?
-                    }
-                    count += 1;
+                    writer.write(values)?;
                 }
             }};
         }
@@ -90,10 +67,74 @@ impl Database {
             Self::My(pool) => stream!(pool, mysql_cell),
             Self::Pg(pool) => stream!(pool, pg_cell),
         }
-        if json {
-            out.write_all(b"]\n").map_err(err)?
+        writer.finish()
+    }
+}
+
+pub(super) struct RowWriter<W> {
+    out: W,
+    fields: Vec<String>,
+    separator: Option<u8>,
+    count: u64,
+}
+impl<W: Write> RowWriter<W> {
+    pub(super) fn new(mut out: W, format: &str, mut fields: Vec<String>) -> Output<Self> {
+        let separator = match format {
+            "csv" => Some(b','),
+            "tsv" => Some(b'\t'),
+            "json" => None,
+            _ => return Err("不支持该导出格式".into()),
+        };
+        if let Some(sep) = separator {
+            out.write_all("\u{feff}".as_bytes()).map_err(err)?;
+            delimited(
+                &mut out,
+                sep,
+                &fields.iter().cloned().map(Some).collect::<Vec<_>>(),
+            )
+            .map_err(err)?;
+        } else {
+            out.write_all(b"[").map_err(err)?;
+            let mut used = std::collections::HashSet::new();
+            for field in &mut fields {
+                let base = field.clone();
+                let mut n = 1;
+                while !used.insert(field.clone()) {
+                    n += 1;
+                    *field = format!("{base}_{n}");
+                }
+            }
         }
-        out.flush().map_err(err)?;
-        Ok(count)
+        Ok(Self {
+            out,
+            fields,
+            separator,
+            count: 0,
+        })
+    }
+
+    pub(super) fn write(&mut self, values: Vec<Cell>) -> Output<()> {
+        if let Some(sep) = self.separator {
+            delimited(&mut self.out, sep, &values).map_err(err)?;
+        } else {
+            if self.count > 0 {
+                self.out.write_all(b",\n").map_err(err)?;
+            }
+            let record = self
+                .fields
+                .iter()
+                .zip(values)
+                .collect::<std::collections::BTreeMap<_, _>>();
+            serde_json::to_writer(&mut self.out, &record).map_err(err)?;
+        }
+        self.count += 1;
+        Ok(())
+    }
+    pub(super) fn finish(mut self) -> Output<u64> {
+        if self.separator.is_none() {
+            self.out.write_all(b"]\n").map_err(err)?;
+        }
+        self.out.flush().map_err(err)?;
+        Ok(self.count)
     }
 }

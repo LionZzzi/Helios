@@ -1,16 +1,24 @@
 import { run } from './api'
-import type { Profile, Catalog } from './types'
-import type { SQLNamespace } from '@codemirror/lang-sql'
-const cache = new Map<string, Promise<Catalog>>()
+import type { Catalog, JoinKey } from './types'
+
+const tables = new Map<string, Promise<Catalog>>()
+const keys = new Map<string, Promise<JoinKey[]>>()
 export function forgetCatalog() {
-  cache.clear()
+  tables.clear()
+  keys.clear()
 }
-export function catalog(p: Profile, db: string, schema?: string) {
-  const name = p.kind === 'mysql' ? db : schema || ''
-  const key = JSON.stringify([p.id, db, name])
+
+function cached<T>(
+  cache: Map<string, Promise<T>>,
+  id: string,
+  db: string,
+  schema: string,
+  action: 'catalog' | 'joinKeys',
+) {
+  const key = JSON.stringify([id, db, schema])
   let task = cache.get(key)
   if (!task) {
-    task = run<Catalog>(p.id, db, { action: 'catalog', schema: name })
+    task = run<T>(id, db, { action, schema })
     cache.set(key, task)
     if (cache.size > 16) cache.delete(cache.keys().next().value!)
     task.catch(() => {
@@ -19,22 +27,10 @@ export function catalog(p: Profile, db: string, schema?: string) {
   }
   return task
 }
-export function completionSchema(rows: Catalog, namespace: string) {
-  const fields: Record<string, { label: string; type: string; detail: string }[]> = Object.create(null)
-  const notes = new Map()
-  for (const [table, name, ty, note, description] of rows) {
-    ;(fields[table] ??= []).push({
-      label: name,
-      type: 'property',
-      detail: [ty, note].filter(Boolean).join(' · '),
-    })
-    if (description) notes.set(table, description)
+
+export function completionCatalog(id: string, db: string) {
+  return {
+    catalog: (schema: string) => cached(tables, id, db, schema, 'catalog'),
+    joinKeys: (schema: string) => cached(keys, id, db, schema, 'joinKeys'),
   }
-  const tables: SQLNamespace = Object.fromEntries(
-    Object.entries(fields).map(([label, children]) => [
-      label,
-      { self: { label, type: 'class', detail: notes.get(label) }, children },
-    ]),
-  )
-  return namespace ? { schema: { [namespace]: tables }, defaultSchema: namespace } : { schema: tables }
 }

@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, useId, watch } from 'vue'
 import { Minus, Plus, Scan } from '@lucide/vue'
-import { estimate, type PlanNode } from '../executionPlan'
+import { actual, cumulativeTime, estimate, type PlanNode } from '../executionPlan'
 import { layoutGraph, nodeHeight, flowSize } from '../lineage/layout'
 import { useViewport } from '../lineage/viewport'
 import PlanIcon from './PlanIcon.vue'
 
-const props = defineProps<{ nodes: PlanNode[]; current?: PlanNode }>()
+const props = defineProps<{ nodes: PlanNode[]; current?: PlanNode; analyzed: boolean }>()
 defineEmits<{ select: [node: PlanNode] }>()
 const marker = useId()
 const graph = computed(() =>
@@ -111,7 +111,14 @@ watch(
             {{ n.title }}
           </strong>
           <code class="name">{{ n.target || n.hint || n.operator }}</code>
-          <small class="estimates">
+          <small v-if="analyzed && n.actualLoops != null" class="estimates">
+            <span v-if="!n.actualLoops">未执行</span>
+            <template v-else>
+              <span>{{ actual(n.actualRows) }} 行 × {{ actual(n.actualLoops) }} 次</span>
+              <span v-if="n.actualTotalTime != null">{{ actual(cumulativeTime(n)) }} ms</span>
+            </template>
+          </small>
+          <small v-else class="estimates">
             <span v-if="n.examined != null">扫描 {{ estimate(n.examined) }} 行</span>
             <span v-if="n.rows != null">输出 {{ estimate(n.rows) }} 行</span>
             <span v-if="n.examined == null && n.cost != null">成本 {{ estimate(n.cost) }}</span>
@@ -122,7 +129,7 @@ watch(
       </div>
     </div>
     <div class="line tools">
-      <small>输入 → 输出 · 预估值</small>
+      <small>输入 → 输出 · {{ analyzed ? '实测行数 × 循环次数' : '预估值' }}</small>
       <span class="grow" />
       <button class="icon" title="缩小流程图" @click="zoom(view.scale / 1.2)"><Minus /></button>
       <button title="原始大小" @click="zoom(1)">{{ Math.round(view.scale * 100) }}%</button>

@@ -61,6 +61,7 @@ import {
   choose,
   newQuery,
   remove,
+  openAccess,
   openTable,
   active,
   reloadDbs,
@@ -77,11 +78,11 @@ import { run, message } from '../api'
 import type { Column, Profile } from '../types'
 import { useTreeSearch } from '../treeSearch'
 import { forgetCatalog } from '../catalog'
+import { editableViewSql } from '../sql/format'
 import { groupPath, hasProduction, quoted } from '../connections'
 import Modal from './Modal.vue'
 import ObjectBrowser from './ObjectBrowser.vue'
 import ExportObjects from './ExportObjects.vue'
-import AccessPanel from './AccessPanel.vue'
 import Engine from './Engine.vue'
 import Fold from './Fold.vue'
 import TreeNodes from './TreeNodes.vue'
@@ -157,7 +158,6 @@ const moving = ref<Profile>(),
 const tree = ref<HTMLElement>()
 const exporting = ref<{ p: Profile; n: Node; data: boolean }>()
 const details = ref<{ p: Profile; n: Node; text: string }>()
-const accounts = ref<Profile>()
 const browser = ref<{ p: Profile; n: Node }>()
 function browse(p: Profile, n: Node) {
   browser.value = { p, n }
@@ -184,10 +184,7 @@ async function editView(p: Profile, n: Node) {
       action: 'ddl',
       table: { schema: n.schema, name: n.label },
     })
-    // Preserve the server's DEFINER, SQL SECURITY and CHECK OPTION clauses.
-    if (!/^CREATE\s+(?:ALGORITHM|DEFINER|SQL SECURITY|VIEW)\b/i.test(ddl))
-      throw Error('视图定义已变更，请刷新后重试')
-    queryAt(p, n, ddl.replace(/^CREATE\s+/i, 'CREATE OR REPLACE '))
+    queryAt(p, n, await editableViewSql(ddl, p.kind))
   } catch (e) {
     notify(message(e), true)
   }
@@ -300,7 +297,6 @@ watch(
     for (const id of Object.keys(roots.value))
       if (!ids.includes(id)) {
         delete roots.value[id]
-        if (accounts.value?.id === id) accounts.value = undefined
         if (browser.value?.p.id === id) browser.value = undefined
         if (exporting.value?.p.id === id) exporting.value = undefined
         if (details.value?.p.id === id) details.value = undefined
@@ -353,10 +349,7 @@ function onRoot(p: Profile) {
 }
 function click(p: Profile, n: Node) {
   if (n.kind === 'snippet' && n.snippet) return openSnippet(n.snippet)
-  if (n.kind === 'users') {
-    accounts.value = p
-    return
-  }
+  if (n.kind === 'users') return openAccess(p)
   choose(p.id, n.db, n.kind === 'database' && n.db === defaultDatabase(p) ? p.schema : n.schema)
   if (isRelation(n)) openTable(p.id, n.db, { name: n.label, schema: n.schema })
   else if (n.kind === 'object' || n.kind === 'field') void inspect(p, n)
@@ -398,6 +391,7 @@ async function inspect(p: Profile, n: Node) {
 }
 function selected(p: Profile, n: Node) {
   const t = active.value
+  if (n.kind === 'users') return t?.type === 'access' && t.id === p.id
   return (
     t?.id === p.id &&
     t.db === n.db &&
@@ -1067,7 +1061,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             <ListTree />
             {{ menu.p.simpleTree ? '分组显示对象' : '精简显示对象' }}
           </button>
-          <button v-if="w.online.has(menu.p.id) && !menu.p.hideUsers" @click="accounts = menu.p">
+          <button v-if="w.online.has(menu.p.id) && !menu.p.hideUsers" @click="openAccess(menu.p)">
             <Users />
             用户与权限
           </button>
@@ -1156,11 +1150,6 @@ function lineage(p: Profile, n: Node, dependencies = false) {
       @edit="editStructure(browser.p, browser.n)"
       @open="openFromBrowser"
       @close="browser = undefined"
-    />
-    <AccessPanel
-      v-if="accounts && w.online.has(accounts.id)"
-      :profile="accounts"
-      @close="accounts = undefined"
     />
     <Modal v-if="details" :title="details.n.label" :width="690" @close="details = undefined">
       <div class="sub">

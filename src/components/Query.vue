@@ -15,20 +15,19 @@ import { bracketMatching, foldGutter, syntaxHighlighting } from '@codemirror/lan
 import {
   closeBrackets,
   closeBracketsKeymap,
-  autocompletion,
-  type CompletionContext,
-  type CompletionSource,
-  completionKeymap,
+  closeCompletion,
+  acceptCompletion,
 } from '@codemirror/autocomplete'
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
 import { sqlTheme } from '../sqlTheme'
-import { sql, MySQL, PostgreSQL, schemaCompletionSource, type SQLNamespace } from '@codemirror/lang-sql'
+import { sql, MySQL, PostgreSQL } from '@codemirror/lang-sql'
 import {
   Play,
   Square,
   FolderOpen,
   FileDown,
   Workflow,
+  Timer,
   ListChecks,
   PlayCircle,
   Check,
@@ -57,34 +56,38 @@ import {
   uid,
   notify,
   resize,
-  copy,
   inspectLineage,
   defaultDatabase,
   setDefaultTarget,
-  refreshTables,
+  refreshObjectTabs,
   openScript,
   recover,
 } from '../work'
 import { message, run, cancelQuery, saveText } from '../api'
 import { hasProduction, isProduction } from '../connections'
-import { catalog, completionSchema } from '../catalog'
+import { completionCatalog } from '../catalog'
+import { editorCompletion } from '../sql/editor'
 import ExecutionPlan from './ExecutionPlan.vue'
+import AnalyzePlan from './AnalyzePlan.vue'
 import ExportGrid from './ExportGrid.vue'
-import type { Grid, Tab } from '../types'
+import type { QueryGrid, Tab } from '../types'
+import { queryResult, copyResult, rowCount, type Result } from '../queryResults'
 import DataGrid from './DataGrid.vue'
 import Engine from './Engine.vue'
 import Modal from './Modal.vue'
 
 const props = defineProps<{ tab: Tab }>()
+type PlanRequest = { source: string; sql: string; analyze: boolean }
 const t = props.tab
 const editor = ref<HTMLDivElement>(),
   wrap = ref<HTMLElement>(),
   height = ref(49),
   planHeight = ref(30),
   resultOpen = ref(true)
-const results = ref<Grid[]>([]),
+const results = ref<Result[]>([]),
   selected = ref(0),
-  plan = ref(false),
+  plan = ref<PlanRequest>(),
+  pendingAnalysis = ref(''),
   showPlan = ref(false),
   planExpanded = ref(false),
   task = ref(''),
@@ -145,70 +148,36 @@ function selectResult(i: number, asPlan = false) {
   resultOpen.value = true
 }
 function resetResult() {
+  for (const grid of results.value) grid.batch?.close()
   omitted.value = 0
   results.value = []
   selected.value = 0
-  plan.value = showPlan.value = planExpanded.value = false
+  pendingAnalysis.value = ''
+  plan.value = undefined
+  showPlan.value = planExpanded.value = false
 }
 watch(() => t.resultVersion, resetResult)
 const production = computed(() => isProduction(profile.value, t.db))
 function language() {
-  const current = dialect.value
-  const p = profile.value
-  const db = t.db,
-    revision = w.revision,
-    schema = p?.kind === 'mysql' ? db : t.schema || ''
-  let previous = '',
-    source: CompletionSource | undefined
-  const metadata = async (context: CompletionContext) => {
-    if (!p || !w.online.has(p.id) || (!db && p.kind === 'mysql') || w.module !== 'database') return null
-    // Only load another PG namespace after a qualified reference, never
-    // fetch the columns of every schema as a side effect of opening a tab.
-    const text = context.state.doc.toString()
-    const prefixes = new Set(Array.from(text.matchAll(/(?:^|[^\w])"?([\w$]+)"?\s*\./gu), (m) => m[1]))
-    const other = schemas.value.filter((s) => s !== schema && prefixes.has(s)).slice(0, 4)
-    const refs = Array.from(
-      text.matchAll(/\b(?:from|join)\s+(?:(?:["`]?[\w$]+["`]?)\.)?["`]?([\w$]+)["`]?/gi),
-      (m) => m[1],
-    )
-    const defaultTable = refs.length === 1 ? refs[0] : undefined
-    const key = JSON.stringify([other, defaultTable, schemas.value])
-    try {
-      if (!source || previous !== key) {
-        const [base, ...extra] = await Promise.all([schema, ...other].map((name) => catalog(p, db, name)))
-        if (
-          context.aborted ||
-          t.id !== p.id ||
-          db !== t.db ||
-          revision !== w.revision ||
-          !w.online.has(p.id)
-        )
-          return null
-        const namespace: Record<string, SQLNamespace> = { ...completionSchema(base, schema).schema }
-        other.forEach((name, i) => Object.assign(namespace, completionSchema(extra[i], name).schema))
-        source = schemaCompletionSource({
-          dialect: current,
-          schema: namespace,
-          defaultSchema: schema || undefined,
-          defaultTable,
-          schemas: schemas.value.map((label) => ({ label, type: 'namespace' })),
-        })
-        previous = key
-      }
-      return source(context)
-    } catch {
-      return null
+  const kind = profile.value?.kind ?? 'mysql'
+  const complete = editorCompletion(kind, () => {
+    const { id, db } = t
+    if (!id || !db || !w.online.has(id) || w.module !== 'database') return
+    return {
+      schema: kind === 'mysql' ? db : (t.schema ?? ''),
+      namespaces: kind === 'mysql' ? (w.databases[id] ?? []) : schemas.value,
+      ...completionCatalog(id, db),
     }
-  }
-  return [
-    sql({ dialect: current, upperCaseKeywords: true }),
-    current.language.data.of({ autocomplete: metadata }),
-  ]
+  })
+  return [sql({ dialect: dialect.value }), complete]
 }
 watch(
   () => [t.id, t.db, t.schema, w.revision, w.online.has(t.id)],
   () => {
-    if (cm) cm.dispatch({ effects: lang.reconfigure(language()) })
+    if (cm) {
+      closeCompletion(cm)
+      cm.dispatch({ effects: lang.reconfigure(language()) })
+    }
   },
 )
 async function saveScript() {
@@ -245,7 +214,7 @@ async function transact(op: 'begin' | 'commit' | 'rollback') {
   try {
     await run(t.id, t.db, { action: 'transaction', op, token, schema: t.schema })
     t.transaction = op === 'begin' ? token : undefined
-    if (op === 'commit') refreshTables(t.id, t.db)
+    if (op === 'commit') refreshObjectTabs(t.id, t.db)
     notify(op === 'begin' ? '已开启手动事务' : op === 'commit' ? '事务已提交' : '事务已回滚')
   } catch (e) {
     t.transaction = undefined
@@ -274,22 +243,39 @@ function needsConfirmation(text: string) {
     text,
   )
 }
-async function execute(mode: 'current' | 'all' | 'plan' = 'current') {
+function requestPlan(analyze: boolean, source = currentSql()) {
   if (t.busy) return
-  let text = mode === 'all' ? t.sql.trim() : currentSql()
+  if (!source) return notify('请先输入 SQL')
+  if (!profile.value || !w.online.has(t.id)) return notify('请先连接并选择目标数据库', true)
+  const src = source.replace(/;\s*$/, '').trim()
+  if (
+    !/^(select|with)\b/i.test(src) ||
+    src.includes(';') ||
+    /\b(insert|update|delete|into|merge|call|create|drop|set_config|nextval|setval)\b|\/\*M?!|\bfor\s+(?:key\s+)?share\b|\block\s+in\s+share\s+mode\b/i.test(
+      src,
+    )
+  )
+    return notify('执行计划仅支持单条只读 SELECT 或 WITH 查询', true)
+  if (analyze) {
+    pendingAnalysis.value = src
+    return
+  }
+  const prefix = profile.value.kind === 'mysql' ? 'EXPLAIN FORMAT=JSON ' : 'EXPLAIN (FORMAT JSON) '
+  void execute({ source: src, sql: prefix + src, analyze: false })
+}
+function confirmAnalysis(sql: string) {
+  const source = pendingAnalysis.value
+  pendingAnalysis.value = ''
+  if (source) void execute({ source, sql, analyze: true })
+}
+async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
+  if (t.busy) return
+  const explanation = typeof mode === 'object' ? mode : undefined
+  const text = explanation?.sql ?? (mode === 'all' ? t.sql.trim() : currentSql())
   if (!text) return notify('请先输入 SQL')
   if (!w.online.has(t.id)) return notify('请先连接并选择目标数据库', true)
-  const src = text.replace(/;\s*$/, '').trim()
-  if (mode === 'plan') {
-    if (
-      !/^(select|with)\b/i.test(src) ||
-      src.includes(';') ||
-      /\b(insert|update|delete|into|merge|call|create|drop|set_config|nextval)\b|\/\*!/i.test(src)
-    )
-      return notify('执行计划仅支持单条只读 SELECT 或 WITH 查询', true)
-    text = (profile.value?.kind === 'mysql' ? 'EXPLAIN FORMAT=JSON ' : 'EXPLAIN (FORMAT JSON) ') + src
-  }
-  const confirmed = mode !== 'plan' && needsConfirmation(text)
+  const confirmed = explanation ? explanation.analyze : needsConfirmation(text)
+  const transaction = explanation?.analyze ? undefined : t.transaction
   const protectedTarget = hasProduction(profile.value)
   if (
     profile.value?.readOnly &&
@@ -299,6 +285,7 @@ async function execute(mode: 'current' | 'all' | 'plan' = 'current') {
   )
     return notify('只读连接禁止写入', true)
   if (
+    !explanation &&
     confirmed &&
     !(await ask(
       protectedTarget ? '确认生产环境操作？' : '确认执行 SQL？',
@@ -313,36 +300,40 @@ async function execute(mode: 'current' | 'all' | 'plan' = 'current') {
     ))
   )
     return
+  resetResult()
   t.busy = true
   error.value = ''
   resultOpen.value = true
   task.value = uid()
   const start = performance.now()
   try {
-    const data = await run<Grid | { sets: Grid[]; omitted?: number }>(t.id, t.db, {
+    const data = await run<QueryGrid | { sets: QueryGrid[]; omitted?: number }>(t.id, t.db, {
       action: 'query',
+      batchSize: explanation ? undefined : w.queryBatchSize,
       sql: text,
       confirmed,
+      analyze: explanation?.analyze,
       schema: t.schema,
       task: task.value,
-      transaction: t.transaction,
+      transaction,
       production: protectedTarget && confirmed,
     })
     omitted.value = 'sets' in data ? (data.omitted ?? 0) : 0
     const sets = 'sets' in data ? data.sets : [data]
-    results.value = sets.map((g) => ({ ...g, sql: g.sql || text }))
-    plan.value = showPlan.value = mode === 'plan'
+    results.value = sets.map((g) => queryResult(g, t, text))
+    plan.value = explanation
+    showPlan.value = !!explanation
     planExpanded.value = false
     selected.value = 0
-    if (confirmed && !t.transaction) {
-      refreshTables(t.id, t.db)
+    if (!explanation && confirmed && !transaction) {
+      refreshObjectTabs(t.id, t.db, text)
       if (/\b(create|alter|drop|rename)\b/i.test(text)) w.revision++
     }
   } catch (e) {
     error.value = message(e)
-    if (t.transaction) {
+    if (transaction) {
       try {
-        await run(t.id, t.db, { action: 'transaction', op: 'rollback', token: t.transaction })
+        await run(t.id, t.db, { action: 'transaction', op: 'rollback', token: transaction })
       } catch {
         /* The backend retires failed sessions. */
       }
@@ -435,7 +426,6 @@ onMounted(() => {
         highlightActiveLine(),
         highlightActiveLineGutter(),
         highlightSelectionMatches(),
-        autocompletion(),
         lang.of(language()),
         syntaxHighlighting(sqlTheme),
         Prec.highest(
@@ -476,7 +466,7 @@ onMounted(() => {
           ...defaultKeymap,
           ...historyKeymap,
           ...searchKeymap,
-          ...completionKeymap,
+          { key: 'Tab', run: acceptCompletion },
           indentWithTab,
         ]),
         EditorView.updateListener.of((update) => {
@@ -498,6 +488,7 @@ watch(
   { flush: 'post' },
 )
 onBeforeUnmount(() => {
+  resetResult()
   cm?.destroy()
 })
 </script>
@@ -524,8 +515,16 @@ onBeforeUnmount(() => {
       <button title="执行全部 SQL" class="icon green" :disabled="t.busy" @click="execute('all')">
         <PlayCircle />
       </button>
-      <button title="查看执行计划" class="icon violet" :disabled="t.busy" @click="execute('plan')">
+      <button title="查看执行计划" class="icon violet" :disabled="t.busy" @click="requestPlan(false)">
         <Workflow />
+      </button>
+      <button
+        title="实测执行计划 (ANALYZE)"
+        class="icon cyan"
+        :disabled="t.busy"
+        @click="requestPlan(true)"
+      >
+        <Timer />
       </button>
       <button title="格式化 SQL" class="icon amber" @click="format"><AlignLeft /></button>
       <button title="收藏到 SQL 库 (⌘S)" class="icon blue" @click="save"><Save /></button>
@@ -628,16 +627,28 @@ onBeforeUnmount(() => {
           v-for="(g, i) of results"
           :key="i"
           :class="{ current: selected === i && !showPlan }"
-          :title="g.columns.length ? g.rows.length + ' 行' : g.affected + ' 行受影响'"
+          :title="g.columns.length || g.batch ? rowCount(g) + ' 行' : g.affected + ' 行受影响'"
           @click="selectResult(i)"
         >
           结果 {{ i + 1 }}
-          <small v-if="results.length > 1">{{ g.columns.length ? g.rows.length : g.affected }}</small>
+          <small v-if="results.length > 1">
+            {{ g.columns.length || g.batch ? rowCount(g) : g.affected }}
+          </small>
         </button>
       </div>
       <button v-if="plan" :class="{ current: showPlan }" @click="selectResult(0, true)">
         <Workflow />
         执行计划
+      </button>
+      <button
+        v-if="plan && showPlan"
+        class="blue"
+        title="实测此计划的 SQL"
+        :disabled="t.busy"
+        @click="requestPlan(true, plan.source)"
+      >
+        <Timer />
+        ANALYZE
       </button>
       <button v-if="results.length > 1" title="执行摘要" @click="selectResult(-1)">
         <ListChecks />
@@ -645,17 +656,7 @@ onBeforeUnmount(() => {
       </button>
       <span class="grow" />
       <ExportGrid v-if="result?.columns.length" :grid="result" :name="t.title" />
-      <button
-        v-if="result?.rows.length"
-        title="复制结果"
-        @click="
-          copy(
-            [result.columns.map((c) => c.name), ...result.rows]
-              .map((row) => row.map((v) => v ?? 'NULL').join('\t'))
-              .join('\n'),
-          )
-        "
-      >
+      <button v-if="result?.rows.length" title="复制结果" @click="copyResult(result)">
         <Copy />
         复制结果
       </button>
@@ -691,14 +692,21 @@ onBeforeUnmount(() => {
               <tr v-for="(g, i) of results" :key="i" @click="selected = i">
                 <td>#{{ i + 1 }}</td>
                 <td>{{ g.columns.length ? '查询结果' : '执行完成' }}</td>
-                <td>{{ g.rows.length }}{{ g.truncated ? '+' : '' }}</td>
+                <td>{{ rowCount(g) }}{{ (g.batch ? !g.batch.complete : g.truncated) ? '+' : '' }}</td>
                 <td>{{ g.affected }}</td>
               </tr>
             </tbody>
           </table>
         </div>
         <template v-else-if="result">
-          <ExecutionPlan v-if="plan" v-show="showPlan" v-model:expanded="planExpanded" :grid="result" />
+          <ExecutionPlan
+            v-if="plan"
+            v-show="showPlan"
+            v-model:expanded="planExpanded"
+            :grid="result"
+            :analyzed="plan.analyze"
+            :request-ms="ms"
+          />
           <DataGrid v-if="!showPlan" :key="selected" :tab="t" :result="result" :query-ms="ms" />
         </template>
         <div v-else class="center sub">
@@ -707,6 +715,17 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Transition>
+    <AnalyzePlan
+      v-if="pendingAnalysis && profile"
+      :source="pendingAnalysis"
+      :kind="profile.kind"
+      :target="label(t.id, t.db, t.schema)"
+      :production="hasProduction(profile)"
+      :manual="runningTx"
+      :version="w.servers[t.id]?.version"
+      @close="pendingAnalysis = ''"
+      @confirm="confirmAnalysis"
+    />
     <Modal v-if="saving" title="收藏到 SQL 库" @close="saving = false">
       <form @submit.prevent="saveFile">
         <input v-model="fileName" aria-label="名称" placeholder="名称" autofocus />

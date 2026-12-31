@@ -21,11 +21,27 @@ export async function saveSecret(previous?: Profile, profile?: Profile, password
 }
 
 export const lastActivity = new Map<string, number>()
+const pendingResults = new Map<string, number>()
+export const readingResult = (id: string) => pendingResults.has(id)
+async function trackResult<T>(id: string, request: Promise<T>) {
+  pendingResults.set(id, (pendingResults.get(id) ?? 0) + 1)
+  try {
+    return await request
+  } finally {
+    const count = (pendingResults.get(id) ?? 1) - 1
+    if (count) pendingResults.set(id, count)
+    else pendingResults.delete(id)
+    lastActivity.set(id, Date.now())
+  }
+}
 export async function run<T>(id: string, database: string, request: Request): Promise<T> {
   requireApp()
   lastActivity.set(id, Date.now())
   try {
-    return await invoke<T>('run', { id, database, request })
+    const command = invoke<T>('run', { id, database, request })
+    return await (request.action === 'fetchNext' || request.action === 'countRows'
+      ? trackResult(id, command)
+      : command)
   } catch (e) {
     if (
       /connection (?:lost|refused|reset|closed|aborted|timed out)|broken pipe|network is unreachable|unexpected eof|server closed|已断开|连接中断|pool timed out|os error (?:5[14]|6[01])\b/i.test(
@@ -77,6 +93,21 @@ export async function saveText(name: string, content: string) {
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 30000)
   return true
+}
+
+export async function exportResult(
+  id: string,
+  database: string,
+  resultId: string,
+  rows: number,
+  name: string,
+  format: string,
+) {
+  requireApp()
+  return trackResult(
+    id,
+    invoke<number | null>('export_result', { id, database, resultId, rows, name, format }),
+  )
 }
 
 export async function exportTable(id: string, database: string, table: Table, format: string) {

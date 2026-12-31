@@ -143,11 +143,43 @@ impl Session {
                 return self.editor.finish(token, &database, op, p.duration()).await;
             }
         }
-        if let Request::Query(q) = request {
-            return self
-                .editor
-                .execute(self.database(&database), &database, p, q)
-                .await;
+        match request {
+            Request::Query(q) => {
+                return self
+                    .editor
+                    .execute(self.database(&database), &database, p, q)
+                    .await
+            }
+            Request::FetchNext {
+                result_id,
+                offset,
+                size,
+            } => {
+                return self
+                    .editor
+                    .fetch_next(&database, &result_id, offset, size)
+                    .await
+            }
+            Request::ReadRows {
+                result_id,
+                offset,
+                size,
+            } => {
+                return self
+                    .editor
+                    .read_rows(&database, &result_id, offset, size)
+                    .await
+            }
+            Request::CountRows { result_id, task } => {
+                return self
+                    .editor
+                    .count_rows(self.database(&database), &database, p, &result_id, task)
+                    .await
+            }
+            Request::CloseResult { result_id } => {
+                return self.editor.close_result(&database, &result_id).await
+            }
+            _ => (),
         }
         let db = self.database(&database).await?;
         match request {
@@ -226,6 +258,7 @@ async fn reconnect(
     if !map.get(&id).is_some_and(|v| Arc::ptr_eq(v, &old)) || old.editor.busy().await {
         return Err("连接已变更，请重试".into());
     }
+    old.editor.transfer_results(&session.editor).await;
     map.insert(id, session);
     Ok(info)
 }
@@ -286,6 +319,7 @@ fn main() {
             files::pick_path,
             files::save_text,
             files::export_table,
+            files::export_result,
             files::open_sql
         ])
         .build(tauri::generate_context!())

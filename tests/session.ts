@@ -34,7 +34,6 @@ export async function connectTestSession(
             return { version: kind === 'postgres' ? '18' : '8.4', database: profile.database }
           if (command !== 'run') throw Error(command)
           if (args.request.action === 'databases') return [[profile.database]]
-          if (args.request.action === 'catalog') return []
           return (window as any).runTestCommand(args.request)
         },
       },

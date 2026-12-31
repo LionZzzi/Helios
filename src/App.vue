@@ -24,6 +24,7 @@ import DdlPanel from './components/DdlPanel.vue'
 import Query from './components/Query.vue'
 import DataGrid from './components/DataGrid.vue'
 import StructureEditor from './components/StructureEditor.vue'
+import AccessPanel from './components/AccessPanel.vue'
 import Modal from './components/Modal.vue'
 import ImportConnections from './components/ImportConnections.vue'
 import WorkspaceTabs from './components/WorkspaceTabs.vue'
@@ -42,7 +43,7 @@ import {
 import { desktop } from './api'
 
 const inDatabase = computed(() => w.module === 'database')
-const tabViews = { query: Query, table: DataGrid, structure: StructureEditor }
+const tabViews = { query: Query, table: DataGrid, structure: StructureEditor, access: AccessPanel }
 const panelWidth = computed(() => (typeof w.panel === 'object' ? 'ddlWidth' : 'rightWidth'))
 const appWindow = desktop ? getCurrentWindow() : undefined
 const macOS = navigator.platform.startsWith('Mac')
@@ -62,7 +63,11 @@ function toggle(name: 'library' | 'history') {
 }
 function key(e: KeyboardEvent) {
   if (e.defaultPrevented || document.querySelector('dialog[open]')) return
-  if (e.key === 'F5' && inDatabase.value && active.value?.type === 'structure') {
+  if (
+    e.key === 'F5' &&
+    inDatabase.value &&
+    (active.value?.type === 'structure' || active.value?.type === 'access')
+  ) {
     e.preventDefault()
     if (!active.value.dirty && w.online.has(active.value.id)) active.value.refresh++
     return
@@ -102,7 +107,9 @@ async function guard(e: CloseRequestedEvent) {
   const stored = flushDrafts()
   if (
     !w.lineageDirty &&
-    !w.tabs.some((t) => (t.dirty && (t.table || !stored || !w.keepDrafts)) || t.busy || t.transaction)
+    !w.tabs.some(
+      (t) => (t.dirty && (t.type !== 'query' || !stored || !w.keepDrafts)) || t.busy || t.transaction,
+    )
   )
     return
   e.preventDefault()

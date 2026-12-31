@@ -3,9 +3,10 @@ import { ref } from 'vue'
 import { Download } from '@lucide/vue'
 import { saveText, message } from '../api'
 import { notify } from '../work'
-import type { Grid, Cell } from '../types'
+import type { Cell } from '../types'
+import { rowCount, type Result } from '../queryResults'
 import Modal from './Modal.vue'
-const props = defineProps<{ grid: Grid; name: string }>()
+const props = defineProps<{ grid: Result; name: string }>()
 const open = ref(false),
   format = ref('csv'),
   saving = ref(false)
@@ -14,7 +15,7 @@ function csv(v: Cell) {
   const value = /^[=+@\t\r]|^-(?!\d)/.test(v) ? "'" + v : v
   return '"' + value.replaceAll('"', '""') + '"'
 }
-async function save() {
+async function saveGrid(name: string) {
   const { columns, rows } = props.grid
   const keys = columns.map((c) => c.name)
   const used = new Set<string>()
@@ -25,19 +26,25 @@ async function save() {
     used.add(name)
     return name
   })
+  const data =
+    format.value === 'json'
+      ? JSON.stringify(
+          rows.map((r) => Object.fromEntries(names.map((n, i) => [n, r[i]]))),
+          null,
+          2,
+        )
+      : '\uFEFF' +
+        [keys, ...rows].map((r) => r.map(csv).join(format.value === 'csv' ? ',' : '\t')).join('\r\n')
+  return (await saveText(name + '.' + format.value, data)) ? rows.length : null
+}
+async function save() {
+  const name = props.name.replace(/\.sql$/i, '')
   saving.value = true
   try {
-    const data =
-      format.value === 'json'
-        ? JSON.stringify(
-            rows.map((r) => Object.fromEntries(names.map((n, i) => [n, r[i]]))),
-            null,
-            2,
-          )
-        : '\uFEFF' +
-          [keys, ...rows].map((r) => r.map(csv).join(format.value === 'csv' ? ',' : '\t')).join('\r\n')
-    if (await saveText(props.name.replace(/\.sql$/i, '') + '.' + format.value, data)) {
-      notify('已导出 ' + rows.length + ' 行')
+    const saveCached = props.grid.batch?.save
+    const count = saveCached ? await saveCached(name, format.value) : await saveGrid(name)
+    if (count !== null) {
+      notify('已导出 ' + count + ' 行')
       open.value = false
     }
   } catch (e) {
@@ -54,8 +61,8 @@ async function save() {
   </button>
   <Modal v-if="open" title="导出结果" :busy="saving" @close="open = false">
     <p class="detail">
-      导出当前已加载的 {{ grid.rows.length }} 行、{{ grid.columns.length }} 列。{{
-        grid.truncated ? '仅导出当前显示范围。' : ''
+      导出当前已加载的 {{ rowCount(grid) }} 行、{{ grid.columns.length }} 列。{{
+        (grid.batch ? !grid.batch.complete : grid.truncated) ? '仅导出当前加载范围。' : ''
       }}不含未提交的修改。
     </p>
     <div class="segments">

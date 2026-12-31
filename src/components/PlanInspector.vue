@@ -1,18 +1,23 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ArrowLeft, ArrowUpRight, X } from '@lucide/vue'
-import { estimate, type PlanNode } from '../executionPlan'
+import { actual, cumulativeTime, estimate, type PlanNode } from '../executionPlan'
 import PlanIcon from './PlanIcon.vue'
 
 const props = defineProps<{
   nodes: PlanNode[]
   current?: PlanNode
-  accesses: PlanNode[]
-  hasExamined: boolean
+  accesses: { n: PlanNode; value?: number }[]
+  accessTitle: string
 }>()
 defineEmits<{ reveal: [node: PlanNode]; overview: []; close: [] }>()
-const value = (n: PlanNode) => (props.hasExamined ? n.examined : n.rows)
-const max = computed(() => props.accesses.length && value(props.accesses[0]))
+const max = computed(() => props.accesses[0]?.value)
+const usage = computed(() =>
+  [
+    { label: '执行', rows: props.current?.buffers },
+    { label: '规划', rows: props.current?.summary?.planningBuffers },
+  ].filter((section) => section.rows),
+)
 const inputs = computed(() => props.current?.children.map((id) => props.nodes[id]) ?? [])
 const parent = computed(() =>
   props.current?.parent != null ? props.nodes[props.current.parent] : undefined,
@@ -32,7 +37,7 @@ const parent = computed(() =>
       </button>
       <strong>{{ current ? '节点详情' : '表访问 · ' + accesses.length }}</strong>
       <span class="grow" />
-      <small v-if="!current">{{ hasExamined ? '预估每次扫描行数' : '预估输出行数' }}</small>
+      <small v-if="!current">{{ accessTitle }}</small>
       <button class="icon" title="关闭计划侧栏" @click="$emit('close')"><X /></button>
     </header>
     <div v-if="current" class="details" :key="current.id">
@@ -42,6 +47,20 @@ const parent = computed(() =>
         <small v-if="current.title !== current.operator">{{ current.operator }}</small>
       </div>
       <code v-if="current.target">{{ current.target }}</code>
+      <div class="metrics runtime" v-if="current.actualLoops != null">
+        <span>
+          <small>实际行数/次</small>
+          {{ current.actualLoops ? actual(current.actualRows) : '未执行' }}
+        </span>
+        <span>
+          <small>循环次数</small>
+          {{ actual(current.actualLoops) }}
+        </span>
+        <span v-if="cumulativeTime(current) != null">
+          <small>累计耗时</small>
+          {{ actual(cumulativeTime(current)) }} ms
+        </span>
+      </div>
       <div class="metrics" v-if="current.examined != null || current.rows != null || current.cost != null">
         <span v-if="current.examined != null">
           <small>每次扫描</small>
@@ -56,6 +75,37 @@ const parent = computed(() =>
           {{ estimate(current.cost) }}
         </span>
       </div>
+      <div v-if="current.actualLoops && current.actualTotalTime != null" class="metrics">
+        <span v-if="current.actualStartupTime != null">
+          <small>首行耗时/次</small>
+          {{ actual(current.actualStartupTime) }} ms
+        </span>
+        <span>
+          <small>平均耗时/次</small>
+          {{ actual(current.actualTotalTime) }} ms
+        </span>
+      </div>
+      <table v-for="{ label, rows } in usage" :key="label" class="buffers">
+        <caption>{{ label }} BUFFERS · 块</caption>
+        <thead>
+          <tr>
+            <th>类型</th>
+            <th>命中</th>
+            <th>读取</th>
+            <th>脏块</th>
+            <th>写入</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in rows" :key="row.pool">
+            <th>{{ row.pool }}</th>
+            <td>{{ actual(row.hit) }}</td>
+            <td>{{ actual(row.read) }}</td>
+            <td>{{ actual(row.dirtied) }}</td>
+            <td>{{ actual(row.written) }}</td>
+          </tr>
+        </tbody>
+      </table>
       <dl>
         <template v-if="current.index">
           <dt>使用索引</dt>
@@ -88,7 +138,7 @@ const parent = computed(() =>
     </div>
     <div v-else class="accesses">
       <button
-        v-for="n in accesses"
+        v-for="{ n, value } in accesses"
         :key="n.id"
         :title="'定位 ' + n.target + ' · ' + n.title"
         @click="$emit('reveal', n)"
@@ -96,9 +146,9 @@ const parent = computed(() =>
         <PlanIcon :kind="n.kind" />
         <code class="name">{{ n.target }}</code>
         <small>{{ n.title }}</small>
-        <strong>{{ estimate(value(n)) }}</strong>
+        <strong>{{ n.actualLoops === 0 ? '未执行' : actual(value) }}</strong>
         <span v-if="max">
-          <i :class="{ scan: n.kind === 'scan' }" :style="{ width: ((value(n) ?? 0) / max) * 100 + '%' }" />
+          <i :class="{ scan: n.kind === 'scan' }" :style="{ width: ((value ?? 0) / max) * 100 + '%' }" />
         </span>
       </button>
     </div>
@@ -184,8 +234,38 @@ dd {
 }
 .metrics {
   display: flex;
-  gap: 14px;
+  gap: 6px;
   margin-top: 8px;
+}
+.runtime {
+  color: color-mix(in srgb, var(--green) 75%, var(--fg));
+}
+.runtime span:last-child {
+  flex-grow: 1.25;
+}
+.buffers {
+  width: 100%;
+  font-size: 11px;
+  text-align: right;
+  margin: 10px 0;
+  border-collapse: collapse;
+}
+.buffers caption {
+  text-align: left;
+  font-weight: 550;
+  margin-bottom: 3px;
+}
+.buffers :is(td, th) {
+  border-bottom: 1px solid var(--line);
+  padding: 3px 2px;
+}
+.buffers th {
+  white-space: nowrap;
+  font-weight: 400;
+  color: var(--sub);
+}
+.buffers th:first-child {
+  text-align: left;
 }
 .metrics span {
   flex: 1;

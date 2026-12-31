@@ -3,7 +3,16 @@ import type { Filter } from './gridFilter'
 export type Kind = 'mysql' | 'postgres'
 export type Jump = { host: string; port: number; user: string; key: string }
 export type ServerInfo = { version: string; database: string | null }
-export type Catalog = [string, string, string, string | null, string | null][]
+export type Catalog = [string, string, string, string | null, string | null, string?][]
+export type JoinKey = [
+  schema: string,
+  table: string,
+  constraint: string,
+  column: string,
+  targetSchema: string,
+  targetTable: string,
+  targetColumn: string,
+]
 export type Profile = {
   id: string
   name: string
@@ -36,6 +45,7 @@ export type Profile = {
   visibleDatabases?: string[]
 }
 export type Table = { schema: string; name: string }
+export type Account = [name: string, host: string, attributes: string]
 export type Cell = string | null
 export type Column = {
   name: string
@@ -53,6 +63,12 @@ export type Grid = {
   sql: string
   truncated: boolean
   reason: string
+}
+export type QueryGrid = Grid & {
+  loadedRows?: number
+  resultId?: string
+  hasMore?: boolean
+  canCount?: boolean
 }
 export type Row = Record<string, Cell>
 export type Change =
@@ -87,6 +103,7 @@ export type Request =
   | { action: 'databases' | 'schemas' }
   | { action: 'objects'; schema: string; group: RelationGroup; offset: number }
   | { action: 'accounts' }
+  | { action: 'accessMatrix'; schema: string }
   | { action: 'grants'; name: string; host: string }
   | { action: 'findObjects'; term: string; offset: number }
   | { action: 'browse'; group: MetadataGroup; schema: string; parent: string; offset: number }
@@ -95,13 +112,19 @@ export type Request =
   | { action: 'viewDefinition' | 'viewConsumers'; table: Table }
   | { action: 'lineageMetadata'; table: Table }
   | { action: 'catalog'; schema: string }
+  | { action: 'joinKeys'; schema: string }
   | { action: 'ddl'; table: Table }
+  | { action: 'fetchNext' | 'readRows'; resultId: string; offset: number; size: number }
+  | { action: 'countRows'; resultId: string; task: string }
+  | { action: 'closeResult'; resultId: string }
   | { action: 'transaction'; token: string; op: 'begin' | 'commit' | 'rollback'; schema?: string }
   | { action: 'commit'; table: Table; changes: Change[]; production?: boolean }
   | {
       action: 'query'
+      batchSize?: number
       sql: string
       confirmed: boolean
+      analyze?: boolean
       schema?: string
       task?: string
       production?: boolean
@@ -113,7 +136,7 @@ export type Tab = {
   id: string
   db: string
   title: string
-  type: 'query' | 'table' | 'structure'
+  type: 'query' | 'table' | 'structure' | 'access'
   table?: Table
   schema?: string
   sql: string

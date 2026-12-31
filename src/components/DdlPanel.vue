@@ -6,8 +6,8 @@ import { syntaxHighlighting } from '@codemirror/language'
 import { MySQL, PostgreSQL, sql } from '@codemirror/lang-sql'
 import { Copy, LoaderCircle, X } from '@lucide/vue'
 import { message, run } from '../api'
+import { formatDdl } from '../sql/format'
 import { sqlTheme } from '../sqlTheme'
-import type { Kind } from '../types'
 import { copy, w, type DdlTarget } from '../work'
 import Engine from './Engine.vue'
 
@@ -21,20 +21,6 @@ const text = ref('')
 const formatFailed = ref(false)
 const error = ref('')
 const retry = ref(0)
-
-async function formatDdl(source: string, kind: Kind) {
-  try {
-    const { format } = await import('sql-formatter')
-    return format(source, {
-      language: kind === 'postgres' ? 'postgresql' : 'mysql',
-      keywordCase: 'upper',
-      expressionWidth: 28,
-    })
-  } catch {
-    // Server-specific syntax can be valid even if the formatter cannot parse it.
-    return ''
-  }
-}
 
 watch(
   [() => props.target, retry],

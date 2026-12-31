@@ -4,7 +4,10 @@ use sqlparser::{
     dialect::{MySqlDialect, PostgreSqlDialect},
     parser::Parser,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+mod cache;
+mod results;
+use results::{batch_query, row_size, ResultSet};
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::timeout;
 
@@ -12,11 +15,32 @@ use tokio::time::timeout;
 #[serde(default)]
 pub struct Query {
     pub task: String,
+    #[serde(rename = "batchSize")]
+    pub batch_size: usize,
     pub sql: String,
     pub confirmed: bool,
+    pub analyze: bool,
     pub production: bool,
     pub schema: Option<String>,
     pub transaction: Option<String>,
+}
+
+fn dialect(kind: Kind) -> &'static dyn sqlparser::dialect::Dialect {
+    match kind {
+        Kind::Mysql => &MySqlDialect {},
+        Kind::Postgres => &PostgreSqlDialect {},
+    }
+}
+
+fn columns<R: Row>(row: &R) -> Vec<Column> {
+    row.columns()
+        .iter()
+        .map(|col| Column {
+            name: col.name().into(),
+            ty: col.type_info().name().into(),
+            ..Column::default()
+        })
+        .collect()
 }
 
 fn read_body(body: &SetExpr) -> bool {
@@ -35,14 +59,17 @@ fn read_query(q: &sqlparser::ast::Query) -> bool {
             .as_ref()
             .is_none_or(|w| w.cte_tables.iter().all(|c| read_query(&c.query)))
 }
+// sqlparser stores PostgreSQL's parenthesized ANALYZE in options, but
+// EXPLAIN ANALYZE (including MySQL's TREE format) sets the analyze flag.
+fn is_analyze(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::Explain { analyze, options, .. } if *analyze ||
+        options.iter().flatten().any(|opt| opt.name.value.eq_ignore_ascii_case("analyze")
+            || opt.name.value.eq_ignore_ascii_case("analyse")))
+}
 fn read_statement(stmt: &Statement) -> bool {
     match stmt {
         Statement::Query(q) => read_query(q),
-        Statement::Explain {
-            analyze: false,
-            statement,
-            ..
-        } => read_statement(statement),
+        Statement::Explain { statement, .. } => read_statement(statement),
         Statement::ExplainTable { .. } => true,
         _ => stmt.to_string().starts_with("SHOW "),
     }
@@ -58,22 +85,33 @@ fn validate(q: &Query, p: &Profile) -> Output<()> {
         return Err("请确认生产环境操作".into());
     }
     let manual = q.transaction.is_some();
-    if !manual && !p.read_only && q.confirmed {
+    if !manual && !p.read_only && q.confirmed && !q.analyze {
         return Ok(());
     }
     if q.sql.contains("/*!") || q.sql.contains("/*M!") {
         return Err("当前模式不允许可执行注释".into());
     }
-    let dialect: &dyn sqlparser::dialect::Dialect = match p.kind {
-        Kind::Mysql => &MySqlDialect {},
-        Kind::Postgres => &PostgreSqlDialect {},
-    };
+    let dialect = dialect(p.kind);
     let statements =
         Parser::parse_sql(dialect, &q.sql).map_err(|e| format!("无法安全识别 SQL：{e}"))?;
     if statements.is_empty() {
         return Err("未找到可执行语句".into());
     }
+    if q.analyze {
+        if !q.confirmed {
+            return Err("请先确认实测执行计划".into());
+        }
+        if !matches!(statements.as_slice(), [stmt @ Statement::Explain { statement, .. }]
+            if is_analyze(stmt) && matches!(statement.as_ref(), Statement::Query(query) if read_query(query)))
+        {
+            return Err("实测执行计划仅支持单条只读查询".into());
+        }
+        return Ok(());
+    }
     for stmt in statements {
+        if is_analyze(&stmt) && !q.confirmed {
+            return Err("请先确认实测执行计划".into());
+        }
         if read_statement(&stmt) {
             continue;
         }
@@ -166,15 +204,7 @@ impl Client {
                         Either::Right(_) if sets.len() >= MAX_SETS => continue,
                         Either::Right(row) => {
                             if grid.columns.is_empty() {
-                                grid.columns = row
-                                    .columns()
-                                    .iter()
-                                    .map(|col| Column {
-                                        name: col.name().into(),
-                                        ty: col.type_info().name().into(),
-                                        ..Column::default()
-                                    })
-                                    .collect();
+                                grid.columns = columns(&row);
                             }
                             if grid.rows.len() >= 1000 || bytes >= MAX_BYTES {
                                 grid.truncated = true;
@@ -213,6 +243,7 @@ struct Transaction {
 
 #[derive(Default)]
 pub struct Editor {
+    results: Mutex<HashMap<String, Arc<ResultSet>>>,
     transactions: Mutex<HashMap<String, Transaction>>,
     running: Mutex<HashMap<String, oneshot::Sender<()>>>,
 }
@@ -225,6 +256,9 @@ impl Editor {
             let _ = s.send(());
         }
         self.transactions.lock().await.clear();
+        for set in std::mem::take(&mut *self.results.lock().await).into_values() {
+            set.stop();
+        }
     }
     pub async fn begin(
         &self,
@@ -282,13 +316,18 @@ impl Editor {
         Ok(tx.remove(token).unwrap())
     }
     pub async fn cancel(&self, task: &str) -> Output<()> {
-        let s = self
-            .running
+        if let Some(s) = self.running.lock().await.remove(task) {
+            return s.send(()).map_err(|_| "该查询已经结束".into());
+        }
+        let set = self
+            .results
             .lock()
             .await
-            .remove(task)
+            .get(task)
+            .cloned()
             .ok_or("该查询已经结束")?;
-        s.send(()).map_err(|_| "该查询已经结束".into())
+        set.stop();
+        Ok(())
     }
 
     pub async fn execute(
@@ -298,6 +337,9 @@ impl Editor {
         p: &Profile,
         q: Query,
     ) -> Output<Value> {
+        if q.analyze && q.transaction.is_some() {
+            return Err("实测执行计划需要独立只读事务".into());
+        }
         let (signal, mut cancelled) = oneshot::channel();
         {
             let mut running = self.running.lock().await;
@@ -313,6 +355,9 @@ impl Editor {
             result=database=>result,
         };
         let result = match connection {
+            Ok(db) if batch_query(&q, p.kind) => {
+                self.start_result(db, name, p, &q, &mut cancelled).await
+            }
             Ok(db) => self.run(&db, name, p, &q, &mut cancelled).await,
             Err(error) => Err(error),
         };
@@ -349,7 +394,7 @@ impl Editor {
         validate(q, p)?;
         let mut pid = None;
         let work = async {
-            if q.transaction.is_none() && (p.read_only || !q.confirmed) {
+            if q.transaction.is_none() && (q.analyze || p.read_only || !q.confirmed) {
                 tx.client.control("START TRANSACTION READ ONLY").await?;
             }
             pid = Some(tx.client.server_id().await?);

@@ -186,6 +186,69 @@ async fn exercise(mysql: bool) -> Output<()> {
         .as_str()
         .unwrap()
         .contains(if mysql { "query_block" } else { "Plan" }));
+    let analyze = |statement: &str| {
+        Request::Query(db::Query {
+            sql: statement.to_owned(),
+            analyze: true,
+            confirmed: true,
+            task: "measure".into(),
+            ..Default::default()
+        })
+    };
+    let prefix = if mysql {
+        "EXPLAIN ANALYZE FORMAT=TREE"
+    } else {
+        "EXPLAIN (ANALYZE, BUFFERS TRUE, TIMING TRUE, FORMAT JSON)"
+    };
+    let measured = format!("{prefix} {count}");
+    let actual = s.handle(name.clone(), analyze(&measured)).await?;
+    let raw = actual["sets"][0]["rows"][0][0].as_str().unwrap();
+    if mysql {
+        assert!(raw.contains("actual time=") && raw.contains("loops=1"));
+    } else {
+        let data: Value = serde_json::from_str(raw).unwrap();
+        assert!(data[0]["Execution Time"].is_number());
+        assert!(data[0]["Plan"]["Shared Hit Blocks"].is_number());
+        assert!(data[0]["Plan"]["Actual Total Time"].is_number());
+        let plain = s
+            .handle(
+                name.clone(),
+                analyze(&format!(
+                    "EXPLAIN (ANALYZE, BUFFERS FALSE, TIMING FALSE, FORMAT JSON) {count}"
+                )),
+            )
+            .await?;
+        let data: Value =
+            serde_json::from_str(plain["sets"][0]["rows"][0][0].as_str().unwrap()).unwrap();
+        assert!(data[0]["Execution Time"].is_number());
+        assert!(data[0]["Plan"]["Actual Rows"].is_number());
+        assert!(data[0]["Plan"].get("Actual Total Time").is_none());
+        assert!(data[0]["Plan"].get("Shared Hit Blocks").is_none());
+        let write_cte = format!(
+            "{prefix} WITH changed AS (DELETE FROM {table} RETURNING id) SELECT * FROM changed"
+        );
+        assert!(s
+            .handle(name.clone(), analyze(&write_cte))
+            .await
+            .unwrap_err()
+            .contains("只读"));
+    }
+    s.handle(
+        name.clone(),
+        analyze(&format!(
+            "{prefix} WITH items AS (SELECT id FROM {table}) SELECT COUNT(*) FROM items"
+        )),
+    )
+    .await?;
+    assert!(read(&measured).await.unwrap_err().contains("确认"));
+    for invalid in [
+        format!("{prefix} DELETE FROM {table}"),
+        format!("{prefix} SELECT * FROM {table} FOR UPDATE"),
+        format!("{measured}; SELECT 2"),
+        format!("DELETE FROM {table}"),
+    ] {
+        assert!(s.handle(name.clone(), analyze(&invalid)).await.is_err());
+    }
     let catalog = s
         .handle(
             name.clone(),
@@ -223,6 +286,15 @@ async fn exercise(mysql: bool) -> Output<()> {
     };
     for op in ["rollback", "commit"] {
         tx("begin").await?;
+        let Request::Query(mut attached) = analyze(&measured) else {
+            unreachable!()
+        };
+        attached.transaction = Some("tab".into());
+        assert!(s
+            .handle(name.clone(), Request::Query(attached))
+            .await
+            .unwrap_err()
+            .contains("独立只读"));
         s.handle(
             name.clone(),
             query(
@@ -301,6 +373,7 @@ async fn exercise(mysql: bool) -> Output<()> {
     p.settings.query_timeout = 12;
     p.settings.read_only = true;
     let (ro, _) = Session::create(p.clone(), password.clone()).await?;
+    ro.handle(name.clone(), analyze(&measured)).await?;
     assert!(ro
         .handle(
             name.clone(),
@@ -325,6 +398,11 @@ async fn exercise(mysql: bool) -> Output<()> {
     p.settings.read_only = false;
     p.settings.production = true;
     let (prod, _) = Session::create(p, password).await?;
+    assert!(prod
+        .handle(name.clone(), analyze(&measured))
+        .await
+        .unwrap_err()
+        .contains("生产"));
     assert!(prod
         .handle(name.clone(), commit())
         .await
@@ -680,6 +758,65 @@ fn tree_search() -> Output<()> {
 
 #[test]
 #[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
+fn access_matrix() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        for mysql in [true, false] {
+            let s = tree_session(mysql).await?;
+            let name = format!("matrix_{}", std::process::id());
+            let (schema, actor, key) = if mysql {
+                (
+                    "helios_check",
+                    format!("`{name}`@`%`"),
+                    format!("'{name}'@'%'"),
+                )
+            } else {
+                ("public", name.clone(), name.clone())
+            };
+            let table = s.profile.kind.quote(&format!("{name}.a"));
+            let create = if mysql { "CREATE USER" } else { "CREATE ROLE" };
+            tree_sql(
+                &s,
+                &format!(
+                    "{create} {actor}; CREATE TABLE {table}(id INT);
+                CREATE VIEW {name}_v AS SELECT id FROM {table};
+                GRANT SELECT, UPDATE ON {table} TO {actor} WITH GRANT OPTION"
+                ),
+            )
+            .await?;
+            let read = || tree_run(&s, json!({"action":"accessMatrix","schema":schema}));
+            let granted = read().await?;
+            tree_sql(&s, &format!("REVOKE UPDATE ON {table} FROM {actor}")).await?;
+            let revoked = read().await?;
+            tree_sql(
+                &s,
+                &format!("DROP VIEW {name}_v; DROP TABLE {table}; DROP USER {actor}"),
+            )
+            .await?;
+            let has = |rows: &Value, op: &str| {
+                rows.as_array().unwrap().iter().any(|r| {
+                    r[0] == format!("{name}.a") && r[2] == key && r[3] == op && r[4] == "YES"
+                })
+            };
+            assert!(
+                has(&granted, "SELECT") && has(&granted, "UPDATE"),
+                "{granted}"
+            );
+            assert!(
+                has(&revoked, "SELECT") && !has(&revoked, "UPDATE"),
+                "{revoked}"
+            );
+            assert!(granted
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r[0] == format!("{name}_v") && r[1] == "VIEW" && r[2].is_null()));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
 fn tree_permissions() -> Output<()> {
     tauri::async_runtime::block_on(async {
         for mysql in [true, false] {
@@ -815,7 +952,13 @@ fn tree_restricted_account() -> Output<()> {
             .await?;
             let matches =
                 tree_run(&restricted, json!({"action":"findObjects","term":name})).await?;
-            for data in [matches, objects] {
+            let matrix = tree_run(
+                &restricted,
+                json!({"action":"accessMatrix","schema":schema}),
+            )
+            .await?;
+            assert!(matrix.to_string().contains("SELECT"), "{matrix}");
+            for data in [matches, objects, matrix] {
                 assert!(data.to_string().contains(&format!("{name}_yes")));
                 assert!(!data.to_string().contains(&format!("{name}_hidden")));
             }
@@ -825,6 +968,234 @@ fn tree_restricted_account() -> Output<()> {
                 &format!("DROP TABLE {name}_yes,{name}_hidden; DROP USER {actor}"),
             )
             .await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
+fn completion_join_keys() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        for mysql in [false, true] {
+            let s = tree_session(mysql).await?;
+            let schema = if mysql { "helios_check" } else { "public" };
+            let requested = if mysql { schema } else { "" };
+            let parent = format!("join_parent_{}", std::process::id());
+            let child = format!("join_child_{}", std::process::id());
+            tree_sql(&s, &format!("CREATE TABLE {parent}(tenant INT, id INT, PRIMARY KEY (tenant,id));
+                CREATE TABLE {child}(buyer INT, org INT, CONSTRAINT fk_buyer FOREIGN KEY (org,buyer) REFERENCES {parent}(tenant,id))")).await?;
+            let keys = tree_run(&s, json!({"action":"joinKeys","schema":requested})).await;
+            let catalog = tree_run(&s, json!({"action":"catalog","schema":requested})).await;
+            tree_sql(&s, &format!("DROP TABLE {child}; DROP TABLE {parent}")).await?;
+            assert!(catalog?
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| { r[0] == child && r[1] == "buyer" && (mysql || r[5] == schema) }));
+            let keys = keys?;
+            let rows: Vec<_> = keys
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r[1] == child)
+                .collect();
+            assert_eq!(
+                json!(rows),
+                json!([
+                    [schema, child, "fk_buyer", "org", schema, parent, "tenant"],
+                    [schema, child, "fk_buyer", "buyer", schema, parent, "id"]
+                ])
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
+fn query_batches() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        for mysql in [true, false] {
+            let s = tree_session(mysql).await?;
+            let table = format!("batches_{}", std::process::id());
+            tree_sql(&s, &format!("CREATE TABLE {table}(id INT PRIMARY KEY)")).await?;
+            let values = (1..=1200)
+                .map(|n| format!("({n})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            tree_sql(&s, &format!("INSERT INTO {table} VALUES {values}")).await?;
+            let select = |sql: String, task: &str| json!({"action":"query","sql":sql,"batchSize":500,"task":task});
+            let next = |offset, size| json!({"action":"fetchNext","resultId":"rows","offset":offset,"size":size});
+            let page =
+                |offset| json!({"action":"readRows","resultId":"rows","offset":offset,"size":3});
+            let count = || json!({"action":"countRows","resultId":"rows","task":"count"});
+            let close = || json!({"action":"closeResult","resultId":"rows"});
+            let sql = format!("WITH ids AS (SELECT id FROM {table}) SELECT id FROM ids GROUP BY id HAVING id > 10 ORDER BY id LIMIT 1001;");
+            let first = tree_run(&s, select(sql, "rows")).await?;
+            let grid = &first["sets"][0];
+            assert_eq!(grid["rows"].as_array().unwrap().len(), 500);
+            assert_eq!(grid["rows"][0][0], "11");
+            assert_eq!(grid["hasMore"], true);
+            assert_eq!(grid["canCount"], true);
+            assert_eq!(grid["resultId"], "rows");
+            assert_eq!(tree_run(&s, count()).await?, 1001);
+            assert!(s
+                .editor
+                .fetch_next("other", "rows", 500, 500)
+                .await
+                .is_err());
+            assert_eq!(
+                tree_run(&s, next(500, 500)).await?,
+                json!({"loadedRows":1000,"hasMore":true})
+            );
+            assert!(tree_run(&s, next(500, 500)).await.is_err());
+            assert_eq!(
+                tree_run(&s, page(499)).await?,
+                json!([["510"], ["511"], ["512"]])
+            );
+            assert_eq!(
+                tree_run(&s, next(1000, 100)).await?,
+                json!({"loadedRows":1001,"hasMore":false})
+            );
+            assert_eq!(tree_run(&s, page(1000)).await?, json!([["1011"]]));
+            tree_run(&s, close()).await?;
+            assert!(tree_run(&s, page(0)).await.is_err());
+            assert!(tree_run(&s, count()).await.is_err());
+            for n in [0, 1, 500] {
+                let short = tree_run(
+                    &s,
+                    select(format!("SELECT id FROM {table} LIMIT {n}"), "rows"),
+                )
+                .await?;
+                assert_eq!(short["sets"][0]["loadedRows"], n);
+                assert_eq!(short["sets"][0]["hasMore"], false);
+            }
+            let read = select(format!("SELECT * FROM {table} ORDER BY id"), "rows");
+            tree_run(&s, read).await?;
+            s.editor.cancel("rows").await?;
+            assert!(tree_run(&s, next(500, 500)).await.is_err());
+            assert_eq!(
+                tree_run(&s, page(497)).await?,
+                json!([["498"], ["499"], ["500"]])
+            );
+            tree_run(&s, close()).await?;
+            let duplicate = select(
+                format!("SELECT id, id, NULL AS blank FROM {table} ORDER BY id; -- 两个同名列"),
+                "rows",
+            );
+            tree_run(&s, duplicate).await?;
+            assert_eq!(tree_run(&s, count()).await?, 1200);
+            let mut output = tempfile::tempfile().unwrap();
+            use std::io::{Read, Seek};
+            let n = s
+                .editor
+                .export_result(
+                    &s.profile.database,
+                    "rows",
+                    500,
+                    "json".into(),
+                    output.try_clone().unwrap(),
+                )
+                .await?;
+            assert_eq!(n, 500);
+            output.rewind().unwrap();
+            let mut data = String::new();
+            output.read_to_string(&mut data).unwrap();
+            let saved: Vec<Value> = serde_json::from_str(&data).unwrap();
+            assert_eq!(saved[499], json!({"id":"500","id_2":"500","blank":null}));
+            tree_run(&s, close()).await?;
+
+            // Byte-limited batches and a spill to disk before the final row.
+            let wide = select(
+                format!("SELECT id, repeat('x',50000) AS note FROM {table} ORDER BY id LIMIT 225"),
+                "rows",
+            );
+            let first = tree_run(&s, wide).await?;
+            let mut loaded = first["sets"][0]["loadedRows"].as_u64().unwrap() as usize;
+            assert!(loaded > 0 && loaded < 225);
+            while loaded < 225 {
+                let progress = tree_run(&s, next(loaded, 500)).await?;
+                let n = progress["loadedRows"].as_u64().unwrap() as usize;
+                assert!(n > loaded);
+                loaded = n;
+                assert_eq!(progress["hasMore"], loaded < 225);
+            }
+            assert_eq!(tree_run(&s, page(224)).await?[0][0], "225");
+            assert_eq!(
+                tree_run(&s, page(0)).await?[0][1].as_str().unwrap().len(),
+                50000
+            );
+            tree_run(&s, close()).await?;
+
+            let slow = if mysql {
+                "SELECT SLEEP(8)"
+            } else {
+                "SELECT pg_sleep(8)"
+            };
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                s.editor.cancel("slow").await
+            };
+            let (result, cancelled) = tokio::join!(tree_run(&s, select(slow.into(), "slow")), stop);
+            cancelled?;
+            assert!(result.unwrap_err().contains("已停止"));
+            // A second open result is independent. The third cannot exhaust
+            // the pool, and reconnect transfers the cache without replaying SQL.
+            let read = |task: &str| select(format!("SELECT id FROM {table} ORDER BY id"), task);
+            tree_run(&s, read("rows")).await?;
+            tree_run(&s, read("second")).await?;
+            assert!(tree_run(&s, read("third"))
+                .await
+                .unwrap_err()
+                .contains("已有两个"));
+            assert_eq!(tree_run(&s, count()).await?, 1200);
+            s.editor.close_result(&s.profile.database, "second").await?;
+            tree_run(&s, read("third")).await?;
+            let new = tree_session(mysql).await?;
+            s.editor.transfer_results(&new.editor).await;
+            assert!(tree_run(&s, page(0)).await.is_err());
+            assert_eq!(tree_run(&new, page(0)).await?, json!([["1"], ["2"], ["3"]]));
+            assert!(tree_run(&new, next(500, 500)).await.is_err());
+            new.editor.clear().await;
+            tree_sql(&s, &format!("DROP TABLE {table}")).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
+fn million_row_result() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        for mysql in [true, false] {
+            let s = tree_session(mysql).await?;
+            let sql = if mysql {
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                 SELECT (a.i - 1) * 1000 + b.i AS id FROM n a CROSS JOIN n b ORDER BY id"
+            } else {
+                "SELECT generate_series(1, 1000000) AS id"
+            };
+            let query = json!({"action":"query","sql":sql,"task":"million","batchSize":5000});
+            let first = tree_run(&s, query).await?;
+            assert_eq!(first["sets"][0]["loadedRows"], 5000);
+            assert_eq!(first["sets"][0]["rows"][0][0], "1");
+            for offset in (5000..1_000_000).step_by(5000) {
+                let next = s
+                    .editor
+                    .fetch_next(&s.profile.database, "million", offset, 5000)
+                    .await?;
+                assert_eq!(next["loadedRows"], offset + 5000);
+                assert_eq!(next["hasMore"], offset + 5000 < 1_000_000);
+            }
+            for offset in [999_999, 499_999, 5000, 0] {
+                let row = s
+                    .editor
+                    .read_rows(&s.profile.database, "million", offset, 1)
+                    .await?;
+                assert_eq!(row[0][0], (offset + 1).to_string());
+            }
+            s.editor.clear().await;
         }
         Ok(())
     })

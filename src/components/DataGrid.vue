@@ -30,12 +30,15 @@ import { run, message } from '../api'
 import type { Cell, Change, Column, Grid, Row, Tab } from '../types'
 import { describeFilter, type Filter } from '../gridFilter'
 import ExportGrid from './ExportGrid.vue'
+import ResultControls from './ResultControls.vue'
+import type { Result } from '../queryResults'
+import { useResultWindow } from '../resultWindow'
 import Fold from './Fold.vue'
 import GridFilter from './GridFilter.vue'
 import { hasProduction, isProduction } from '../connections'
 import Modal from './Modal.vue'
 
-const props = defineProps<{ tab: Tab; result?: Grid; queryMs?: number }>()
+const props = defineProps<{ tab: Tab; result?: Result; queryMs?: number }>()
 const t = props.tab,
   table = t.table
 const loaded = ref<Grid>()
@@ -74,7 +77,22 @@ const canPasteRow = computed(
     pick.value &&
     drafts.get(pick.value.r)?.kind === 'insert',
 )
-const visible = computed(() => [...added.value, ...(grid.value?.rows.map((_, i) => i) ?? [])])
+const batch = computed(() => props.result?.batch)
+const {
+  indices,
+  before: spaceAbove,
+  after: spaceBelow,
+  row: resultRow,
+  scroll: scrollResults,
+  reveal,
+} = useResultWindow(
+  () => props.result,
+  scroller,
+  () => selected.value?.r,
+)
+const visible = computed(() =>
+  batch.value ? indices.value : [...added.value, ...(grid.value?.rows.map((_, i) => i) ?? [])],
+)
 const readonly = computed(() => (profile.value?.readOnly ? '只读连接' : grid.value?.reason))
 const detail = ref<{ raw: string; text: string }>()
 const contextMenu = ref<{ x: number; y: number; r: number; c: number }>()
@@ -130,7 +148,7 @@ function value(r: number, c: number): Cell | undefined {
   const change = drafts.get(r),
     key = cols.value[c].name
   if (change && change.kind !== 'delete' && Object.hasOwn(change.values, key)) return change.values[key]
-  return grid.value?.rows[r]?.[c]
+  return batch.value ? resultRow(r)?.[c] : grid.value?.rows[r]?.[c]
 }
 function changed(r: number, col: Column) {
   const d = drafts.get(r)
@@ -318,11 +336,13 @@ function drag(e: PointerEvent, c: number, col: Column) {
 function copyCell() {
   const s = pick.value
   if (!s || s.c === rowHeader) return
+  if (batch.value && !resultRow(s.r)) return notify('数据加载中，请稍后再复制')
   void copy(value(s.r, s.c) ?? 'NULL')
 }
 function copyRow() {
   if (!pick.value) return
   const { r } = pick.value
+  if (batch.value && !resultRow(r)) return notify('数据加载中，请稍后再复制')
   const cells = cols.value.map((_, c) => value(r, c))
   const text = cells.map((v) => (v === undefined ? 'DEFAULT' : (v ?? 'NULL'))).join('\t')
   const row = editable.value
@@ -376,10 +396,18 @@ function onKey(e: KeyboardEvent) {
     pasteRow()
   } else if (e.key.startsWith('Arrow')) {
     e.preventDefault()
-    const i = visible.value.indexOf(r) + (e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0)
+    const i =
+      (batch.value ? r : visible.value.indexOf(r)) +
+      (e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0)
     const j = c + (e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0)
-    if (i >= 0 && i < visible.value.length && j >= rowHeader && j < cols.value.length) {
-      selected.value = { r: visible.value[i], c: j }
+    if (
+      i >= 0 &&
+      i < (batch.value?.loaded ?? visible.value.length) &&
+      j >= rowHeader &&
+      j < cols.value.length
+    ) {
+      if (batch.value) reveal(i)
+      selected.value = { r: batch.value ? i : visible.value[i], c: j }
       nextTick(() =>
         scroller.value?.querySelector('td.sel')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
       )
@@ -575,14 +603,23 @@ watch(
       <template v-else>{{ t.busy ? '加载中…' : '未加载数据' }}</template>
     </div>
     <template v-else>
-      <div v-if="!cols.length" class="center sub">
+      <div v-if="batch && !cols.length" class="center sub">暂无数据</div>
+      <div v-else-if="!cols.length" class="center sub">
         <Check class="green" />
         执行成功 · {{ grid.affected }} 行受影响
       </div>
-      <div v-else ref="scroller" class="grid-scroll" tabindex="0" @keydown="onKey" @paste="pasteRow">
-        <table class="data" :class="{ results: !table }">
+      <div
+        v-else
+        ref="scroller"
+        class="grid-scroll"
+        tabindex="0"
+        @scroll="scrollResults"
+        @keydown="onKey"
+        @paste="pasteRow"
+      >
+        <table class="data" :class="{ results: !table, virtual: batch }">
           <colgroup>
-            <col style="width: 48px" />
+            <col :style="{ width: batch ? '72px' : '48px' }" />
             <col v-for="(col, c) in cols" :key="c" :style="{ width: width(c, col) + 'px' }" />
           </colgroup>
           <thead>
@@ -617,10 +654,13 @@ watch(
             </tr>
           </thead>
           <tbody>
+            <tr v-if="batch && spaceAbove" aria-hidden="true" class="row-spacer">
+              <td :colspan="cols.length + 1" :style="{ height: spaceAbove + 'px' }" />
+            </tr>
             <tr
               v-for="r in visible"
               :key="r"
-              :class="[drafts.get(r)?.kind, { focus: pick?.r === r }]"
+              :class="[drafts.get(r)?.kind, { focus: pick?.r === r, stripe: batch && r % 2 === 1 }]"
               :aria-selected="pick?.r === r && pick.c === rowHeader"
             >
               <td
@@ -631,7 +671,9 @@ watch(
               >
                 {{ rowNum(r) }}
               </td>
+              <td v-if="batch && !resultRow(r)" :colspan="cols.length" class="muted">…</td>
               <td
+                v-else
                 v-for="(col, c) in cols"
                 :key="c"
                 @contextmenu.prevent="showMenu($event, r, c)"
@@ -667,25 +709,31 @@ watch(
                 </template>
               </td>
             </tr>
+            <tr v-if="batch && spaceBelow" aria-hidden="true" class="row-spacer">
+              <td :colspan="cols.length + 1" :style="{ height: spaceBelow + 'px' }" />
+            </tr>
           </tbody>
         </table>
         <div v-if="!visible.length" class="tree-empty">暂无数据</div>
       </div>
-      <div class="grid-foot line">
-        <span>
-          {{
-            table
-              ? grid.rows.length
-                ? (page - 1) * size + 1 + '–' + ((page - 1) * size + grid.rows.length)
-                : '0'
-              : grid.truncated
-                ? '前 ' + grid.rows.length
-                : grid.rows.length
-          }}
-          行
-        </span>
-        <span>{{ table ? ms : queryMs }} ms</span>
-        <span class="grow" />
+      <div class="grid-foot line" :class="{ 'result-foot': batch }">
+        <ResultControls v-if="batch" :batch="batch" :ms="queryMs" />
+        <template v-else>
+          <span>
+            {{
+              table
+                ? grid.rows.length
+                  ? (page - 1) * size + 1 + '–' + ((page - 1) * size + grid.rows.length)
+                  : '0'
+                : grid.truncated
+                  ? '前 ' + grid.rows.length
+                  : grid.rows.length
+            }}
+            行
+          </span>
+          <span>{{ table ? ms : queryMs }} ms</span>
+          <span class="grow" />
+        </template>
         <template v-if="pick && pick.c !== rowHeader">
           <button class="icon" title="复制单元格" @click="copyCell"><Copy /></button>
           <template v-if="canEdit(pick.r, pick.c)">
@@ -697,7 +745,7 @@ watch(
           </template>
         </template>
         <span v-else-if="table" class="name" :title="readonly || grid.sql">{{ readonly || grid.sql }}</span>
-        <span class="grow" />
+        <span v-if="!batch" class="grow" />
         <template v-if="table">
           <select aria-label="每页行数" :value="size" :disabled="t.busy" @change="changeSize">
             <option v-for="n in pages" :value="n" :key="n">{{ n }} / 页</option>
@@ -728,7 +776,7 @@ watch(
             <ChevronRight />
           </button>
         </template>
-        <template v-else>只读</template>
+        <template v-else-if="!batch">只读</template>
       </div>
     </template>
     <Teleport to="body">

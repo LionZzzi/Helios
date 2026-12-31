@@ -15,6 +15,7 @@ tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 rfd = "0.17"
 futures-util = "0.3"
+tempfile = { version = "3", default-features = false }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 ring = "0.17"

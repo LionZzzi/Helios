@@ -183,6 +183,65 @@
 .editor .cm-tooltip {
   box-shadow: var(--shadow);
 }
+.editor .cm-tooltip-autocomplete {
+  border-radius: 7px;
+  overflow: hidden;
+}
+.editor .cm-tooltip.cm-tooltip-autocomplete > ul {
+  min-width: 292px;
+  max-width: min(680px, 80vw);
+  max-height: 216px;
+  padding: 4px;
+  font: 13px var(--mono);
+}
+.editor .cm-tooltip.cm-tooltip-autocomplete > ul > li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 4px;
+}
+.editor .sql-icon {
+  color: var(--sql-keyword);
+  display: flex;
+  flex-shrink: 0;
+}
+.editor .sql-class {
+  color: var(--green);
+}
+.editor .sql-property,
+.editor .sql-variable {
+  color: var(--sql-type);
+}
+.editor .sql-function,
+.editor .sql-interface {
+  color: var(--violet);
+}
+.editor .cm-completionLabel,
+.editor .cm-completionDetail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editor .cm-completionMatchedText {
+  font-weight: 700;
+  color: var(--blue);
+  text-decoration: none;
+}
+.editor .cm-completionDetail {
+  margin-left: auto;
+  padding-left: 10px;
+  font:
+    12px -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    sans-serif;
+  color: var(--sub);
+  max-width: 285px;
+}
+.editor .cm-tooltip-autocomplete li:hover {
+  background: var(--hover);
+}
 .editor .cm-tooltip-autocomplete ul li[aria-selected] {
   background: var(--select);
   color: var(--fg);
@@ -444,7 +503,8 @@ table {
 .data .cell-detail:hover {
   color: var(--blue);
 }
-.data tbody tr:nth-child(even) {
+.data:where(:not(.virtual)) tbody tr:nth-child(even),
+.data tbody tr.stripe {
   background: var(--stripe);
 }
 .data tbody tr.focus,
@@ -728,4 +788,51 @@ table {
 }
 .query .result-tabs button:focus-visible {
   outline-offset: -1px;
+}
+
+.data .row-spacer td {
+  border: 0;
+  padding: 0;
+}
+.grid-foot.result-foot {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.result-foot > :not(.grow) {
+  flex: none;
+}
+.result-foot .auto-fetch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.result-foot .auto-fetch input {
+  appearance: auto;
+  cursor: pointer;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--blue);
+}
+.result-foot progress {
+  width: 86px;
+  accent-color: var(--blue);
+}
+.result-foot .stop {
+  color: var(--red);
+}
+.result-foot .result-count {
+  color: var(--fg);
+  font-weight: 500;
+}
+@container (max-width: 715px) {
+  .result-foot .result-time,
+  .result-foot button:not(.icon) svg {
+    display: none;
+  }
+  .result-foot {
+    gap: 5px;
+  }
 }

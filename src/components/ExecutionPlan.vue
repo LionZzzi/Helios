@@ -11,18 +11,22 @@ import {
   Minimize2,
   PanelRightOpen,
   Search,
+  Timer,
   Waypoints,
   X,
 } from '@lucide/vue'
 import type { Grid } from '../types'
-import { estimate, parseExecutionPlan, type PlanNode } from '../executionPlan'
+import { actual, cumulativeTime, estimate, parseExecutionPlan, type PlanNode } from '../executionPlan'
 import PlanIcon from './PlanIcon.vue'
 import PlanFlow from './PlanFlow.vue'
 import PlanInspector from './PlanInspector.vue'
 
-const props = defineProps<{ grid: Grid }>()
+const props = defineProps<{ grid: Grid; analyzed: boolean; requestMs: number }>()
 const expanded = defineModel<boolean>('expanded')
 const nodes = computed(() => parseExecutionPlan(props.grid))
+const root = computed(() => nodes.value[0])
+const shared = computed(() => root.value?.buffers?.find((b) => b.pool === '共享'))
+const timed = computed(() => nodes.value.some((n) => n.actualTotalTime != null))
 const tree = ref<HTMLElement>()
 const flow = ref(false)
 const closed = ref(new Set<number>())
@@ -32,12 +36,23 @@ const panel = ref<boolean>()
 const search = ref('')
 const hasExamined = computed(() => nodes.value.some((n) => n.examined != null))
 const depth = computed(() => nodes.value.reduce((max, n) => Math.max(max, n.depth), 0))
-const maxCost = computed(() => nodes.value.reduce((max, n) => Math.max(max, n.cost ?? 0), 0))
+const barValue = (n: PlanNode) => (timed.value ? cumulativeTime(n) : n.cost)
+const maxBar = computed(() => nodes.value.reduce((max, n) => Math.max(max, barValue(n) ?? 0), 0))
+const accessTitle = computed(() =>
+  timed.value
+    ? '累计耗时 (ms)'
+    : props.analyzed
+      ? '实际行数 / 次'
+      : hasExamined.value
+        ? '预估每次扫描行数'
+        : '预估输出行数',
+)
 const accesses = computed(() => {
-  const metric = hasExamined.value ? 'examined' : 'rows'
+  const metric = hasExamined.value ? 'examined' : props.analyzed ? 'actualRows' : 'rows'
   return nodes.value
     .filter((n) => n.target && (n.kind === 'scan' || n.kind === 'index'))
-    .sort((a, b) => (b[metric] ?? -1) - (a[metric] ?? -1))
+    .map((n) => ({ n, value: timed.value ? cumulativeTime(n) : n[metric] }))
+    .sort((a, b) => (b.value ?? -1) - (a.value ?? -1))
 })
 const groups = computed(() =>
   [
@@ -202,13 +217,47 @@ watch(nodes, () => {
           <Maximize2 v-else />
         </button>
       </div>
+      <div v-if="analyzed" class="bar measured" role="region" aria-label="实测摘要">
+        <Timer class="green" />
+        <span v-if="root.summary?.executionTime != null">
+          实际执行耗时
+          <strong>{{ actual(root.summary.executionTime) }} ms</strong>
+        </span>
+        <span
+          v-else-if="!root.summary && root.actualTotalTime != null"
+          title="MySQL 返回根节点的计时，不含客户端往返"
+        >
+          根节点耗时
+          <strong>{{ actual(root.actualTotalTime) }} ms</strong>
+        </span>
+        <span v-if="root.summary?.planningTime != null">
+          规划
+          <b>{{ actual(root.summary.planningTime) }} ms</b>
+        </span>
+        <span v-if="!timed">无节点计时</span>
+        <button v-if="root.buffers" title="查看根节点的缓冲区统计" @click="reveal(root)">
+          BUFFERS
+          <span v-if="shared" class="buffer-counts">
+            共享命中
+            <b>{{ actual(shared.hit) }}</b>
+            读取
+            <b>{{ actual(shared.read) }}</b>
+            块
+          </span>
+          <ChevronRight class="chev" />
+        </button>
+        <span class="grow" />
+        <span class="client-time" title="从发出请求到接收计划，含连接、网络与结果传输">
+          客户端往返 {{ requestMs }} ms
+        </span>
+      </div>
       <div class="body">
-        <PlanFlow v-if="flow" :nodes :current @select="select" />
+        <PlanFlow v-if="flow" :nodes :current :analyzed @select="select" />
         <div
           v-else
           ref="tree"
           class="plan-tree"
-          :class="{ examined: hasExamined }"
+          :class="{ examined: hasExamined, analyzed }"
           role="region"
           aria-label="执行计划树"
         >
@@ -216,8 +265,15 @@ watch(nodes, () => {
             <div class="head metrics">
               <span>操作与对象</span>
               <span v-if="hasExamined" title="预估每次扫描检查的行数">每次扫描</span>
-              <span title="预估输出行数，MySQL 查询块中为连接后的行数">预估输出</span>
-              <span title="数据库估算值，可能包含下级节点或此前的连接成本，不能相加或视为实际耗时">
+              <span class="predicted" title="预估输出行数，MySQL 查询块中为连接后的行数">预估输出</span>
+              <template v-if="analyzed">
+                <span title="每次循环平均输出的行数">实际行/次</span>
+                <span class="loops">循环</span>
+              </template>
+              <span v-if="timed" title="平均耗时乘以循环次数，包含输入节点。各节点耗时不能相加">
+                累计耗时 ms
+              </span>
+              <span v-else title="数据库估算值，可能包含下级节点或此前的连接成本，不能相加或视为实际耗时">
                 预估成本
               </span>
             </div>
@@ -254,10 +310,17 @@ watch(nodes, () => {
                   <small v-if="n.operator !== n.title" class="name">{{ n.operator }}</small>
                 </span>
                 <span v-if="hasExamined">{{ estimate(n.examined) }}</span>
-                <span>{{ estimate(n.rows) }}</span>
-                <span class="cost" :title="n.costLabel">
-                  <i v-if="n.cost && maxCost" :style="{ width: (n.cost / maxCost) * 100 + '%' }" />
-                  {{ estimate(n.cost) }}
+                <span class="predicted">{{ estimate(n.rows) }}</span>
+                <template v-if="analyzed">
+                  <span>{{ n.actualLoops === 0 ? '未执行' : actual(n.actualRows) }}</span>
+                  <span class="loops">{{ actual(n.actualLoops) }}</span>
+                </template>
+                <span
+                  class="cost"
+                  :title="timed ? '每次耗时 ' + actual(n.actualTotalTime) + ' ms' : n.costLabel"
+                >
+                  <i v-if="maxBar && barValue(n)" :style="{ width: (barValue(n)! / maxBar) * 100 + '%' }" />
+                  {{ timed ? actual(cumulativeTime(n)) : estimate(n.cost) }}
                 </span>
               </button>
             </div>
@@ -269,7 +332,7 @@ watch(nodes, () => {
           :nodes
           :current
           :accesses
-          :has-examined="hasExamined"
+          :access-title="accessTitle"
           @reveal="reveal"
           @overview="overview(true)"
           @close="overview(false)"
@@ -354,6 +417,28 @@ watch(nodes, () => {
 .plan-tools input {
   font-size: 11px;
 }
+.measured {
+  height: 31px;
+  gap: 14px;
+  overflow: auto;
+  scrollbar-width: none;
+  color: var(--sub);
+  font-size: 11.5px;
+}
+.measured > svg {
+  width: 14px;
+  margin-right: -8px;
+}
+.measured b {
+  color: var(--fg);
+}
+.measured strong {
+  color: color-mix(in srgb, var(--green) 78%, var(--fg));
+  font-size: 12.5px;
+}
+.measured button {
+  gap: 5px;
+}
 .body {
   position: relative;
   overflow: clip;
@@ -366,15 +451,22 @@ watch(nodes, () => {
 }
 .table {
   --indent: 16px;
-  --columns: 0px;
-  min-width: calc(403px + var(--columns) + var(--levels) * var(--indent));
+  --columns: 84px 100px;
+  --extra: 0px;
+  min-width: calc(403px + var(--extra) + var(--levels) * var(--indent));
 }
 .examined .table {
-  --columns: 76px;
+  --columns: 76px 84px 100px;
+  --extra: 76px;
+}
+.analyzed .table {
+  --indent: 13px;
+  --columns: 76px 82px 64px 99px;
+  --extra: 137px;
 }
 .metrics {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--columns) 84px 100px;
+  grid-template-columns: minmax(0, 1fr) var(--columns);
   align-items: center;
   text-align: right;
   gap: 0;
@@ -382,9 +474,6 @@ watch(nodes, () => {
 }
 .metrics > span:first-child {
   text-align: left;
-}
-.plan-tree:not(.examined) .metrics > span:nth-child(2) {
-  grid-column: 3;
 }
 .head {
   height: 28px;
@@ -492,11 +581,44 @@ watch(nodes, () => {
   }
 }
 @container (max-width:690px) {
+  .measured {
+    gap: 8px;
+  }
+  .measured > svg {
+    margin-right: -2px;
+  }
+  .client-time {
+    display: none;
+  }
   .groups {
     display: none;
   }
   .table {
     --indent: 12px;
+  }
+  .analyzed .table {
+    --indent: 11px;
+    --columns: 65px 74px 56px 87px;
+    min-width: calc(412px + var(--levels) * var(--indent));
+  }
+  .analyzed .metrics,
+  .analyzed .cost {
+    font-size: 11px;
+  }
+  .analyzed .cost {
+    margin-left: 2px;
+  }
+}
+@container (max-width:540px) {
+  .buffer-counts,
+  .analyzed .predicted,
+  .analyzed .loops {
+    display: none;
+  }
+  .analyzed .table {
+    --columns: 72px 86px;
+    --indent: 10px;
+    min-width: calc(250px + var(--levels) * var(--indent));
   }
 }
 @container (max-width:480px) {

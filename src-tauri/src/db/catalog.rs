@@ -21,7 +21,8 @@ impl Database {
              ON t.table_schema=c.table_schema AND t.table_name=c.table_name
              WHERE c.table_schema={s} ORDER BY c.table_name,c.ordinal_position LIMIT 50001"),
             Self::Pg(_)=>format!("SELECT t.relname,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),
-              pg_catalog.col_description(t.oid,a.attnum),CASE WHEN a.attnum=1 THEN pg_catalog.obj_description(t.oid,'pg_class') END
+              pg_catalog.col_description(t.oid,a.attnum),CASE WHEN a.attnum=1 THEN pg_catalog.obj_description(t.oid,'pg_class') END,
+              n.nspname
               FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class t ON t.oid=a.attrelid
               JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
               WHERE a.attnum>0 AND NOT a.attisdropped AND t.relkind IN ('r','p','v','m','f')
@@ -30,6 +31,44 @@ impl Database {
               ORDER BY t.relname,a.attnum LIMIT 50001")
         };
         let rows = self.read(sql, 50_000).await?;
+        Ok(json!(rows.rows))
+    }
+
+    // Keep pairs in constraint order. Parsing the tree's human-readable
+    // definitions would break on quoted names and composite keys.
+    pub(super) async fn join_keys(&self, schema: &str) -> Output<Value> {
+        let s = self.kind().literal(schema);
+        let sql = match self {
+            Self::My(_) => format!(
+                "SELECT table_schema,table_name,constraint_name,column_name,
+                        referenced_table_schema,referenced_table_name,referenced_column_name
+                 FROM information_schema.key_column_usage
+                 WHERE table_schema={s} AND referenced_table_name IS NOT NULL
+                 ORDER BY table_name,constraint_name,ordinal_position LIMIT 10001"
+            ),
+            Self::Pg(_) => format!(
+                "SELECT n.nspname,t.relname,f.conname,a.attname,m.nspname,u.relname,b.attname
+                 FROM pg_catalog.pg_constraint f
+                 JOIN pg_catalog.pg_class t ON t.oid=f.conrelid
+                 JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+                 JOIN pg_catalog.pg_class u ON u.oid=f.confrelid
+                 JOIN pg_catalog.pg_namespace m ON m.oid=u.relnamespace
+                 CROSS JOIN LATERAL pg_catalog.generate_subscripts(f.conkey,1) AS pos(i)
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=f.conkey[pos.i]
+                 JOIN pg_catalog.pg_attribute b ON b.attrelid=u.oid AND b.attnum=f.confkey[pos.i]
+                 WHERE f.contype='f' AND n.nspname=COALESCE(NULLIF({s},''),current_schema())
+                 AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+                 AND pg_catalog.has_schema_privilege(m.oid,'USAGE')
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_subscripts(f.conkey,1) AS k(j)
+                    WHERE NOT pg_catalog.has_column_privilege(t.oid,f.conkey[k.j],'SELECT')
+                       OR NOT pg_catalog.has_column_privilege(u.oid,f.confkey[k.j],'SELECT'))
+                 ORDER BY t.relname,f.conname,pos.i LIMIT 10001"
+            ),
+        };
+        let rows = self.read(sql, 10_000).await?;
+        if rows.truncated {
+            return Err("外键目录过大，已跳过关联条件补全".into());
+        }
         Ok(json!(rows.rows))
     }
 

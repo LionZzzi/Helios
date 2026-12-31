@@ -66,7 +66,54 @@ pub async fn export_table(
     table: crate::db::Table,
     format: String,
 ) -> Output<Option<u64>> {
+    export(sessions, id, database, Source::Table(table), format).await
+}
+
+#[tauri::command]
+pub async fn export_result(
+    sessions: tauri::State<'_, crate::Sessions>,
+    id: String,
+    database: String,
+    result_id: String,
+    rows: usize,
+    name: String,
+    format: String,
+) -> Output<Option<u64>> {
+    export(
+        sessions,
+        id,
+        database,
+        Source::Result {
+            result_id,
+            rows,
+            name,
+        },
+        format,
+    )
+    .await
+}
+
+enum Source {
+    Table(crate::db::Table),
+    Result {
+        result_id: String,
+        rows: usize,
+        name: String,
+    },
+}
+
+async fn export(
+    sessions: tauri::State<'_, crate::Sessions>,
+    id: String,
+    database: String,
+    source: Source,
+    format: String,
+) -> Output<Option<u64>> {
     use std::sync::atomic::{AtomicU64, Ordering};
+    let name = match &source {
+        Source::Table(table) => &table.name,
+        Source::Result { name, .. } => name,
+    };
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     if !matches!(format.as_str(), "csv" | "tsv" | "json") {
         return Err("不支持该导出格式".into());
@@ -74,11 +121,7 @@ pub async fn export_table(
     let session = crate::current(&sessions, &id).await?;
     let Some(file) = AsyncFileDialog::new()
         .add_filter(format.to_uppercase(), &[format.as_str()])
-        .set_file_name(format!(
-            "{}.{}",
-            table.name.replace(['/', '\\'], "_"),
-            format
-        ))
+        .set_file_name(format!("{}.{}", name.replace(['/', '\\'], "_"), format))
         .save_file()
         .await
     else {
@@ -87,7 +130,6 @@ pub async fn export_table(
     if !std::sync::Arc::ptr_eq(&session, &crate::current(&sessions, &id).await?) {
         return Err("连接已变更".into());
     }
-    let db = session.database(&database).await?;
     let path = file.path();
     let tmp = path.with_file_name(format!(
         ".helios-export-{}-{}.tmp",
@@ -103,13 +145,27 @@ pub async fn export_table(
     }
     let mut output = std::io::BufWriter::new(options.open(&tmp).map_err(|e| e.to_string())?);
     let stage = StagingFile(tmp);
-    let count = tokio::time::timeout(
-        session.profile.duration(),
-        db.export_rows(&table, &format, &mut output),
-    )
-    .await
-    .map_err(|_| "导出超时，请调整查询超时后重试".to_owned())??;
-    drop(output);
+    let count = match source {
+        Source::Table(table) => {
+            let db = session.database(&database).await?;
+            let n = tokio::time::timeout(
+                session.profile.duration(),
+                db.export_rows(&table, &format, &mut output),
+            )
+            .await
+            .map_err(|_| "导出超时，请调整查询超时后重试".to_owned())??;
+            drop(output);
+            n
+        }
+        Source::Result {
+            result_id, rows, ..
+        } => {
+            session
+                .editor
+                .export_result(&database, &result_id, rows, format, output)
+                .await?
+        }
+    };
     std::fs::rename(&stage.0, path).map_err(|e| e.to_string())?;
     Ok(Some(count))
 }

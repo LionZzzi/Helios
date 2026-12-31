@@ -17,6 +17,7 @@ import {
   SquarePen,
   Table2,
   TableProperties,
+  Users,
   X,
 } from '@lucide/vue'
 import { isProduction } from '../connections'
@@ -149,6 +150,7 @@ onBeforeUnmount(() => {
         <LoaderCircle v-if="t.busy" class="spin" />
         <CodeXml v-else-if="t.type === 'query'" class="blue" />
         <TableProperties v-else-if="t.type === 'structure'" class="violet" />
+        <Users v-else-if="t.type === 'access'" class="blue" />
         <Table2 v-else class="green" />
         <span class="env-tag" v-if="isProduction(profileFor(t.id), t.db)">生产</span>
         <LockKeyhole v-if="profileFor(t.id)?.readOnly" class="amber" />
@@ -202,7 +204,17 @@ onBeforeUnmount(() => {
         <FilePlus2 />
         新建查询
       </button>
-      <template v-if="target.table">
+      <template v-if="target.type === 'access'">
+        <button
+          role="menuitem"
+          :disabled="target.dirty || !w.online.has(target.id)"
+          @click="target.refresh++"
+        >
+          <RefreshCw />
+          刷新用户与权限
+        </button>
+      </template>
+      <template v-else-if="target.table">
         <button
           role="menuitem"
           :disabled="target.busy || target.dirty || !w.online.has(target.id)"

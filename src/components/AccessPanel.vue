@@ -1,265 +1,757 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { RefreshCw, UserRound, LoaderCircle, Copy } from '@lucide/vue'
-import Modal from './Modal.vue'
-import type { Profile } from '../types'
-import { defaultDatabase, w, copy, newQuery } from '../work'
-import { quoted } from '../connections'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import {
+  ChevronDown,
+  Database,
+  Eye,
+  Folder,
+  Info,
+  LoaderCircle,
+  LockKeyhole,
+  Plus,
+  RefreshCw,
+  Search,
+  Table2,
+  UserRound,
+  Users,
+  X,
+} from '@lucide/vue'
+import type { Account, Tab } from '../types'
+import { activate, closeTabs, newQuery, profileFor, recover, w } from '../work'
+import { isProduction } from '../connections'
+import { locked } from '../grants'
+import {
+  permissionIndex,
+  permissionPlan,
+  relationType,
+  supported,
+  toggleRight,
+  type AccessRow,
+  type Action,
+  type Edits,
+  type Relation,
+} from '../permissions'
 import { message, run } from '../api'
-const props = defineProps<{ profile: Profile }>()
-const emit = defineEmits<{ close: [] }>()
-const p = props.profile
-const pg = p.kind === 'postgres'
-const q = (s: string) => quoted(p.kind, s)
-const principal = (name: string, host: string) => (pg ? q(name) : q(name) + '@' + q(host))
-type Account = [string, string, string]
-const db = ref(w.chosen === p.id && w.db ? w.db : defaultDatabase(p))
-const schema = ref((w.chosen === p.id && w.schema) || p.schema || 'public'),
-  table = ref(''),
-  privilege = ref('SELECT')
-const users = ref<Account[]>([]),
-  selected = ref<Account>()
-const filter = ref(''),
-  partial = ref(false),
-  error = ref(''),
-  loading = ref(false)
-const grants = ref(''),
-  issue = ref(''),
-  reading = ref(false)
-const visible = computed(() =>
-  users.value.filter(([name, host]) =>
-    (name + '@' + host).toLowerCase().includes(filter.value.toLowerCase()),
-  ),
+import Engine from './Engine.vue'
+import GrantList from './GrantList.vue'
+import AccessEditor from './AccessEditor.vue'
+import PermissionMatrix from './PermissionMatrix.vue'
+import PermissionPreview from './PermissionPreview.vue'
+
+const props = defineProps<{ tab: Tab }>()
+const t = props.tab
+const profile = computed(() => profileFor(t.id))
+const online = computed(() => w.online.has(t.id))
+const pg = computed(() => profile.value?.kind === 'postgres')
+const noun = computed(() => (pg.value ? '角色' : '用户'))
+const scope = computed(() => (pg.value ? t.schema || 'public' : t.db))
+const users = shallowRef<Account[]>([])
+const selected = shallowRef<Account>()
+const schemas = shallowRef<string[]>([])
+const index = shallowRef(permissionIndex([], pg.value))
+const objectName = ref('')
+const object = computed(() => index.value.objects.find((item) => item.name === objectName.value))
+const partial = ref(false)
+const loading = ref(false)
+const error = ref('')
+const reading = ref(false)
+const issue = ref('')
+const byObject = ref(false)
+const page = ref<'matrix' | 'grants' | 'manual' | 'create' | 'login'>('matrix')
+const filter = ref('')
+const limit = ref(100)
+const list = ref<HTMLElement>()
+const edits = ref<Edits>(new Map())
+const generated = ref('')
+const plan = computed(() =>
+  permissionPlan(edits.value.values(), pg.value ? 'postgres' : 'mysql', scope.value),
 )
-const mode = ref<'grants' | 'create' | 'access'>('grants')
-const name = ref(''),
-  host = ref('localhost'),
-  enable = ref(false)
-const current = computed(() => (selected.value ? principal(selected.value[0], selected.value[1]) : ''))
-function selectAccount(account: Account) {
-  selected.value = account
-  mode.value = 'grants'
+const editable = computed(() => online.value && !!profile.value && !profile.value.readOnly)
+const busy = computed(() => loading.value || reading.value)
+const entryType = computed(() => (byObject.value ? '对象' : noun.value))
+function label([name, host]: Account) {
+  return (name || '匿名') + (pg.value ? '' : '@' + host)
 }
-async function refresh() {
-  loading.value = true
-  error.value = ''
-  try {
-    const result = await run<{ accounts: Account[]; partial?: boolean }>(p.id, '', { action: 'accounts' })
-    users.value = result.accounts
-    partial.value = !!result.partial
-    selected.value =
-      users.value.find((u) => u[0] === selected.value?.[0] && u[1] === selected.value?.[1]) ||
-      users.value[0]
-  } catch (e) {
-    error.value = message(e)
-  } finally {
-    loading.value = false
-  }
-}
-onMounted(refresh)
-watch([selected, db], async ([u, d], _, cleanup) => {
-  grants.value = issue.value = ''
-  if (!u) return
-  let stale = false
-  cleanup(() => (stale = true))
-  reading.value = true
-  try {
-    const rows = await run<string[][]>(p.id, d, { action: 'grants', name: u[0], host: u[1] })
-    if (!stale) grants.value = rows.map((r) => r[0]).join('\n')
-  } catch (e) {
-    if (!stale) issue.value = message(e)
-  } finally {
-    if (!stale) reading.value = false
-  }
+type Entry = { label: string; user?: Account; relation?: Relation; count: number; current: boolean }
+const entries = computed<Entry[]>(() =>
+  byObject.value
+    ? index.value.objects.map((r) => ({
+        label: r.name,
+        relation: r,
+        count: index.value.objectCount(r.name),
+        current: object.value === r,
+      }))
+    : users.value.map((user) => ({
+        user,
+        label: label(user),
+        count: index.value.accountCount(user),
+        current: selected.value === user,
+      })),
+)
+const visible = computed(() => {
+  const term = filter.value.trim().toLowerCase()
+  return term ? entries.value.filter((e) => e.label.toLowerCase().includes(term)) : entries.value
 })
-function draft(revoke = false) {
-  if (p.readOnly || !w.online.has(p.id)) return
-  let sql = ''
-  if (mode.value === 'create') {
-    if (!name.value.trim() || (!pg && !host.value.trim())) return
-    const account = principal(name.value, host.value)
-    sql = pg ? 'CREATE ROLE ' + account + ' NOLOGIN;' : 'CREATE USER ' + account + ' ACCOUNT LOCK;'
-  } else if (mode.value === 'access') {
-    if (!current.value) return
-    sql = pg
-      ? 'ALTER ROLE ' + current.value + (enable.value ? ' LOGIN;' : ' NOLOGIN;')
-      : 'ALTER USER ' + current.value + (enable.value ? ' ACCOUNT UNLOCK;' : ' ACCOUNT LOCK;')
-  } else {
-    if (!current.value || !db.value || !table.value.trim() || (pg && !schema.value.trim())) return
-    const path = (pg ? 'TABLE ' : '') + q(pg ? schema.value : db.value) + '.' + q(table.value)
-    sql =
-      (revoke ? 'REVOKE ' : 'GRANT ') +
-      privilege.value +
-      ' ON ' +
-      path +
-      (revoke ? ' FROM ' : ' TO ') +
-      current.value +
-      ';'
-  }
-  newQuery(sql, p.id, db.value, pg && mode.value === 'grants' ? schema.value : '', '权限变更')
-  emit('close')
+const shown = computed(() => {
+  const items = visible.value.slice(0, limit.value)
+  const current = visible.value.find((e) => e.current)
+  if (current && !items.includes(current)) items.unshift(current)
+  return items
+})
+const selection = computed({
+  get: () => (page.value === 'create' ? -1 : shown.value.findIndex((e) => e.current)),
+  set: (i: number) => pick(shown.value[i]),
+})
+function pick(e: Entry) {
+  if (e.user) selected.value = e.user
+  if (e.relation) objectName.value = e.relation.name
+  if (page.value !== 'grants') page.value = 'matrix'
 }
+function createAccount() {
+  byObject.value = false
+  filter.value = ''
+  page.value = 'create'
+}
+async function changeView(objects: boolean) {
+  byObject.value = objects
+  page.value = 'matrix'
+  filter.value = ''
+  limit.value = 100
+  await nextTick()
+  list.value?.querySelector('[aria-pressed=true]')?.scrollIntoView({ block: 'nearest' })
+}
+function jump(user: Account, relation: Relation) {
+  selected.value = user
+  objectName.value = relation.name
+  void changeView(!byObject.value)
+}
+function switchScope(e: Event, schema = false) {
+  if (t.dirty) return
+  reset()
+  const next = (e.target as HTMLSelectElement).value
+  if (schema) t.schema = next
+  else {
+    t.db = next
+    if (pg.value) t.schema = (t.db === profile.value?.database && profile.value.schema) || 'public'
+  }
+  activate(t)
+}
+function toggle(user: Account, relation: Relation, op: Action) {
+  if (!editable.value || busy.value || issue.value || !supported(relation.type, op)) return
+  objectName.value = relation.name
+  selected.value = user
+  toggleRight(edits.value, user, relation.name, op, !!index.value.rights(user, relation.name)?.has(op))
+}
+function reset() {
+  edits.value.clear()
+  generated.value = ''
+  t.confirmClose = false
+}
+function draft() {
+  if (!editable.value || busy.value || issue.value || error.value || !plan.value.sql) return
+  generated.value = plan.value.sql
+  newQuery(generated.value, t.id, t.db, pg.value ? scope.value : '', '权限变更')
+}
+function discard() {
+  reset()
+  t.dirty = false
+  void closeTabs([t])
+}
+watch(
+  [plan, generated],
+  () => {
+    t.dirty = !!plan.value.sql && plan.value.sql !== generated.value
+    t.confirmClose = false
+  },
+  { flush: 'sync' },
+)
+watch(filter, () => (limit.value = 100))
+watch(profile, (p) => {
+  if (!p || p.hideUsers) void closeTabs([t])
+})
+watch(
+  [online, () => t.refresh],
+  async ([connected], _, cleanup) => {
+    if (!connected) {
+      users.value = []
+      return
+    }
+    let stale = false
+    cleanup(() => (stale = true))
+    loading.value = true
+    error.value = ''
+    try {
+      const result = await run<{ accounts: Account[]; partial?: boolean }>(t.id, '', { action: 'accounts' })
+      if (stale) return
+      users.value = result.accounts
+      partial.value = !!result.partial
+      selected.value =
+        users.value.find(([name, host]) => name === selected.value?.[0] && host === selected.value?.[1]) ||
+        users.value[0]
+    } catch (e) {
+      if (!stale) error.value = message(e)
+    } finally {
+      if (!stale) loading.value = false
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  [online, () => t.db, () => t.refresh],
+  async ([connected, db], _, cleanup) => {
+    schemas.value = []
+    if (!connected || !db || !pg.value) return
+    let stale = false
+    cleanup(() => (stale = true))
+    try {
+      const rows = await run<string[][]>(t.id, db, { action: 'schemas' })
+      if (stale) return
+      schemas.value = rows.map(([name]) => name)
+      if (!t.dirty && schemas.value.length && !schemas.value.includes(scope.value)) {
+        reset()
+        t.schema = schemas.value[0]
+        if (w.current === t.key) activate(t)
+      }
+    } catch {
+      // A user can still inspect the current schema without a list of other schemas.
+    }
+  },
+  { immediate: true },
+)
+watch(
+  [online, () => t.db, scope, () => t.refresh],
+  async ([connected, db, schema], prior, cleanup) => {
+    if (!t.dirty) reset()
+    if (db !== prior[1] || schema !== prior[2]) objectName.value = ''
+    index.value = permissionIndex([], pg.value)
+    issue.value = ''
+    reading.value = false
+    if (!connected || !db || !schema) return
+    let stale = false
+    cleanup(() => (stale = true))
+    reading.value = true
+    try {
+      const rows = await run<AccessRow[]>(t.id, db, { action: 'accessMatrix', schema })
+      if (stale) return
+      index.value = permissionIndex(rows, pg.value)
+      if (!object.value) objectName.value = index.value.objects[0]?.name || ''
+    } catch (e) {
+      if (!stale) issue.value = message(e)
+    } finally {
+      if (!stale) reading.value = false
+    }
+  },
+  { immediate: true },
+)
 </script>
+
 <template>
-  <Modal title="用户与权限" :width="780" @close="emit('close')">
-    <div class="object-panel">
-      <div class="line">
-        <strong class="name">{{ p.name }}</strong>
-        <span class="grow" />
-        <span v-if="p.readOnly" class="sub">只读连接</span>
-        <select aria-label="查看授权的数据库" v-model="db" style="max-width: 220px">
-          <option v-for="v in w.databases[p.id]" :key="v">{{ v }}</option>
+  <section class="access" aria-label="用户与权限">
+    <div v-if="profile" class="bar access-bar">
+      <Engine :kind="profile.kind" />
+      <strong class="name" :title="profile.name">{{ profile.name }}</strong>
+      <span class="muted">/</span>
+      <div class="picker" :title="t.dirty ? '请先生成 SQL 或重置变更' : t.db">
+        <Database class="sub" />
+        <span class="name">{{ t.db || '选择数据库' }}</span>
+        <ChevronDown class="sub" />
+        <select
+          aria-label="查看授权的数据库"
+          :value="t.db"
+          :disabled="!online || t.dirty"
+          @change="switchScope($event)"
+        >
+          <option v-if="!w.databases[t.id]?.includes(t.db)" :value="t.db">
+            {{ t.db || '选择数据库' }}
+          </option>
+          <option v-for="db in w.databases[t.id]" :key="db">{{ db }}</option>
         </select>
-        <button class="icon" @click="refresh" title="刷新用户" :disabled="loading">
-          <RefreshCw :class="{ spin: loading }" />
-        </button>
       </div>
-      <p v-if="error" class="danger">{{ error }}</p>
-      <p v-if="partial" class="sub">无法读取完整账号列表，当前仅展示登录账号。</p>
+      <div v-if="pg" class="picker" :title="t.dirty ? '请先生成 SQL 或重置变更' : scope">
+        <Folder class="sub" />
+        <span class="name">{{ scope }}</span>
+        <ChevronDown class="sub" />
+        <select
+          aria-label="选择授权模式"
+          :value="scope"
+          :disabled="!online || t.dirty"
+          @change="switchScope($event, true)"
+        >
+          <option v-if="!schemas.includes(scope)">{{ scope }}</option>
+          <option v-for="s in schemas" :key="s">{{ s }}</option>
+        </select>
+      </div>
+      <span v-if="isProduction(profile, t.db)" class="env-tag">生产</span>
+      <span v-if="profile.readOnly" class="line sub">
+        <LockKeyhole />
+        只读连接
+      </span>
+      <span class="grow" />
+      <button
+        :title="t.dirty ? '请先生成 SQL 或重置变更' : '刷新用户与权限 (F5)'"
+        aria-label="刷新用户与权限"
+        :disabled="t.dirty || busy || !online"
+        @click="t.refresh++"
+      >
+        <RefreshCw :class="{ spin: busy }" />
+        <span>刷新</span>
+      </button>
+      <button
+        v-if="!profile.readOnly"
+        class="btn"
+        :disabled="!online || loading || !!error || page === 'create'"
+        @click="createAccount"
+      >
+        <Plus />
+        新建{{ noun }}
+      </button>
+    </div>
+    <div v-if="t.confirmClose" class="line closing" role="alert">
+      <span class="grow">放弃尚未生成 SQL 的权限变更？</span>
+      <button class="btn" @click="t.confirmClose = false">取消</button>
+      <button class="btn destructive" @click="discard">丢弃并关闭</button>
+    </div>
+    <div v-if="!online" class="center sub">
+      连接已断开
+      <button v-if="profile" class="link" :disabled="w.busy.has(t.id)" @click="recover(profile)">
+        重新连接
+      </button>
+    </div>
+    <div v-else-if="loading && !users.length" class="center sub" role="status">
+      <LoaderCircle class="spin" />
+      正在读取{{ noun }}…
+    </div>
+    <div v-else-if="error" class="center danger" role="alert">
+      {{ error }}
+      <button class="link" @click="t.refresh++">重试</button>
+    </div>
+    <template v-else-if="profile">
+      <div v-if="partial" class="line partial sub">
+        <Info />
+        无法读取完整账号列表，当前仅展示登录账号。
+      </div>
       <div class="account-grid">
         <div class="members">
-          <input v-model="filter" aria-label="搜索用户" placeholder="搜索用户或角色…" />
-          <div class="member-list">
-            <button
-              v-for="u of visible"
-              :key="JSON.stringify(u)"
-              :class="{ on: selected === u }"
-              @click="selectAccount(u)"
-            >
-              <UserRound />
-              <span class="name">{{ u[0] || '匿名' }}{{ pg ? '' : '@' + u[1] }}</span>
+          <nav class="segments" aria-label="权限视角">
+            <button :aria-pressed="!byObject" :class="{ on: !byObject }" @click="changeView(false)">
+              <Users />
+              按用户
             </button>
+            <button :aria-pressed="byObject" :class="{ on: byObject }" @click="changeView(true)">
+              <Table2 />
+              按对象
+            </button>
+          </nav>
+          <div class="search">
+            <Search />
+            <input
+              v-model="filter"
+              :aria-label="byObject ? '搜索对象' : '搜索用户'"
+              :placeholder="byObject ? '搜索表或视图' : pg ? '搜索角色' : '搜索用户或主机'"
+              @keydown.esc.prevent="filter = ''"
+            />
+            <button v-if="filter" class="icon" title="清空搜索" @click="filter = ''"><X /></button>
           </div>
-        </div>
-        <div class="access-details">
-          <template v-if="selected">
-            <strong>{{ current }}</strong>
-            <div class="sub">{{ selected[2] }}</div>
-            <div class="line">
-              <b>直接授权</b>
-              <LoaderCircle v-if="reading" class="spin" />
-              <span class="grow" />
-              <button class="icon" title="复制授权" @click="copy(grants)" :disabled="!grants">
-                <Copy />
+          <div class="line list-title sub">
+            {{ entryType }}列表
+            <span>{{ filter ? visible.length + ' / ' : '' }}{{ entries.length }}</span>
+            <span class="grow" />
+            <small>已授权{{ byObject ? noun : '对象' }}</small>
+          </div>
+          <div v-if="!visible.length" class="empty sub">
+            {{
+              reading && byObject ? '正在读取…' : (entries.length ? '没有匹配的' : '没有可见的') + entryType
+            }}
+          </div>
+          <template v-else>
+            <div class="member-list" :key="filter + byObject" ref="list">
+              <button
+                v-for="e of shown"
+                :key="e.user ? JSON.stringify(e.user) : e.label"
+                :aria-pressed="page !== 'create' && e.current"
+                :title="[e.label, e.user ? e.user[2] : relationType(e.relation!.type)].join(' · ')"
+                @click="pick(e)"
+              >
+                <template v-if="e.user">
+                  <LockKeyhole v-if="locked(e.user)" class="sub" />
+                  <UserRound v-else />
+                </template>
+                <Table2 v-else-if="e.relation?.type === 'BASE TABLE'" class="green" />
+                <Eye v-else class="violet" />
+                <span class="name" :class="{ has: e.count }">{{ e.label }}</span>
+                <small :class="{ muted: !e.count }">{{ issue || reading ? '—' : e.count }}</small>
               </button>
             </div>
-            <pre class="preview" :class="{ danger: issue }">{{
-              issue || grants || (reading ? '正在读取…' : '没有可见的直接授权')
-            }}</pre>
-            <small class="sub">
-              {{
-                pg
-                  ? '显示角色成员关系和当前库的直接授权，不含继承权限。'
-                  : '显示服务器返回的授权，范围可能跨库。'
-              }}
-            </small>
-          </template>
-          <template v-if="!p.readOnly">
-            <div class="line tabs-line">
-              <button :class="{ on: mode === 'grants' }" @click="mode = 'grants'">表权限</button>
-              <button :class="{ on: mode === 'access' }" @click="mode = 'access'">登录状态</button>
-              <button :class="{ on: mode === 'create' }" @click="mode = 'create'">
-                {{ pg ? '新建角色' : '新建用户' }}
-              </button>
-            </div>
-            <div v-if="mode === 'grants'" class="line">
-              <input v-if="pg" aria-label="目标模式" v-model="schema" placeholder="模式" />
-              <input v-model="table" aria-label="目标表" placeholder="表名" />
-              <select aria-label="权限" v-model="privilege">
-                <option
-                  v-for="op in ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES', 'TRIGGER']"
-                  :key="op"
-                >
-                  {{ op }}
-                </option>
-              </select>
-            </div>
-            <select v-else-if="mode === 'access'" aria-label="登录状态" v-model="enable">
-              <option :value="false">禁止登录</option>
-              <option :value="true">允许登录</option>
+            <select
+              :aria-label="byObject ? '选择对象' : '选择账号'"
+              class="compact-list"
+              v-model="selection"
+            >
+              <option disabled :value="-1">选择{{ entryType }}</option>
+              <option v-for="(e, i) in shown" :key="i" :value="i">{{ e.label }}</option>
             </select>
-            <template v-else>
-              <div class="line">
-                <input v-model="name" placeholder="名称" aria-label="新账号名称" />
-                <input v-if="!pg" v-model="host" placeholder="主机" aria-label="账号主机" />
-              </div>
-              <small class="sub">新账号初始禁止登录。请在配置好认证后再启用。</small>
-            </template>
+            <button v-if="visible.length > shown.length" class="link" @click="limit += 100">
+              加载更多{{ entryType }}…
+            </button>
           </template>
+        </div>
+        <div v-if="byObject && (issue || reading)" class="center sub">
+          <template v-if="reading">
+            <LoaderCircle class="spin" />
+            正在读取对象…
+          </template>
+          <template v-else>
+            {{ issue }}
+            <button class="link" @click="t.refresh++">重试</button>
+          </template>
+        </div>
+        <div v-else-if="page !== 'create' && selection < 0" class="center sub">
+          {{ !entries.length ? '没有可见的' : visible.length ? '请选择' : '没有匹配的' }}{{ entryType }}
+        </div>
+        <div v-else class="access-details">
+          <div v-if="page !== 'create'" class="line identity">
+            <template v-if="byObject && object">
+              <Table2 v-if="object.type === 'BASE TABLE'" class="green" />
+              <Eye v-else class="violet" />
+              <strong class="name" :title="object.name">{{ object.name }}</strong>
+              <span class="tag">{{ relationType(object.type) }}</span>
+              <span class="sub">{{ index.objectCount(object.name) }} 个已授权{{ noun }}</span>
+            </template>
+            <template v-else-if="selected">
+              <UserRound class="blue" />
+              <strong class="name" :title="label(selected)">{{ label(selected) }}</strong>
+              <span
+                v-for="attr in selected[2].split(' · ')"
+                :key="attr"
+                class="tag"
+                :class="{
+                  green: ['可登录', '正常'].includes(attr),
+                  amber: ['不可登录', '已锁定'].includes(attr),
+                }"
+              >
+                {{ attr }}
+              </span>
+              <span class="grow" />
+              <button
+                v-if="editable"
+                class="sub"
+                :class="{ on: page === 'login' }"
+                @click="page = page === 'login' ? 'matrix' : 'login'"
+              >
+                <LockKeyhole />
+                登录状态
+              </button>
+            </template>
+          </div>
+          <nav v-if="!byObject && page !== 'create'" class="line sections" aria-label="账号权限分类">
+            <button :aria-pressed="page === 'matrix'" @click="page = 'matrix'">对象权限</button>
+            <button :aria-pressed="page === 'grants'" @click="page = 'grants'">授权明细</button>
+          </nav>
+          <template v-if="page === 'matrix'">
+            <div v-if="reading" class="center sub" role="status">
+              <LoaderCircle class="spin" />
+              正在读取权限…
+            </div>
+            <div v-else-if="issue" role="alert" class="center danger">
+              {{ issue }}
+              <button class="link" @click="t.refresh++">重试</button>
+              <button v-if="editable" class="link" @click="page = 'manual'">手动指定表</button>
+            </div>
+            <div v-else-if="!t.db" class="center sub">请先选择数据库</div>
+            <PermissionMatrix
+              v-else
+              :pg
+              :readonly="!!profile.readOnly"
+              :disabled="busy"
+              :index
+              :accounts="users"
+              :user="byObject ? undefined : selected"
+              :object="byObject ? object : undefined"
+              :edits
+              @toggle="toggle"
+              @restore="edits.delete($event)"
+              @jump="jump"
+              @manual="page = 'manual'"
+            />
+          </template>
+          <GrantList
+            v-else-if="page === 'grants' && selected"
+            :id="t.id"
+            :db="t.db"
+            :pg
+            :account="selected"
+          />
+          <AccessEditor
+            v-else-if="editable && page !== 'grants'"
+            :tab="t"
+            :mode="page"
+            :key="page + JSON.stringify(selected)"
+            :account="selected"
+            :disabled="busy"
+            @cancel="page = 'matrix'"
+          />
         </div>
       </div>
-      <footer>
-        <small class="sub" v-if="!p.readOnly">在新查询页核对 SQL 后手动执行</small>
-        <span class="grow" />
-        <button v-if="p.readOnly" class="btn" @click="emit('close')">关闭</button>
-        <template v-else-if="mode === 'grants'">
-          <button
-            class="btn"
-            v-for="rev in [true, false]"
-            :key="String(rev)"
-            :class="{ primary: !rev }"
-            :disabled="!current || !db || !table.trim() || (pg && !schema.trim())"
-            @click="draft(rev)"
-          >
-            生成{{ rev ? '撤销' : '授权' }} SQL
-          </button>
-        </template>
-        <button
-          v-else
-          class="btn primary"
-          :disabled="mode === 'create' ? !name.trim() || (!pg && !host.trim()) : !current"
-          @click="draft()"
-        >
-          生成 SQL
-        </button>
-      </footer>
-    </div>
-  </Modal>
+      <PermissionPreview
+        v-if="editable && page === 'matrix'"
+        :pg
+        :plan
+        :disabled="busy || !!issue"
+        @reset="reset"
+        @generate="draft"
+      />
+    </template>
+  </section>
 </template>
 <style scoped>
-.account-grid {
-  display: grid;
-  grid-template-columns: minmax(145px, 30%) 1fr;
-  margin-top: 14px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  min-height: 300px;
-}
+.access,
 .members,
 .access-details {
-  padding: 12px;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  min-height: 0;
+}
+.access {
+  container-type: inline-size;
+  flex: 1;
   overflow-wrap: anywhere;
 }
+.access-bar {
+  height: 42px;
+  gap: 7px;
+}
+.access-bar .btn,
+.closing .btn {
+  min-height: 27px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.access svg {
+  width: 15px;
+  height: 15px;
+}
+.closing,
+.partial {
+  border-bottom: 1px solid var(--line);
+  padding: 7px 12px;
+  font-size: 12px;
+}
+.closing {
+  background: color-mix(in srgb, var(--amber) 8%, var(--surface));
+}
+.account-grid {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: clamp(195px, 22%, 250px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
 .members {
-  border-right: 1px solid var(--line);
   background: var(--chrome);
-  border-radius: 8px 0 0 8px;
+  border-right: 1px solid var(--line);
+  padding: 12px 8px 0;
+  gap: 9px;
+}
+.segments {
+  margin: 0 2px;
+}
+.segments button {
+  height: 26px;
+  font-weight: 500;
+  color: var(--sub);
+}
+.segments .on {
+  color: var(--fg);
+}
+.list-title {
+  margin: 3px 7px 0;
+  font-size: 11px;
+}
+.search {
+  margin: 0 2px;
+  background: var(--surface);
+}
+.search .icon {
+  width: 16px;
+}
+.empty {
+  padding: 6px;
+  font-size: 12px;
 }
 .member-list {
-  max-height: 39vh;
   overflow: auto;
-  margin-top: 8px;
+  padding-bottom: 8px;
+}
+.members > .link {
+  grid-column: 1/-1;
+  margin-bottom: 6px;
 }
 .member-list button {
   justify-content: flex-start;
   width: 100%;
-  height: 29px;
+  padding: 8px;
+  gap: 7px;
+  color: var(--sub);
 }
-.access-details .preview {
-  margin: 4px 0;
-  min-height: 90px;
-  max-height: 20vh;
+.member-list .name {
+  margin-right: auto;
 }
-.access-details .line {
-  margin-top: 9px;
+.member-list .has {
+  color: var(--fg);
+  font-weight: 550;
 }
-.tabs-line {
-  border-top: 1px solid var(--line);
-  padding-top: 10px;
-  margin-bottom: 8px;
+.member-list small {
+  font-variant-numeric: tabular-nums;
 }
-select {
-  appearance: auto;
+.member-list button[aria-pressed='true'] {
+  background: var(--select);
+}
+.member-list button[aria-pressed='true'],
+.member-list button[aria-pressed='true'] :is(.name, small, svg) {
+  color: var(--blue);
+  font-weight: 600;
+}
+.compact-list {
+  display: none;
+}
+.access-details {
+  padding: 14px 16px 10px;
+  overflow: auto;
+  gap: 11px;
+}
+.identity {
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: none;
+  font-size: 12px;
+}
+.identity > svg {
+  width: 18px;
+  height: 18px;
+}
+.identity strong {
+  font-size: 16px;
+  user-select: text;
+  -webkit-user-select: text;
+  max-width: 85%;
+}
+.identity .tag {
+  font-size: 11px;
+  font-weight: 500;
+}
+.sections {
+  border-bottom: 1px solid var(--line);
+  gap: 19px;
+  font-size: 12px;
+}
+.sections button {
+  color: var(--sub);
+  border-radius: 0;
+  padding: 4px 0 8px;
+  font-weight: 500;
+  border-bottom: 2px solid transparent;
+}
+.sections button[aria-pressed='true'] {
+  border-color: var(--blue);
+  color: var(--blue);
+  font-weight: 600;
+}
+.sections button:hover {
+  background: transparent;
+  color: var(--blue);
+}
+@container (max-width:835px) {
+  .access-details {
+    padding: 10px;
+    gap: 8px;
+  }
+  .access-bar {
+    gap: 4px;
+  }
+}
+@container (max-width:740px) {
+  .access-details {
+    padding: 8px 10px;
+    gap: 5px;
+  }
+  .sections button {
+    padding-block: 2px 5px;
+  }
+  .account-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .members {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+    align-items: center;
+    padding: 7px;
+    gap: 5px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .member-list,
+  .list-title {
+    display: none;
+  }
+  .compact-list {
+    display: block;
+    appearance: auto;
+    height: 28px;
+    font-size: 12px;
+  }
+  .segments {
+    padding: 2px;
+  }
+  .segments button {
+    height: 24px;
+  }
+  .identity strong {
+    font-size: 14px;
+  }
+  .access-bar .picker {
+    max-width: 25%;
+  }
+}
+@container (max-width:525px) {
+  .access-bar {
+    gap: 2px;
+    padding: 0 5px;
+  }
+  .access-bar .picker {
+    min-width: 62px;
+    padding-inline: 2px;
+    gap: 2px;
+    max-width: 22%;
+  }
+  .access-bar button span,
+  .access-bar .picker > svg:first-child,
+  .segments svg {
+    display: none;
+  }
+  .access-bar .btn {
+    padding-inline: 5px;
+  }
+  .access-details {
+    padding: 8px;
+    gap: 6px;
+  }
+  .identity {
+    gap: 4px;
+  }
+  .sections button {
+    padding-block: 2px 5px;
+  }
+  .segments button {
+    padding-inline: 5px;
+  }
+  .members {
+    grid-template-columns: auto minmax(0, 0.86fr) minmax(0, 1.14fr);
+  }
+  .search {
+    gap: 3px;
+  }
 }
 </style>

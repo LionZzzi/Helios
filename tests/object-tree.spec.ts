@@ -1,54 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import type { Request } from '../src/types'
-
-async function workspace(
-  page: Page,
-  kind: 'postgres' | 'mysql',
-  answer: (r: Request, db: string) => unknown,
-  readOnly = false,
-) {
-  await page.exposeFunction('answer', answer)
-  await page.addInitScript(
-    ({ kind, readOnly }) => {
-      const profile = {
-        id: 'fixture',
-        kind,
-        name: '开发',
-        host: 'db.test',
-        port: kind === 'mysql' ? 3306 : 5432,
-        user: 'tester',
-        database: 'shop',
-        remember: true,
-        tls: true,
-        color: '',
-        readOnly,
-      }
-      localStorage.setItem('helios.profiles', JSON.stringify([profile]))
-      Object.assign(window, {
-        isTauri: true,
-        __TAURI_INTERNALS__: {
-          metadata: { currentWindow: { label: 'main' } },
-          transformCallback: () => 1,
-          invoke: async (cmd: string, a: any) => {
-            if (cmd === 'connect') return { database: 'shop', version: kind === 'mysql' ? '8.4' : '18' }
-            if (cmd === 'save_text' || cmd === 'export_table') return (window as any).captureExport(a)
-            if (cmd !== 'run') return
-            if (a.request.action === 'databases') return [['shop'], ['other']]
-            if (a.request.action === 'schemas') return [['public'], ['archive']]
-            if (a.request.action === 'catalog') return []
-            return (window as any).answer(a.request, a.database)
-          },
-        },
-      })
-    },
-    { kind, readOnly },
-  )
-  await page.goto('/')
-  const tree = page.locator('.tree')
-  await tree.locator('.root').click()
-  if (kind === 'postgres') await tree.getByText('public', { exact: true }).click()
-  return (name: string) => tree.getByText(name, { exact: true })
-}
+import { workspace } from './tree-session'
 
 test.afterEach(async ({ page }) => expect(await page.pageErrors()).toEqual([]))
 
@@ -330,28 +281,6 @@ test('跨未展开模式搜索表、字段和函数，清空时保留原路径',
   await expect(row('balances')).toHaveCount(0)
 })
 
-for (const kind of ['mysql', 'postgres'] as const)
-  test(kind + ' 账户权限按库查看，授权只生成带引号的 SQL', async ({ page }) => {
-    const row = await workspace(page, kind, (r) => {
-      if (r.action === 'objects') return [['orders', 'BASE TABLE']]
-      if (r.action === 'accounts') return { accounts: [['reader', 'localhost', '正常']] }
-      if (r.action === 'grants') return [['USAGE ON shop']]
-      return []
-    })
-    await row('用户与权限').click()
-    const dialog = page.getByRole('dialog')
-    await expect(dialog).toContainText('USAGE ON shop')
-    await dialog.getByLabel('目标表').fill('order `"s')
-    await dialog.getByRole('button', { name: '生成授权 SQL' }).click()
-    const editor = page.locator('.cm-content')
-    await expect(editor).toContainText(
-      kind === 'mysql'
-        ? 'GRANT SELECT ON `shop`.`order ``"s` TO `reader`@`localhost`'
-        : 'GRANT SELECT ON TABLE "public"."order `""s" TO "reader"',
-    )
-    await expect(page.locator('dialog')).toHaveCount(0)
-  })
-
 test('对象浏览器、对象置顶和编辑结构均保留目标模式', async ({ page }) => {
   const row = await workspace(page, 'postgres', (r) => {
     if (r.action === 'page')
@@ -422,8 +351,11 @@ test('只读连接允许预览字段与索引，禁止结构及授权变更', as
   await expect(dialog.getByText('生成变更 SQL')).toHaveCount(0)
   await page.keyboard.press('Escape')
   await row('用户与权限').click()
-  await expect(dialog).toContainText('登录账号')
-  await expect(dialog.getByText('生成授权 SQL')).toHaveCount(0)
+  const panel = page.getByRole('region', { name: '用户与权限' })
+  await expect(dialog).toHaveCount(0)
+  await expect(panel).toContainText('登录账号')
+  await expect(panel).toContainText('只读')
+  await expect(panel.getByText(/生成授权 SQL|新建用户|登录状态/)).toHaveCount(0)
 })
 
 test('导出表数据走桌面保存窗口，库结构导出包含视图', async ({ page }) => {
@@ -532,20 +464,67 @@ test('精简显示平铺库对象，切回分组仍保留表内结构', async ({
   await expect(row('order_id')).toBeVisible()
 })
 
-test('编辑 MySQL 视图的 SQL 保留定义者和安全上下文', async ({ page }) => {
-  const row = await workspace(page, 'mysql', (r) => {
+async function editView(page: Page, kind: 'mysql' | 'postgres', ddl: string) {
+  let executions = 0
+  const row = await workspace(page, kind, (r) => {
     if (r.action === 'objects') return [['summary', 'VIEW']]
-    if (r.action === 'ddl')
-      return 'CREATE ALGORITHM=UNDEFINED DEFINER=`reader`@`%` SQL SECURITY INVOKER VIEW `summary` AS SELECT 1 AS n;'
-    if (r.action === 'viewDefinition') return 'SELECT 1 AS n'
+    if (r.action === 'ddl') return ddl
+    if (r.action === 'query') executions++
     return []
   })
   await row('视图').click()
   await row('summary').click({ button: 'right' })
   await page.locator('.db-menu').getByText('编辑视图').click()
-  await expect(page.locator('.cm-content')).toContainText(
-    'CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`reader`@`%` SQL SECURITY INVOKER VIEW',
-  )
+  const editor = page.getByLabel('SQL 编辑器')
+  await expect(editor).toBeEditable()
+  expect(executions).toBe(0)
+  return editor.locator('.cm-line').allTextContents()
+}
+
+test('编辑 MySQL 视图时自动格式化查询，保留定义者、安全上下文和检查选项', async ({ page }) => {
+  const header = 'ALGORITHM=UNDEFINED DEFINER=`reader AS user`@`%` SQL SECURITY INVOKER VIEW `summary` AS'
+  const query = 'select `id`,`amount` from `orders` where `amount`>0 WITH CASCADED CHECK OPTION;'
+  expect(await editView(page, 'mysql', `CREATE ${header} ${query}`)).toEqual([
+    'CREATE OR REPLACE ' + header,
+    'SELECT',
+    '  `id`,',
+    '  `amount`',
+    'FROM',
+    '  `orders`',
+    'WHERE',
+    '  `amount` > 0',
+    'WITH CASCADED CHECK OPTION;',
+  ])
+})
+
+test('编辑普通 MySQL 视图时格式化整条语句', async ({ page }) => {
+  expect(await editView(page, 'mysql', 'create view `summary` as select 1 as n;')).toEqual([
+    'CREATE OR REPLACE VIEW `summary` AS',
+    'SELECT',
+    '  1 AS n;',
+  ])
+})
+
+test('编辑 PostgreSQL 视图时按当前模式打开格式化的 SQL 草稿，不自动执行', async ({ page }) => {
+  const ddl =
+    'CREATE VIEW "public"."summary" AS\nselect id,amount::text as label from orders where amount>0;'
+  expect(await editView(page, 'postgres', ddl)).toEqual([
+    'CREATE OR REPLACE VIEW "public"."summary" AS',
+    'SELECT',
+    '  id,',
+    '  amount::text AS label',
+    'FROM',
+    '  orders',
+    'WHERE',
+    '  amount > 0;',
+  ])
+  await expect(page.getByLabel('选择模式')).toHaveValue('public')
+})
+
+test('编辑视图时格式化失败仍可编辑原始查询', async ({ page }) => {
+  expect(await editView(page, 'mysql', "CREATE VIEW `summary` AS select 'unfinished;")).toEqual([
+    "CREATE OR REPLACE VIEW `summary` AS select 'unfinished;",
+  ])
 })
 
 test('预览转到独立结构页，跨分类编辑并按顺序预览，重置和关闭在页内确认', async ({ page }) => {

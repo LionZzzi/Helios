@@ -32,6 +32,9 @@ pub enum Database {
 pub enum Request {
     Databases,
     Accounts,
+    AccessMatrix {
+        schema: String,
+    },
     Grants {
         name: String,
         #[serde(default)]
@@ -87,12 +90,36 @@ pub enum Request {
         filter: Option<Filter>,
     },
     Query(Query),
+    #[serde(rename_all = "camelCase")]
+    FetchNext {
+        result_id: String,
+        offset: usize,
+        size: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReadRows {
+        result_id: String,
+        offset: usize,
+        size: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    CountRows {
+        result_id: String,
+        task: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CloseResult {
+        result_id: String,
+    },
     Transaction {
         token: String,
         op: String,
         schema: Option<String>,
     },
     Catalog {
+        schema: String,
+    },
+    JoinKeys {
         schema: String,
     },
     Ddl {
@@ -471,6 +498,7 @@ impl Database {
         let mysql = k == Kind::Mysql;
         let list = match request {
             Request::Accounts => return self.accounts().await,
+            Request::AccessMatrix { schema } => tree::access_matrix(k, &schema),
             Request::Grants { name, host } => return self.grants(&name, &host).await,
             Request::Databases if mysql => "SHOW DATABASES".to_owned(),
             Request::Databases => "SELECT datname FROM pg_database WHERE datallowconn
@@ -525,8 +553,14 @@ impl Database {
             Request::LineageMetadata { table } => {
                 return Ok(json!(self.lineage_metadata(&table).await?))
             }
-            Request::Query(_) | Request::Transaction { .. } => return Err("请使用查询会话".into()),
+            Request::Query(_)
+            | Request::Transaction { .. }
+            | Request::FetchNext { .. }
+            | Request::ReadRows { .. }
+            | Request::CountRows { .. }
+            | Request::CloseResult { .. } => return Err("请使用查询会话".into()),
             Request::Catalog { schema } => return self.catalog(&schema).await,
+            Request::JoinKeys { schema } => return self.join_keys(&schema).await,
             Request::Ddl { table } => return self.ddl(&table).await,
             Request::Page {
                 table,

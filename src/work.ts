@@ -10,6 +10,7 @@ import {
   desktop,
   openSql,
   lastActivity,
+  readingResult,
 } from './api'
 import { forgetCatalog } from './catalog'
 import { groupedPaths } from './connections'
@@ -45,7 +46,11 @@ type LineageSource =
   | { mode: 'upstream'; sql: string; definitions: boolean }
   | { mode: 'dependencies'; object: Table }
 export type DdlTarget = { profile: Profile; db: string; table: Table }
+export const batchSizes = [100, 200, 500, 1000, 5000]
+const batchSize = stored('queryBatchSize', 500)
 export const w = reactive({
+  queryBatchSize: batchSizes.includes(batchSize) ? batchSize : 500,
+  queryAutoFetch: stored('queryAutoFetch', true),
   profiles: stored<Profile[]>('profiles', []),
   recentIds: stored<string[]>('recentIds', []),
   library: stored<Snippet[]>('library', []),
@@ -102,6 +107,8 @@ for (const k of [
   'groups',
   'folded',
   'keepHistory',
+  'queryBatchSize',
+  'queryAutoFetch',
   'keepDrafts',
   'dark',
   'lineageFlow',
@@ -135,6 +142,7 @@ if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
         !(retired && t.id === retiredId) &&
         typeof t.sql === 'string' &&
         (t.type === 'query' ||
+          (t.type === 'access' && w.profiles.some((p) => p.id === t.id && !p.hideUsers)) ||
           ((t.type === 'table' || t.type === 'structure') &&
             t.table &&
             w.profiles.some((p) => p.id === t.id))),
@@ -334,12 +342,21 @@ export function openTable(id: string, db: string, table: Table, type: 'table' | 
   if (match) return activate(match)
   add({ ...tab(id, db, table.name), table, type })
 }
+export function openAccess(p: Profile) {
+  if (p.hideUsers || !w.online.has(p.id)) return
+  const match = w.tabs.find((t) => t.type === 'access' && t.id === p.id)
+  if (match) return activate(match)
+  const db = (w.chosen === p.id && w.db) || defaultDatabase(p)
+  const schema = p.kind === 'postgres' ? (w.chosen === p.id && w.schema) || p.schema || 'public' : ''
+  add({ ...tab(p.id, db, '用户与权限'), type: 'access', schema })
+}
 export function openSnippet(s: Snippet) {
   s.openCount = (s.openCount ?? 0) + 1
   s.lastOpened = Date.now()
   newQuery(s.sql, s.id, s.db, s.schema ?? '', s.title + '.sql')
 }
 export function tabTitle(t: Tab) {
+  if (t.type === 'access') return [t.title, profileFor(t.id)?.name].filter(Boolean).join('@')
   if (t.table) {
     const name = t.table.name + '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')
     return t.type === 'structure' ? '结构 · ' + name : name
@@ -351,14 +368,15 @@ export async function closeTabs(tabs: Tab[]) {
   const targets = w.tabs.filter((t) => keys.has(t.key))
   if (!targets.length) return
   if (targets.some((t) => t.busy)) return notify('操作进行中，请稍后关闭')
-  if (targets.length === 1 && targets[0].type === 'structure' && targets[0].dirty) {
+  if (targets.length === 1 && ['structure', 'access'].includes(targets[0].type) && targets[0].dirty) {
     activate(targets[0])
     targets[0].confirmClose = true
     return
   }
   const transactions = targets.filter((t) => t.transaction)
   const warnings = [
-    targets.some((t) => t.dirty && !t.table) && '尚未保存的 SQL 会被丢弃。',
+    targets.some((t) => t.dirty && t.type === 'query') && '尚未保存的 SQL 会被丢弃。',
+    targets.some((t) => t.dirty && t.type === 'access') && '尚未生成 SQL 的权限变更会被丢弃。',
     targets.some((t) => t.dirty && t.type === 'table') && '尚未提交的表格变更会被丢弃。',
     targets.some((t) => t.dirty && t.type === 'structure') && '尚未生成 SQL 的结构变更会被丢弃。',
     transactions.length > 0 && '未提交的事务会回滚。',
@@ -448,7 +466,7 @@ export async function start(p: Profile, password?: string | null) {
     retries.delete(p.id)
     w.lost.delete(p.id)
     choose(p.id, defaultDatabase(p), p.schema)
-    refreshTables(p.id)
+    refreshObjectTabs(p.id)
     w.sidebar = true
   } finally {
     w.busy.delete(p.id)
@@ -492,9 +510,9 @@ export async function stop(id: string, keepQueries = false) {
     notify('请等待执行完成')
     return false
   }
-  if (related.some((t) => t.transaction || (t.dirty && (!keepQueries || t.table)))) {
+  if (related.some((t) => t.transaction || (t.dirty && (!keepQueries || t.type !== 'query')))) {
     const note = keepQueries
-      ? '未提交的事务将回滚，表格和结构变更将丢弃，SQL 草稿保留。'
+      ? '未提交的事务将回滚，表格、结构和权限变更将丢弃，SQL 草稿保留。'
       : '连接相关的标签页将关闭，未保存的修改将丢弃，未提交的事务将回滚。'
     if (!(await ask('确认断开连接？', note, '断开连接', undefined, true))) return false
   }
@@ -578,9 +596,13 @@ export async function copy(text: string, row?: RowCopy) {
   }
 }
 
-export function refreshTables(id: string, db?: string) {
-  for (const t of w.tabs)
-    if (t.id === id && (!db || db === t.db) && t.table && !t.dirty && !t.busy) t.refresh++
+export function refreshObjectTabs(id: string, db?: string, sql?: string) {
+  // A reconnect or transaction commit has no single statement to inspect.
+  const accessChanged = !sql || /\b(grant|revoke|(create|alter|drop|rename)\s+(user|role))\b/i.test(sql)
+  for (const t of w.tabs) {
+    if (t.id !== id || t.dirty || t.busy) continue
+    if (t.type === 'access' ? accessChanged : t.table && (!db || db === t.db)) t.refresh++
+  }
 }
 export async function openScript() {
   try {
@@ -611,7 +633,7 @@ export async function recover(p: Profile, manual = true) {
     w.lost.delete(id)
     if (w.online.has(id)) w.revision++
     w.online.add(id)
-    refreshTables(id)
+    refreshObjectTabs(id)
     notify(p.name + ' 已重新连接')
   } catch (e) {
     w.online.delete(id)
@@ -624,7 +646,7 @@ export async function recover(p: Profile, manual = true) {
 }
 async function probe(id: string) {
   const p = profileFor(id)
-  if (!p || checking.has(id) || w.busy.has(id) || !w.online.has(id)) return
+  if (!p || checking.has(id) || w.busy.has(id) || readingResult(id) || !w.online.has(id)) return
   if (w.tabs.some((t) => t.id === id && t.busy)) return
   checking.add(id)
   try {
@@ -649,9 +671,10 @@ if (desktop) {
   window.setInterval(() => {
     for (const id of w.online) {
       const p = profileFor(id)
-      if (!p?.idleDisconnect || w.busy.has(id) || w.confirm || w.connection) continue
+      if (!p?.idleDisconnect || w.busy.has(id) || readingResult(id) || w.confirm || w.connection) continue
       if (Date.now() - (lastActivity.get(id) ?? Date.now()) < p.idleDisconnect * 1000) continue
-      if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction || (t.table && t.dirty)))) continue
+      if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction || (t.type !== 'query' && t.dirty))))
+        continue
       void stop(id, true).then((ok) => {
         if (ok) notify(p.name + ' 已因空闲断开，SQL 标签已保留')
       })

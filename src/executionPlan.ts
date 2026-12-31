@@ -6,6 +6,14 @@ type Operation = [Kind, string]
 type Field = [string, string]
 type Json = Record<string, unknown>
 
+export type BufferUsage = {
+  pool: string
+  hit?: number
+  read?: number
+  dirtied?: number
+  written?: number
+}
+
 export type PlanNode = {
   id: number
   parent?: number
@@ -21,6 +29,12 @@ export type PlanNode = {
   examined?: number
   cost?: number
   costLabel?: string
+  actualRows?: number
+  actualLoops?: number
+  actualStartupTime?: number
+  actualTotalTime?: number
+  buffers?: BufferUsage[]
+  summary?: { planningTime?: number; executionTime?: number; planningBuffers?: BufferUsage[] }
   temporary?: boolean
   filesort?: boolean
   details: Field[]
@@ -92,6 +106,28 @@ const mysqlOperations: Record<string, Operation> = {
   window: mysqlBlocks.windowing,
 }
 
+// Match only operator prefixes. A condition can itself mention a join or index.
+const treeOperators: [RegExp, Operation][] = [
+  [/^table scan\b/i, mysqlOperations.table],
+  [/^(?:covering )?index range scan\b/i, mysqlOperations.index_range_scan],
+  [/^(?:covering )?index scan\b/i, mysqlOperations.index_scan],
+  [/^(?:single-row )?(?:covering )?index lookup\b/i, mysqlOperations.index_lookup],
+  [/^nested loop\b/i, mysqlOperations.nested_loop],
+  [/^(?:\w+ )?hash (?:join|antijoin|semijoin)\b/i, mysqlOperations.hash],
+  [/^hash$/i, operations.Hash],
+  [/^filter:/i, mysqlOperations.filter],
+  [/^sort:/i, operations.Sort],
+  [/^limit\b/i, operations.Limit],
+  [/^aggregate using temporary table/i, mysqlOperations.temp_table_aggregate],
+  [/^(?:(?:group )?aggregate|count rows)\b/i, operations.Aggregate],
+  [/^window\b/i, mysqlOperations.window],
+  [/^(?:union )?materialize\b/i, operations.Materialize],
+  [/^select #/i, ['query', '子查询']],
+  [/^stream results/i, ['query', '输出结果']],
+  [/^rows fetched before execution/i, ['other', '执行前取值']],
+  [/^zero rows/i, ['other', '无匹配行']],
+]
+
 function object(value: unknown): value is Json {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
@@ -102,6 +138,23 @@ function number(value: unknown) {
   if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return
   const n = Number(value)
   return Number.isFinite(n) ? n : undefined
+}
+function buffers(n: unknown) {
+  if (!object(n)) return
+  const result: BufferUsage[] = []
+  for (const [prefix, pool] of [
+    ['Shared', '共享'],
+    ['Local', '本地'],
+    ['Temp', '临时'],
+  ]) {
+    const hit = number(n[prefix + ' Hit Blocks'])
+    const read = number(n[prefix + ' Read Blocks'])
+    const dirtied = number(n[prefix + ' Dirtied Blocks'])
+    const written = number(n[prefix + ' Written Blocks'])
+    if ([hit, read, dirtied, written].some((v) => v != null))
+      result.push({ pool, hit, read, dirtied, written })
+  }
+  return result.length ? result : undefined
 }
 function text(value: unknown): string {
   if (Array.isArray(value)) return value.map(text).filter(Boolean).join(', ')
@@ -212,6 +265,11 @@ export function parseExecutionPlan(grid: Pick<Grid, 'rows' | 'columns'> & { sql?
       rows: number(n['Plan Rows']),
       cost: number(n['Total Cost']),
       costLabel: '子树总成本',
+      actualRows: number(n['Actual Rows']),
+      actualLoops: number(n['Actual Loops']),
+      actualStartupTime: number(n['Actual Startup Time']),
+      actualTotalTime: number(n['Actual Total Time']),
+      buffers: buffers(n),
       details: fields(
         ['连接类型', n['Join Type']],
         ['哈希条件', n['Hash Cond']],
@@ -223,6 +281,9 @@ export function parseExecutionPlan(grid: Pick<Grid, 'rows' | 'columns'> & { sql?
         ['一次性过滤', n['One-Time Filter']],
         ['分组键', n['Group Key']],
         ['排序键', n['Sort Key']],
+        ['排序方式', n['Sort Method']],
+        ['过滤移除行数', n['Rows Removed by Filter']],
+        ['连接过滤移除行数', n['Rows Removed by Join Filter']],
         ['聚合策略', n.Strategy],
         ['扫描方向', n['Scan Direction']],
         ['子计划', n['Subplan Name']],
@@ -361,14 +422,70 @@ export function parseExecutionPlan(grid: Pick<Grid, 'rows' | 'columns'> & { sql?
     }
   }
 
+  // MySQL 8.0/8.4 EXPLAIN ANALYZE uses an indented TREE, not the JSON
+  // format used for estimates. Untimed nodes (e.g. Hash) still own inputs.
+  function mysqlAnalyze(raw: string) {
+    const aliases = mysqlAliases(grid.sql)
+    const stack: { indent: number; node: PlanNode }[] = []
+    for (const line of raw
+      .trimEnd()
+      .replace(/\r?\n(?![ \t]*->)/g, ' ')
+      .split(/\r?\n/)) {
+      const row = /^(\s*)->\s*(.+?)\s*$/.exec(line)
+      if (!row) continue
+      const indent = row[1].length
+      while (stack.length && stack.at(-1)!.indent >= indent) stack.pop()
+      const runtime = /\s+\((?:actual time=(\S+) rows=(\S+) loops=(\d+)|never executed)\)$/i.exec(row[2])
+      const body = row[2].slice(0, runtime?.index)
+      const cost = /\s+\(cost=(\S+?)(?: rows=(\S+))?\)$/.exec(body)
+      const op = body.slice(0, cost?.index).trim()
+      const [start, end] = runtime?.[1]?.split('..') ?? []
+      const kind = treeOperators.find(([pattern]) => pattern.test(op))?.[1]
+      const access = kind?.[0] === 'scan' || kind?.[0] === 'index'
+      const table = access && /\bon (<[^>]+>|`[^`]+`|\S+)/i.exec(op)?.[1]
+      const target = table ? table.replace(/^`|`$/g, '') : ''
+      const operator = op.split(/: | on | \(/, 1)[0]
+      const node = add(
+        stack.at(-1)?.node,
+        operator,
+        {
+          target: relation('', aliases.get(target), target),
+          index: access ? /\busing (\S+)/i.exec(op)?.[1] : undefined,
+          hint: access ? '' : op.slice(operator.length).replace(/^:?\s*/, ''),
+          cost: number(cost?.[1].split('..').at(-1)),
+          rows: number(cost?.[2]),
+          actualStartupTime: number(start),
+          actualTotalTime: number(end),
+          actualRows: number(runtime?.[2]),
+          actualLoops: runtime && !runtime[1] ? 0 : number(runtime?.[3]),
+          temporary: /^(?:aggregate using )?temporary table/i.test(op),
+          details: fields(['操作说明', op]),
+        },
+        kind,
+      )
+      stack.push({ indent, node })
+    }
+  }
+
   const data = grid.rows
+  if (data[0]?.length === 1 && data[0][0]?.trimStart().startsWith('->')) {
+    mysqlAnalyze(data.map((row) => row[0]).join('\n'))
+    return nodes
+  }
   if (data.length === 1 && data[0].length === 1) {
     try {
       const json: unknown = JSON.parse(data[0][0] ?? '')
       const root = Array.isArray(json) ? json[0] : json
       if (object(root)) {
-        if (object(root.Plan)) postgres(root.Plan)
-        else if (object(root.query_block)) {
+        if (object(root.Plan)) {
+          postgres(root.Plan)
+          if (nodes.length)
+            nodes[0].summary = {
+              planningTime: number(root['Planning Time']),
+              executionTime: number(root['Execution Time']),
+              planningBuffers: buffers(root.Planning),
+            }
+        } else if (object(root.query_block)) {
           mysql(root.query_block, 'query_block')
           const aliases = mysqlAliases(grid.sql)
           for (const step of nodes) {
@@ -411,4 +528,17 @@ export function estimate(value?: number) {
   if (value == null) return '—'
   if (value > 0 && value < 0.01) return '<0.01'
   return formatter.format(value)
+}
+
+// Both engines report node times in milliseconds, averaged over loops.
+// A parent already includes its inputs. Never sum times across the tree.
+export function cumulativeTime(n: PlanNode) {
+  if (n.actualTotalTime == null || n.actualLoops === 0) return
+  return n.actualTotalTime * (n.actualLoops ?? 1)
+}
+
+const measured = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 6 })
+export function actual(value?: number) {
+  if (value == null) return '—'
+  return value > 0 && value < 0.000001 ? '<0.000001' : measured.format(value)
 }
