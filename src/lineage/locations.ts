@@ -8,12 +8,16 @@ export function statementsOf(sql: string, dialect: LineageDialect) {
 
 const joinStarts = new Set(['JOIN', 'INNER', 'LEFT', 'RIGHT', 'CROSS', 'NATURAL', 'STRAIGHT_JOIN'])
 
-// MySQL serializes a chain as FROM ((a JOIN b) LEFT JOIN c). node-sql-parser
-// 5.4 expects the leading parentheses to close together. Only unwrap a JOIN
-// on the left of another JOIN, preserving subqueries, right operands and offsets.
-export function mysqlJoinFallback(sql: string, { tokens, start, end }: Statement) {
+// MySQL's catalog uses syntax that node-sql-parser 5.4 cannot always read.
+// Rewrite only the parser input, never the editor text or its token ranges.
+export function mysqlFallback(sql: string, { tokens, start, end }: Statement) {
   const groups: { open: number; leading: boolean; joined: boolean }[] = []
   let text: string[] | undefined
+  function replace(token: Token, value: string) {
+    text ??= sql.slice(start, end).split('')
+    text.fill('', token.from - start, token.to - start)
+    text[token.from - start] = value
+  }
   for (const [i, token] of tokens.entries()) {
     const group = groups.at(-1)
     const { word } = token
@@ -22,22 +26,38 @@ export function mysqlJoinFallback(sql: string, { tokens, start, end }: Statement
       groups.push({ open: i, leading, joined: false })
     } else if (word === ')') {
       groups.pop()
-      if (
-        group?.leading &&
-        group.joined &&
-        tokens[group.open - 1].word === '(' &&
-        joinStarts.has(tokens[i + 1]?.word)
-      ) {
-        text ??= sql.slice(start, end).split('')
-        text[tokens[group.open].from - start] = ' '
-        text[token.from - start] = ' '
+      if (!group?.leading || !group.joined) continue
+      const before = tokens[group.open - 1].word
+      const after = tokens[i + 1]
+      // Unwrap only the left operand of a chain like FROM ((a JOIN b) LEFT JOIN c).
+      if (before === '(' && joinStarts.has(after?.word)) {
+        replace(tokens[group.open], ' ')
+        replace(token, ' ')
+      } else if (before === 'FROM' && after?.word === ')' && after.from === token.to) {
+        // Otherwise the parser consumes the enclosing query's ')' as part of the JOIN.
+        replace(token, ') ')
       }
+    } else if (word === 'CHARSET' && group && tokens[group.open - 1]?.word === 'CAST') {
+      // CAST(value AS CHAR[(length)] CHARSET name)
+      const type = tokens[i - 1].word === ')' ? i - 4 : i - 1
+      if (tokens[type]?.word === 'CHAR' && tokens[type - 1]?.word === 'AS') replace(token, 'CHARACTER SET')
     } else if (group?.leading) {
       if (word === 'JOIN' || word === 'STRAIGHT_JOIN') group.joined = true
       if (word === ',' || word === 'SELECT' || word === 'WITH' || word === 'UNION') group.leading = false
     }
   }
-  return text?.join('')
+  if (!text) return
+  const input = text.join('')
+  if (input.length === text.length) return { input }
+  // Translate AST offsets back to the original UTF-16 document after insertions.
+  const offsets = new Uint32Array(input.length + 1)
+  let offset = 0
+  for (const [i, part] of text.entries()) {
+    offsets.fill(i, offset, offset + part.length)
+    offset += part.length
+  }
+  offsets[offset] = text.length
+  return { input, offsets }
 }
 
 function span(first: Token, last: Token): SqlRange {
@@ -61,7 +81,7 @@ const terminators = new Set([
 ])
 // PostgreSQL's AST lacks locations on bare references. Index the projection
 // lists in SQL order, keeping nested SELECTs and commas in functions separate.
-export function positions(statement: Statement) {
+export function positions(statement: Statement, offsets?: Uint32Array) {
   const { tokens } = statement
   const lists: SqlRange[][] = []
   const references = new Map<string, Token[]>()
@@ -70,7 +90,7 @@ export function positions(statement: Statement) {
     const items = references.get(name) ?? []
     items.push(t)
     references.set(name, items)
-    if (t.word !== 'SELECT' && t.word !== 'SET') continue
+    if (t.word !== 'SELECT' && (t.word !== 'SET' || tokens[i - 1]?.word === 'CHARACTER')) continue
     const list: SqlRange[] = []
     lists.push(list)
     let first = i + 1
@@ -98,8 +118,8 @@ export function positions(statement: Statement) {
         .loc
       if (loc)
         return {
-          from: statement.start + loc.start.offset,
-          to: statement.start + loc.end.offset,
+          from: statement.start + (offsets?.[loc.start.offset] ?? loc.start.offset),
+          to: statement.start + (offsets?.[loc.end.offset] ?? loc.end.offset),
           line: statement.line + loc.start.line - 1,
         }
       const candidates = references.get(column.toUpperCase())

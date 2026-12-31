@@ -5,6 +5,30 @@ import { layoutGraph, fieldCenter } from '../src/lineage/layout'
 import type { DiagramNode } from '../src/lineage/model'
 
 for (const dialect of ['mysql', 'postgres'] as const) {
+  test(`${dialect} 递归 CTE 的同列引用保留计算，取值只追溯到外部输入`, () => {
+    const { nodes, edges, warnings } = analyze(
+      `WITH RECURSIVE tree(id, path, depth) AS (
+        SELECT id, name, 1 FROM categories
+        UNION ALL
+        SELECT c.id, CONCAT(t.path, c.name), t.depth + 1
+        FROM children c JOIN tree t ON c.parent_id = t.id
+      ) SELECT path, depth FROM tree`,
+      dialect,
+    )
+    expect(warnings).toEqual([])
+    expect(edges).toHaveLength(3)
+    const graph = fieldGraph(nodes)
+    const tree = nodes.find((n) => n.kind === 'cte')!
+    const path = graph.find(tree.id, 'path')!
+    const depth = graph.find(tree.id, 'depth')!
+    expect(path.pending).toBeFalsy()
+    expect(depth.pending).toBeFalsy()
+    expect(graph.up.get(path)?.map(graph.label)).toEqual(['categories.name', 'children.name'])
+    expect(graph.up.has(depth)).toBe(false)
+    expect(graph.expression(depth)).toMatch(/1 UNION ALL .*depth.*\+ 1/)
+    expect(tree.conditions?.map((c) => c.column)).toEqual(['parent_id', 'id'])
+  })
+
   test(`${dialect} 字段连线保留别名和转换，追踪单列不串到同表其他字段`, () => {
     const { nodes, edges } = analyze(
       `WITH sales AS (SELECT customer_id, SUM(amount) AS total FROM paid_orders GROUP BY customer_id)
@@ -33,6 +57,16 @@ for (const dialect of ['mysql', 'postgres'] as const) {
     }
   })
 }
+
+test('递归分支引用上一层的其他输出列时，不把来源当作已核实', () => {
+  const { nodes, warnings } = analyze(
+    'WITH RECURSIVE r(a, b) AS (SELECT x, y FROM t UNION ALL SELECT b, a FROM r) SELECT a FROM r',
+    'mysql',
+  )
+  expect(warnings).toContain('未展开自引用关系')
+  const cte = nodes.find((n) => n.kind === 'cte')!
+  expect(fieldGraph(nodes).find(cte.id, 'a')?.pending).toBe(true)
+})
 
 test('按字段序号区分同名输出，支持多来源和多层写入', () => {
   const { nodes } = analyze(

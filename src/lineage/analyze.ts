@@ -1,7 +1,7 @@
 import mysql from 'node-sql-parser/build/mysql.js'
 import postgresql from 'node-sql-parser/build/postgresql.js'
 import type { AST, Create, Select } from 'node-sql-parser/build/mysql.js'
-import { mysqlJoinFallback, positions, statementsOf, type Statement } from './locations'
+import { mysqlFallback, positions, statementsOf, type Statement } from './locations'
 import type {
   Condition,
   SqlRange,
@@ -81,17 +81,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     trimQuery: false,
     parseOptions: { includeLocations: true },
   }
-  function parse(source: Statement) {
-    try {
-      return parser.astify(sql.slice(source.start, source.end), options)
-    } catch (error) {
-      const fallback = dialect === 'mysql' && mysqlJoinFallback(sql, source)
-      if (!fallback) throw error
-      return parser.astify(fallback, options)
-    }
-  }
-
-  const statements: { ast: AST; source: Statement; info: StatementInfo }[] = []
+  const statements: { ast: AST; source: Statement; info: StatementInfo; offsets?: Uint32Array }[] = []
   const diagnostics: StatementInfo[] = []
   let statementIndex = 0
   let position: ReturnType<typeof positions>
@@ -102,17 +92,28 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
       operation: source.tokens[0].word.slice(0, 24),
     }
     diagnostics.push(info)
+    let offsets: Uint32Array | undefined
     try {
-      const ast = parse(source)
+      let ast
+      try {
+        ast = parser.astify(sql.slice(source.start, source.end), options)
+      } catch (error) {
+        const fallback = dialect === 'mysql' && mysqlFallback(sql, source)
+        if (!fallback) throw error
+        offsets = fallback.offsets
+        ast = parser.astify(fallback.input, options)
+      }
       const list = Array.isArray(ast) ? ast.flat() : [ast]
       if (list.length !== 1 || !list[0]) throw Error()
       info.operation = list[0].type.toUpperCase()
-      statements.push({ ast: list[0], source, info })
+      statements.push({ ast: list[0], source, info, offsets })
     } catch (error) {
-      const at = (error as { location?: { start: { line: number; column: number } } }).location?.start
-      info.issue = at
-        ? `SQL 解析失败，请检查第 ${source.line + at.line - 1} 行第 ${at.column} 列附近`
-        : 'SQL 解析失败，请检查语法或方言'
+      const at = (error as { location?: { start: { line: number; column: number; offset: number } } })
+        .location?.start
+      if (at) {
+        const column = offsets ? offsets[at.offset] - offsets[at.offset - at.column + 1] + 1 : at.column
+        info.issue = `SQL 解析失败，请检查第 ${source.line + at.line - 1} 行第 ${column} 列附近`
+      } else info.issue = 'SQL 解析失败，请检查语法或方言'
     }
   }
   if (!statements.length && diagnostics[0]?.issue) throw Error(diagnostics[0].issue)
@@ -215,6 +216,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
       ctes.set(key, cte)
     }
 
+    let recursive = false
     function branch(stmt: Select) {
       const projections = position.next()
       const local: Binding[] = []
@@ -303,7 +305,8 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
           const cte =
             !input.db && !input.schema && (ctes.get(input.table) ?? ctes.get(input.table.toLowerCase()))
           source = cte || physical(input)
-          link(source, target)
+          if (cte === target && stmt !== select) recursive = true
+          else link(source, target)
         } else warnings.add('部分 FROM 来源暂不支持')
         const names = input.as
           ? [input.as]
@@ -382,13 +385,32 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     })
     if (names.length && (wildcard || names.length > fields.length))
       warnings.add('部分目标字段无法按位置映射')
+    if (!recursive) return
+    // UNION already merged the anchor and step. Reading the same output from
+    // the previous iteration adds no new source, but its expression stays.
+    const columns = new Set(fields.map((f) => f.name))
+    const missing = (c: Condition) => c.nodeId === target.id && !columns.has(c.column)
+    if (
+      wildcard ||
+      columns.size !== fields.length ||
+      target.conditions?.some(missing) ||
+      fields.some(
+        (f) =>
+          f.conditions?.some(missing) ||
+          f.sources.some((s) => s.nodeId === target.id && s.column !== f.name),
+      )
+    ) {
+      warnings.add('未展开自引用关系')
+      return
+    }
+    for (const field of fields) field.sources = field.sources.filter((s) => s.nodeId !== target.id)
   }
 
   const multipleResults = statements.filter(({ ast }) => ast.type === 'select').length > 1
   let resultIndex = 0
-  for (const { ast: stmt, source, info } of statements) {
+  for (const { ast: stmt, source, info, offsets } of statements) {
     statementIndex = info.index
-    position = positions(source)
+    position = positions(source, offsets)
     if (stmt.type === 'select') {
       query(stmt, node('result', multipleResults ? '查询结果 ' + ++resultIndex : '查询结果'))
       if ('into' in stmt && (stmt.into as { position?: string })?.position)

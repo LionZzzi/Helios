@@ -227,6 +227,57 @@ test('MySQL 视图的嵌套 JOIN 保留取值连线和排名的窗口条件', as
   )
 })
 
+test('MySQL 递归视图 v_category_tree 的路径贯穿分类表、CTE 和视图，深度由递归计算', async ({ page }) => {
+  const view = 'v_category_tree'
+  const body = `WITH RECURSIVE \`tree\` AS (
+    SELECT id, parent_id, name, CAST(name AS CHAR(1000) CHARSET utf8mb4) AS path, 1 AS depth
+    FROM main.categories WHERE parent_id IS NULL
+    UNION ALL
+    SELECT c.id, c.parent_id, c.name, CONCAT(tree.path, ' > ', c.name), (tree.depth + 1)
+    FROM (main.categories c JOIN tree ON ((c.parent_id = tree.id))))
+    SELECT tree.id, tree.parent_id, tree.name, tree.path, tree.depth FROM tree`
+  const requests: string[] = []
+  await connectTestSession(page, (request) => {
+    if (request.action === 'objects') return [[view, 'VIEW']]
+    if (request.action === 'viewDefinition') return body
+    if (request.action !== 'lineageMetadata') throw Error('意外请求')
+    const { schema, name } = request.table
+    requests.push(name)
+    const columns = ['id', 'parent_id', 'name']
+    if (name === view) columns.push('path', 'depth')
+    return {
+      kind: name === view ? 'view' : 'table',
+      columns: columns.map((name) => ({ name, ty: 'text' })),
+      dependencies: name === view ? [{ schema, name: 'categories' }] : [],
+    }
+  })
+  await page.locator('.tree').getByText('视图', { exact: true }).click()
+  const { area, canvas } = await analyzeFromTree(page, view)
+  const editor = area.getByLabel('血缘 SQL')
+  await expect(area.getByRole('button', { name: '仅看静态' })).toBeVisible()
+  await expect(editor).toContainText('CREATE VIEW \`main\`.\`v_category_tree\` AS')
+  await expect(editor).toContainText('CHARSET utf8mb4')
+  expect(requests).toEqual([view, 'categories'])
+  await expect(canvas.locator('.wire')).toHaveCount(9)
+  await canvas.getByRole('button', { name: '字段 main.v_category_tree.path' }).click()
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['name', 'path', 'path'])
+  await expect(editor.locator('.lineage-mark')).toHaveText('tree.path')
+  await canvas.getByRole('button', { name: '字段 main.v_category_tree.depth' }).click()
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['depth', 'depth'])
+  await area.getByRole('button', { name: '影响条件', exact: true }).click()
+  await expect(canvas.getByRole('button', { name: '字段 main.categories.parent_id' })).toHaveClass(/linked/)
+  await area.getByRole('button', { name: '影响条件', exact: true }).click()
+
+  await editor.click()
+  await editor.press('Meta+a')
+  await page.keyboard.insertText('SELECT path FROM main.v_category_tree')
+  await editor.press('Meta+Enter')
+  await area.getByRole('button', { name: '补充元数据' }).click()
+  await expect(area.getByRole('button', { name: '仅看静态' })).toBeVisible()
+  await canvas.getByRole('button', { name: '字段 查询结果.path' }).click()
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['name', 'path', 'path'])
+})
+
 test('从对象树分析 MySQL 表只读取字段元数据', async ({ page }) => {
   const actions: string[] = []
   await connectTestSession(page, (request) => {

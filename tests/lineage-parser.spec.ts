@@ -112,6 +112,40 @@ test('MySQL 多层左嵌套 JOIN 保持别名、条件和原始 SQL 位置', () 
   ])
 })
 
+test('MySQL CAST 的 CHARSET 和 CHARACTER SET 保留字符集、引用位置和 UNION 投影', () => {
+  const sql = `SELECT 1;
+    SELECT CAST(name AS CHAR(1000) CHARSET utf8mb4) AS path,
+      CAST(code AS CHAR CHARACTER SET latin1) AS label, 'CHARSET utf8mb4' AS note
+    FROM categories WHERE id > 0
+    UNION ALL SELECT name, code, CAST(note AS CHAR CHARSET utf8mb4) FROM archive WHERE active = 1`
+  const { nodes, warnings } = analyze(sql, 'mysql')
+  const output = nodes.find((n) => n.name === '查询结果 2')!
+  expect(warnings).toEqual([])
+  expect(output.fields[0].expression).toContain('CHARACTER SET utf8mb4')
+  expect(output.fields[2].expression).toContain("'CHARSET utf8mb4'")
+  expect(output.fields[1].ranges?.map((r) => sql.slice(r.from, r.to))).toEqual([
+    'CAST(code AS CHAR CHARACTER SET latin1) AS label',
+    'code',
+  ])
+  expect(output.conditions?.map(({ range }) => sql.slice(range!.from, range!.to).trim())).toEqual([
+    'id',
+    'active',
+  ])
+  const invalid = 'SELECT CAST(name AS CHAR CHARSET utf8mb4) FROM'
+  expect(() => analyze(invalid, 'mysql')).toThrow(`第 1 行第 ${invalid.length + 1} 列`)
+})
+
+test('MySQL 的 JOIN 和 CTE 紧邻闭括号时仍保留两侧来源', () => {
+  const sql = 'WITH t AS (SELECT a.id FROM (a JOIN b ON b.id=a.id)) SELECT id FROM t'
+  const { nodes, warnings } = analyze(sql, 'mysql')
+  expect(warnings).toEqual([])
+  const cte = nodes.find((n) => n.kind === 'cte')!
+  expect(cte.conditions?.map(({ range }) => sql.slice(range!.from, range!.to).trim())).toEqual([
+    'b.id',
+    'a.id',
+  ])
+})
+
 test('保留 PostgreSQL 引号内的名称和相关子查询的作用域', () => {
   const { nodes, edges } = analyze(
     `SELECT p."ItemId" FROM "Sales"."Order.Items" p
