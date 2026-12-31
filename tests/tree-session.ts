@@ -6,10 +6,11 @@ export async function workspace(
   kind: 'postgres' | 'mysql',
   answer: (r: Request, db: string) => unknown,
   readOnly = false,
+  productionDatabases: string[] = [],
 ) {
   await page.exposeFunction('answer', answer)
   await page.addInitScript(
-    ({ kind, readOnly }) => {
+    ({ kind, readOnly, productionDatabases }) => {
       const profile = {
         id: 'fixture',
         kind,
@@ -22,6 +23,7 @@ export async function workspace(
         tls: true,
         color: '',
         readOnly,
+        productionDatabases,
       }
       localStorage.setItem('helios.profiles', JSON.stringify([profile]))
       Object.assign(window, {
@@ -41,7 +43,7 @@ export async function workspace(
         },
       })
     },
-    { kind, readOnly },
+    { kind, readOnly, productionDatabases },
   )
   await page.goto('/')
   const tree = page.locator('.tree')

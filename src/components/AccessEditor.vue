@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FileCode2, LockKeyhole, Table2, UserRoundPlus } from '@lucide/vue'
+import { Check, LoaderCircle, LockKeyhole, Table2, UserRoundPlus } from '@lucide/vue'
 import { run } from '../api'
-import { actions, principal, permissionPlan, type Action } from '../permissions'
+import { actions, principal, permissionPlan, type AccessChange, type Action } from '../permissions'
 import { locked } from '../grants'
 import type { Account, Tab } from '../types'
-import { newQuery, profileFor, w } from '../work'
+import { profileFor } from '../work'
 
 const props = defineProps<{
   tab: Tab
@@ -13,7 +13,7 @@ const props = defineProps<{
   mode: 'create' | 'login' | 'manual'
   disabled: boolean
 }>()
-const emit = defineEmits<{ cancel: [] }>()
+const emit = defineEmits<{ cancel: []; apply: [change: AccessChange] }>()
 const t = props.tab
 const kind = profileFor(t.id)!.kind
 const pg = kind === 'postgres'
@@ -55,7 +55,7 @@ async function suggest(field: 'schema' | 'table') {
     if (t.db === db && (field === 'schema' || !pg || schema.value === scope))
       options.value = rows.map(([value]) => value)
   } catch {
-    // Catalog access is optional for manually written drafts.
+    // The target can also be entered without catalog access.
   }
 }
 
@@ -76,10 +76,13 @@ const sql = computed(() => {
   }
   return permissionPlan([change], kind, pg ? schema.value : t.db).sql
 })
-function draft() {
-  const p = profileFor(t.id)
-  if (!p || p.readOnly || props.disabled || !w.online.has(t.id) || !sql.value) return
-  newQuery(sql.value, t.id, t.db, pg && props.mode === 'manual' ? schema.value : '', '权限变更')
+function apply() {
+  if (props.disabled || !sql.value) return
+  emit('apply', {
+    sql: sql.value,
+    schema: pg && props.mode === 'manual' ? schema.value : undefined,
+    created: props.mode === 'create' ? [name.value, pg ? '' : host.value, ''] : undefined,
+  })
 }
 </script>
 
@@ -171,12 +174,13 @@ function draft() {
       sql || '填写信息后预览 SQL'
     }}</pre>
     <div class="line actions">
-      <span class="line sub">
-        <FileCode2 />
-        在新查询页核对并执行
-      </span>
-      <button class="btn" @click="emit('cancel')">取消</button>
-      <button class="btn primary" :disabled="disabled || !sql" @click="draft()">生成 SQL</button>
+      <span class="sub">仅应用上方预览的变更</span>
+      <button class="btn" :disabled="t.busy" @click="emit('cancel')">取消</button>
+      <button class="btn primary" :disabled="disabled || !sql" @click="apply">
+        <LoaderCircle v-if="t.busy" class="spin" />
+        <Check v-else />
+        {{ t.busy ? '应用中…' : '应用变更' }}
+      </button>
     </div>
   </section>
 </template>

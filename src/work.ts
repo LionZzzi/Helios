@@ -285,6 +285,27 @@ export const label = (id: string, db: string, schema?: string) => {
   const endpoint = p?.host ? p.user + '@' + p.host + ':' + p.port : ''
   return [p?.name, endpoint, db, schema].filter(Boolean).join(' / ')
 }
+export function recordQuery(
+  { id, db, schema }: Pick<Tab, 'id' | 'db' | 'schema'>,
+  sql: string,
+  ms: number,
+  error: string,
+) {
+  const now = new Date()
+  w.history.unshift({
+    key: uid(),
+    title: label(id, db, schema),
+    id,
+    db,
+    schema,
+    sql,
+    ms,
+    error,
+    date: now.toLocaleDateString('sv-SE'),
+    time: now.toLocaleTimeString('zh-CN', { hour12: false }),
+  })
+  if (w.history.length > 500) w.history.length = 500
+}
 export function choose(id: string, db?: string, schema?: string) {
   w.schema = profileFor(id)?.kind === 'postgres' ? (schema ?? '') : ''
   w.chosen = id
@@ -376,7 +397,7 @@ export async function closeTabs(tabs: Tab[]) {
   const transactions = targets.filter((t) => t.transaction)
   const warnings = [
     targets.some((t) => t.dirty && t.type === 'query') && '尚未保存的 SQL 会被丢弃。',
-    targets.some((t) => t.dirty && t.type === 'access') && '尚未生成 SQL 的权限变更会被丢弃。',
+    targets.some((t) => t.dirty && t.type === 'access') && '尚未应用的权限变更会被丢弃。',
     targets.some((t) => t.dirty && t.type === 'table') && '尚未提交的表格变更会被丢弃。',
     targets.some((t) => t.dirty && t.type === 'structure') && '尚未生成 SQL 的结构变更会被丢弃。',
     transactions.length > 0 && '未提交的事务会回滚。',

@@ -17,16 +17,29 @@ import {
   X,
 } from '@lucide/vue'
 import type { Account, Tab } from '../types'
-import { activate, closeTabs, newQuery, profileFor, recover, w } from '../work'
-import { isProduction } from '../connections'
+import {
+  activate,
+  closeTabs,
+  notify,
+  profileFor,
+  recordQuery,
+  recover,
+  refreshObjectTabs,
+  uid,
+  w,
+} from '../work'
+import { hasProduction, isProduction } from '../connections'
 import { locked } from '../grants'
 import {
+  pendingEdits,
   permissionIndex,
   permissionPlan,
   relationType,
   supported,
   toggleRight,
+  type AccessChange,
   type AccessRow,
+  type AccessSources,
   type Action,
   type Edits,
   type Relation,
@@ -48,7 +61,11 @@ const scope = computed(() => (pg.value ? t.schema || 'public' : t.db))
 const users = shallowRef<Account[]>([])
 const selected = shallowRef<Account>()
 const schemas = shallowRef<string[]>([])
-const index = shallowRef(permissionIndex([], pg.value))
+const snapshot = shallowRef<{ rows: AccessRow[]; sources?: AccessSources }>({ rows: [] })
+const directOnly = ref(false)
+const index = computed(() =>
+  permissionIndex(snapshot.value.rows, pg.value, directOnly.value ? undefined : snapshot.value.sources),
+)
 const objectName = ref('')
 const object = computed(() => index.value.objects.find((item) => item.name === objectName.value))
 const partial = ref(false)
@@ -62,12 +79,14 @@ const filter = ref('')
 const limit = ref(100)
 const list = ref<HTMLElement>()
 const edits = ref<Edits>(new Map())
-const generated = ref('')
+const confirmation = shallowRef<AccessChange>()
+const applyError = ref('')
 const plan = computed(() =>
   permissionPlan(edits.value.values(), pg.value ? 'postgres' : 'mysql', scope.value),
 )
 const editable = computed(() => online.value && !!profile.value && !profile.value.readOnly)
-const busy = computed(() => loading.value || reading.value)
+const frozen = computed(() => t.busy || !!confirmation.value)
+const busy = computed(() => loading.value || reading.value || frozen.value || w.busy.has(t.id))
 const entryType = computed(() => (byObject.value ? '对象' : noun.value))
 function label([name, host]: Account) {
   return (name || '匿名') + (pg.value ? '' : '@' + host)
@@ -126,7 +145,7 @@ function jump(user: Account, relation: Relation) {
   void changeView(!byObject.value)
 }
 function switchScope(e: Event, schema = false) {
-  if (t.dirty) return
+  if (t.dirty || frozen.value) return
   reset()
   const next = (e.target as HTMLSelectElement).value
   if (schema) t.schema = next
@@ -138,19 +157,80 @@ function switchScope(e: Event, schema = false) {
 }
 function toggle(user: Account, relation: Relation, op: Action) {
   if (!editable.value || busy.value || issue.value || !supported(relation.type, op)) return
+  const right = index.value.rights(user, relation.name)?.get(op)
+  if (right?.via.length) return
   objectName.value = relation.name
   selected.value = user
-  toggleRight(edits.value, user, relation.name, op, !!index.value.rights(user, relation.name)?.has(op))
+  toggleRight(edits.value, user, relation.name, op, !!right?.direct)
 }
 function reset() {
+  confirmation.value = undefined
   edits.value.clear()
-  generated.value = ''
+  applyError.value = ''
   t.confirmClose = false
 }
-function draft() {
-  if (!editable.value || busy.value || issue.value || error.value || !plan.value.sql) return
-  generated.value = plan.value.sql
-  newQuery(generated.value, t.id, t.db, pg.value ? scope.value : '', '权限变更')
+
+async function apply(change?: AccessChange) {
+  const matrix = page.value === 'matrix'
+  if (!editable.value || busy.value || error.value || (matrix && issue.value)) return
+  const command = change ?? { sql: plan.value.sql, schema: pg.value ? scope.value : undefined }
+  if (!command.sql) return
+  applyError.value = ''
+  t.confirmClose = false
+  if (hasProduction(profile.value)) {
+    confirmation.value = command
+    return
+  }
+  await execute(command)
+}
+
+async function execute(command: AccessChange) {
+  const production = hasProduction(profile.value)
+  if (production && command !== confirmation.value) return
+  confirmation.value = undefined
+  if (!editable.value || busy.value) return
+  const { id, db } = t
+  const { sql, schema, created } = command
+  const mode = page.value
+  const total = plan.value.added + plan.value.removed
+  const start = performance.now()
+  t.busy = true
+  let failure = ''
+  try {
+    // Send the exact preview as one script, independent of any query tab's transaction.
+    await run(id, db, { action: 'query', task: uid(), sql, schema, confirmed: true, production })
+  } catch (e) {
+    failure = message(e) || '数据库未返回错误详情'
+    applyError.value = failure
+  } finally {
+    t.busy = false
+    recordQuery({ id, db, schema }, sql, Math.round(performance.now() - start), failure)
+  }
+  if (failure) {
+    // Some statements may have committed. Reload before offering a retry.
+    if (mode === 'matrix') t.refresh++
+    return
+  }
+  if (mode === 'matrix') reset()
+  if (created) {
+    selected.value = created
+    filter.value = ''
+  }
+  if (mode === 'manual' && schema && !t.dirty && schema !== t.schema) {
+    t.schema = schema
+    if (w.current === t.key) activate(t)
+  }
+  page.value = 'matrix'
+  refreshObjectTabs(id, db, sql)
+  // Other pending matrix edits suppress the normal refresh after a form action.
+  if (t.dirty) t.refresh++
+  notify(
+    created
+      ? '已创建' + noun.value + ' ' + label(created)
+      : mode === 'login'
+        ? '已更新登录状态'
+        : '已应用 ' + (mode === 'matrix' ? total : 1) + ' 项权限变更',
+  )
 }
 function discard() {
   reset()
@@ -158,10 +238,21 @@ function discard() {
   void closeTabs([t])
 }
 watch(
-  [plan, generated],
+  plan,
   () => {
-    t.dirty = !!plan.value.sql && plan.value.sql !== generated.value
+    t.dirty = !!plan.value.sql
     t.confirmClose = false
+  },
+  { flush: 'sync' },
+)
+watch([page, scope, online, profile], () => {
+  confirmation.value = undefined
+  applyError.value = ''
+})
+watch(
+  [() => t.refresh, () => t.confirmClose],
+  () => {
+    confirmation.value = undefined
   },
   { flush: 'sync' },
 )
@@ -223,8 +314,9 @@ watch(
   [online, () => t.db, scope, () => t.refresh],
   async ([connected, db, schema], prior, cleanup) => {
     if (!t.dirty) reset()
-    if (db !== prior[1] || schema !== prior[2]) objectName.value = ''
-    index.value = permissionIndex([], pg.value)
+    const changedScope = db !== prior[1] || schema !== prior[2]
+    if (changedScope) objectName.value = ''
+    if (changedScope || !connected) snapshot.value = { rows: [] }
     issue.value = ''
     reading.value = false
     if (!connected || !db || !schema) return
@@ -232,9 +324,24 @@ watch(
     cleanup(() => (stale = true))
     reading.value = true
     try {
-      const rows = await run<AccessRow[]>(t.id, db, { action: 'accessMatrix', schema })
+      const [rows, sources] = await Promise.all([
+        run<AccessRow[]>(t.id, db, { action: 'accessMatrix', schema }),
+        pg.value
+          ? undefined
+          : run<AccessSources>(t.id, db, { action: 'accessSources', schema }).catch(() => ({
+              warning: '无法读取全局、数据库或角色授权，当前仅显示表级直接授权。',
+            })),
+      ])
       if (stale) return
-      index.value = permissionIndex(rows, pg.value)
+      snapshot.value = { rows, sources }
+      if (edits.value.size) {
+        const before = plan.value.added + plan.value.removed
+        edits.value = pendingEdits(edits.value, index.value)
+        const left = plan.value.added + plan.value.removed
+        if (applyError.value && before > left) {
+          applyError.value += '。重新核对后，' + (before - left) + ' 项已生效，剩余 ' + left + ' 项。'
+        }
+      }
       if (!object.value) objectName.value = index.value.objects[0]?.name || ''
     } catch (e) {
       if (!stale) issue.value = message(e)
@@ -248,18 +355,18 @@ watch(
 
 <template>
   <section class="access" aria-label="用户与权限">
-    <div v-if="profile" class="bar access-bar">
+    <div v-if="profile" class="bar access-bar" :inert="frozen">
       <Engine :kind="profile.kind" />
       <strong class="name" :title="profile.name">{{ profile.name }}</strong>
       <span class="muted">/</span>
-      <div class="picker" :title="t.dirty ? '请先生成 SQL 或重置变更' : t.db">
+      <div class="picker" :title="t.dirty ? '请先应用或重置变更' : t.db">
         <Database class="sub" />
         <span class="name">{{ t.db || '选择数据库' }}</span>
         <ChevronDown class="sub" />
         <select
           aria-label="查看授权的数据库"
           :value="t.db"
-          :disabled="!online || t.dirty"
+          :disabled="!online || t.dirty || frozen"
           @change="switchScope($event)"
         >
           <option v-if="!w.databases[t.id]?.includes(t.db)" :value="t.db">
@@ -268,14 +375,14 @@ watch(
           <option v-for="db in w.databases[t.id]" :key="db">{{ db }}</option>
         </select>
       </div>
-      <div v-if="pg" class="picker" :title="t.dirty ? '请先生成 SQL 或重置变更' : scope">
+      <div v-if="pg" class="picker" :title="t.dirty ? '请先应用或重置变更' : scope">
         <Folder class="sub" />
         <span class="name">{{ scope }}</span>
         <ChevronDown class="sub" />
         <select
           aria-label="选择授权模式"
           :value="scope"
-          :disabled="!online || t.dirty"
+          :disabled="!online || t.dirty || frozen"
           @change="switchScope($event, true)"
         >
           <option v-if="!schemas.includes(scope)">{{ scope }}</option>
@@ -289,7 +396,7 @@ watch(
       </span>
       <span class="grow" />
       <button
-        :title="t.dirty ? '请先生成 SQL 或重置变更' : '刷新用户与权限 (F5)'"
+        :title="t.dirty ? '请先应用或重置变更' : '刷新用户与权限 (F5)'"
         aria-label="刷新用户与权限"
         :disabled="t.dirty || busy || !online"
         @click="t.refresh++"
@@ -300,7 +407,7 @@ watch(
       <button
         v-if="!profile.readOnly"
         class="btn"
-        :disabled="!online || loading || !!error || page === 'create'"
+        :disabled="!online || loading || frozen || !!error || page === 'create'"
         @click="createAccount"
       >
         <Plus />
@@ -308,7 +415,7 @@ watch(
       </button>
     </div>
     <div v-if="t.confirmClose" class="line closing" role="alert">
-      <span class="grow">放弃尚未生成 SQL 的权限变更？</span>
+      <span class="grow">放弃尚未应用的权限变更？</span>
       <button class="btn" @click="t.confirmClose = false">取消</button>
       <button class="btn destructive" @click="discard">丢弃并关闭</button>
     </div>
@@ -331,7 +438,7 @@ watch(
         <Info />
         无法读取完整账号列表，当前仅展示登录账号。
       </div>
-      <div class="account-grid">
+      <div class="account-grid" :inert="frozen">
         <div class="members">
           <nav class="segments" aria-label="权限视角">
             <button :aria-pressed="!byObject" :class="{ on: !byObject }" @click="changeView(false)">
@@ -396,7 +503,7 @@ watch(
             </button>
           </template>
         </div>
-        <div v-if="byObject && (issue || reading)" class="center sub">
+        <div v-if="byObject && (issue || (reading && !object))" class="center sub">
           <template v-if="reading">
             <LoaderCircle class="spin" />
             正在读取对象…
@@ -449,7 +556,7 @@ watch(
             <button :aria-pressed="page === 'grants'" @click="page = 'grants'">授权明细</button>
           </nav>
           <template v-if="page === 'matrix'">
-            <div v-if="reading" class="center sub" role="status">
+            <div v-if="reading && !index.objects.length" class="center sub" role="status">
               <LoaderCircle class="spin" />
               正在读取权限…
             </div>
@@ -461,6 +568,8 @@ watch(
             <div v-else-if="!t.db" class="center sub">请先选择数据库</div>
             <PermissionMatrix
               v-else
+              v-model:direct-only="directOnly"
+              :warning="snapshot.sources?.warning"
               :pg
               :readonly="!!profile.readOnly"
               :disabled="busy"
@@ -489,17 +598,30 @@ watch(
             :key="page + JSON.stringify(selected)"
             :account="selected"
             :disabled="busy"
+            @apply="apply($event)"
             @cancel="page = 'matrix'"
           />
         </div>
+      </div>
+      <div v-if="applyError" class="line closing danger apply-error" role="alert">
+        <span class="grow">应用变更出错。{{ applyError }}</span>
+        <button class="icon" title="关闭错误提示" @click="applyError = ''"><X /></button>
+      </div>
+      <div v-if="confirmation" class="line closing" role="alert">
+        <span class="grow">
+          此连接包含生产库，确认在 {{ profile.name }}{{ t.db ? ' / ' + t.db : '' }} 上应用预览中的变更？
+        </span>
+        <button class="btn" @click="confirmation = undefined">取消</button>
+        <button class="btn destructive" @click="execute(confirmation)">确认生产操作</button>
       </div>
       <PermissionPreview
         v-if="editable && page === 'matrix'"
         :pg
         :plan
         :disabled="busy || !!issue"
+        :applying="t.busy"
         @reset="reset"
-        @generate="draft"
+        @apply="apply()"
       />
     </template>
   </section>
@@ -540,6 +662,13 @@ watch(
 }
 .closing {
   background: color-mix(in srgb, var(--amber) 8%, var(--surface));
+}
+.apply-error {
+  background: color-mix(in srgb, var(--red) 6%, var(--surface));
+  max-height: 100px;
+  overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .account-grid {
   display: grid;

@@ -141,7 +141,7 @@ defineExpose({ add })
             <input
               :aria-label="'长度或精度 ' + f.name"
               v-model="f.length"
-              :placeholder="parameterKind(f.type, pg) === 'values' ? '\'a\',\'b\'' : '—'"
+              :placeholder="parameterKind(f.type, pg) === 'values' ? '\'a\',\'b\'' : undefined"
               :title="
                 parameterKind(f.type, pg) === 'values'
                   ? '可选值，如 \'a\',\'b\''
@@ -163,7 +163,6 @@ defineExpose({ add })
           </td>
           <td class="flag">
             <KeyRound v-if="f.original?.pk" class="amber" aria-label="主键" />
-            <span v-else class="muted">—</span>
           </td>
           <td>
             <span v-if="f.original?.generated" class="sub" :title="f.defaultValue || '自动生成'">
@@ -174,7 +173,6 @@ defineExpose({ add })
               :aria-label="'默认值 ' + f.name"
               v-model="f.defaultValue"
               :title="f.defaultValue || 'SQL 表达式，如 0、\'待处理\' 或 CURRENT_TIMESTAMP'"
-              placeholder="—"
               :disabled="!editable || f.dropped"
             />
           </td>
@@ -182,7 +180,6 @@ defineExpose({ add })
             <input
               :aria-label="'注释 ' + f.name"
               :title="!pg && attributesLocked(f) ? mysqlHint : f.comment"
-              placeholder="—"
               v-model="f.comment"
               :disabled="!editable || f.dropped || (!pg && attributesLocked(f))"
             />

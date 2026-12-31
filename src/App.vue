@@ -69,7 +69,7 @@ function key(e: KeyboardEvent) {
     (active.value?.type === 'structure' || active.value?.type === 'access')
   ) {
     e.preventDefault()
-    if (!active.value.dirty && w.online.has(active.value.id)) active.value.refresh++
+    if (!active.value.busy && !active.value.dirty && w.online.has(active.value.id)) active.value.refresh++
     return
   }
   if (e.key === 'Escape' && inDatabase.value) w.panel = ''

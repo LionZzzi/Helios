@@ -544,7 +544,7 @@ test('预览转到独立结构页，跨分类编辑并按顺序预览，重置�
         ['idx_old', 'btree', 'note'],
       ]
     if (r.action === 'browse' && r.group === 'foreignKeys')
-      return [['customer_fk', 'customers', 'customer_id → id']]
+      return [['customer_fk', 'customers', 'customer_id → id'], ['partner_fk']]
     if (r.action === 'ddl') return 'create table orders(id bigint primary key);'
     if (r.action === 'query' || r.action === 'commit') writes.push(r.action)
     return []
@@ -557,6 +557,9 @@ test('预览转到独立结构页，跨分类编辑并按顺序预览，重置�
   const preview = editor.getByLabel('变更 SQL')
   await expect(page.locator('dialog')).toHaveCount(0)
   await expect(editor.getByLabel('表注释')).toHaveValue('订单')
+  const fields = editor.getByRole('table', { name: '字段列表' })
+  await expect(fields.getByPlaceholder(/^[-—]$/)).toHaveCount(0)
+  await expect(fields).not.toContainText(/[-—]/)
   await expect(button('生成变更 SQL')).toBeDisabled()
   await button('索引').click()
   await expect(editor.getByTitle('主键索引')).toBeDisabled()
@@ -587,6 +590,11 @@ test('预览转到独立结构页，跨分类编辑并按顺序预览，重置�
   await expect(preview).toHaveText(sql)
   await button('外键').click()
   await expect(editor).toContainText('customer_fk')
+  await expect(editor.getByRole('row', { name: 'partner_fk' }).getByRole('cell')).toHaveText([
+    'partner_fk',
+    '',
+    '',
+  ])
   await button('DDL').click()
   await expect(editor.getByLabel('DDL 内容')).toContainText('CREATE TABLE')
   await editor.getByTitle('收起 SQL 预览').click()

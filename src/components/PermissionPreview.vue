@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ChevronDown, ChevronUp, Copy, FileCode2, Minus, Plus, RotateCcw } from '@lucide/vue'
+import { Check, ChevronDown, ChevronUp, Copy, LoaderCircle, Minus, Plus, RotateCcw } from '@lucide/vue'
 import { classHighlighter, highlightCode } from '@lezer/highlight'
 import { MySQL, PostgreSQL } from '@codemirror/lang-sql'
 import { copy } from '../work'
@@ -10,8 +10,9 @@ const props = defineProps<{
   plan: ReturnType<typeof permissionPlan>
   pg: boolean
   disabled: boolean
+  applying: boolean
 }>()
-defineEmits<{ reset: []; generate: [] }>()
+defineEmits<{ reset: []; apply: [] }>()
 const expanded = ref(true)
 watch(
   () => !!props.plan.sql,
@@ -59,22 +60,23 @@ const tokens = computed(() => {
       </template>
       <span v-else class="sub">勾选或取消勾选权限后预览变更</span>
       <span class="grow" />
-      <span v-if="plan.sql" class="sub hint">在新查询页核对并执行</span>
+      <span v-if="plan.sql" class="sub hint">应用后自动刷新权限</span>
       <button class="icon" :disabled="!plan.sql" title="复制变更 SQL" @click="copy(plan.sql)">
         <Copy />
       </button>
-      <button :disabled="!plan.sql" title="重置全部变更" @click="$emit('reset')">
+      <button :disabled="!plan.sql || applying" title="重置全部变更" @click="$emit('reset')">
         <RotateCcw />
         重置
       </button>
       <button
         class="btn primary"
         :disabled="!plan.sql || disabled"
-        title="在新查询页中核对并手动执行，多条语句可使用「执行全部 SQL」"
-        @click="$emit('generate')"
+        title="直接执行全部待变更的权限，包括筛选后隐藏的项"
+        @click="$emit('apply')"
       >
-        <FileCode2 />
-        生成变更 SQL
+        <LoaderCircle v-if="applying" class="spin" />
+        <Check v-else />
+        {{ applying ? '应用中…' : '应用变更' }}
       </button>
     </div>
     <pre

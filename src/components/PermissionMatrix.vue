@@ -26,10 +26,13 @@ import {
   type Edits,
   type PermissionIndex,
   type Relation,
+  type Right,
 } from '../permissions'
 
+const directOnly = defineModel<boolean>('directOnly', { required: true })
 const props = defineProps<{
   pg: boolean
+  warning?: string | null
   readonly: boolean
   disabled: boolean
   index: PermissionIndex
@@ -57,16 +60,17 @@ function clearFilters() {
 }
 watch(byObject, clearFilters)
 const noun = computed(() => (byObject.value ? (props.pg ? '角色' : '用户') : '对象'))
+type MatrixRow = {
+  user: Account
+  object: Relation
+  label: string
+  key: string
+  group: string
+  rights?: Map<string, Right>
+  extra: string[]
+}
 const rows = computed(() => {
-  const result: {
-    user: Account
-    object: Relation
-    label: string
-    key: string
-    group: string
-    rights?: Map<string, boolean>
-    extra: string[]
-  }[] = []
+  const result: MatrixRow[] = []
   const needle = term.value.trim().toLowerCase()
   function append(user: Account, object: Relation) {
     const label = byObject.value ? (user[0] || '匿名') + (props.pg ? '' : '@' + user[1]) : object.name
@@ -91,22 +95,60 @@ const groups = computed(() => {
     })
     .filter((g) => g.count > 0)
 })
-const scroll = ref<HTMLElement>()
-watch([term, onlyGranted, () => props.user, () => props.object], () => {
-  limit.value = 100
-  folded.value.clear()
-  if (scroll.value) scroll.value.scrollTop = 0
+const sourceLabels = { global: '全局 (*.*)', database: '当前数据库', table: '表级' }
+const origins = computed(() => {
+  const scopes = new Set<string>()
+  for (const row of rows.value) {
+    if (!row.rights) continue
+    for (const right of row.rights.values()) {
+      for (const { scope, role } of right.via) scopes.add(role ? '登录角色' : sourceLabels[scope])
+    }
+  }
+  return [...scopes].join('、')
 })
-function describe(
-  label: string,
-  op: Action,
-  state: boolean | undefined,
-  granted: boolean,
-  grantable: boolean,
-) {
-  const status =
-    state === true ? '待新增' : state === false ? '待撤销' : granted ? '已直接授权' : '未见直接授权'
-  return [label, op, actions[op], status, grantable && '可转授权'].filter(Boolean).join(' · ')
+const scroll = ref<HTMLElement>()
+watch(
+  [term, onlyGranted, directOnly, () => props.user?.[0], () => props.user?.[1], () => props.object?.name],
+  () => {
+    limit.value = 100
+    folded.value.clear()
+    if (scroll.value) scroll.value.scrollTop = 0
+  },
+)
+function cells(row: MatrixRow) {
+  const changes = props.edits.get(row.key)?.changes
+  return columns.value.map((op) => {
+    const right = row.rights?.get(op)
+    const editable = supported(row.object.type, op)
+    const change = changes?.get(op)
+    const source = right?.via
+      .map(({ scope, role }) => (role ? '角色 ' + role + ' · ' + sourceLabels[scope] : sourceLabels[scope]))
+      .join('、')
+    const status =
+      change === true ? '表级待新增' : change === false ? '表级待撤销' : right?.direct ? '表级直接授权' : ''
+    const title = [
+      row.label,
+      op,
+      actions[op],
+      status,
+      source && '来自' + source,
+      !right && !status && '未见授权',
+      right?.grantable && '可转授权',
+      source && !props.readonly && '切换到「仅表级」可单独编辑表级授权',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return {
+      op,
+      title,
+      source,
+      change,
+      visible: editable || !!right,
+      grantable: right?.grantable,
+      locked: !!source || !editable || props.readonly || props.disabled,
+      checked: !!source || (change ?? !!right?.direct),
+    }
+  })
 }
 </script>
 
@@ -127,14 +169,27 @@ function describe(
         <input type="checkbox" v-model="onlyGranted" />
         仅看已授权
       </label>
+      <label v-if="!pg" class="line sub" title="仅查看和编辑直接授予表或视图的权限">
+        <input type="checkbox" v-model="directOnly" />
+        仅表级
+      </label>
       <span class="grow" />
-      <button v-if="!readonly && !byObject" @click="emit('manual')" title="为目录外的表手动生成 SQL">
+      <button
+        v-if="!readonly && !byObject"
+        :disabled="disabled"
+        @click="emit('manual')"
+        title="手动指定要授权或撤销权限的表"
+      >
         <Plus />
         手动指定表
       </button>
     </div>
+    <div v-if="warning && !directOnly" class="line matrix-note amber" role="status">
+      <Info />
+      {{ warning }}
+    </div>
     <div ref="scroll" class="matrix-scroll">
-      <table aria-label="表和视图的直接授权">
+      <table :aria-label="pg || directOnly ? '表和视图的直接授权' : '表和视图的综合授权'">
         <thead>
           <tr>
             <th scope="col">
@@ -175,46 +230,37 @@ function describe(
                   <Table2 v-else-if="group === '表'" class="green" />
                   <Eye v-else class="violet" />
                   <span class="name">{{ r.label }}</span>
-                  <small
-                    v-if="r.extra.length"
-                    :title="'其他直接授权 · ' + r.extra.join(', ')"
-                    class="extra"
-                  >
+                  <small v-if="r.extra.length" :title="'其他授权 · ' + r.extra.join(', ')" class="extra">
                     +{{ r.extra.length }}
                   </small>
                 </button>
               </th>
-              <td v-for="op of columns" :key="op">
+              <td v-for="cell in cells(r)" :key="cell.op">
                 <label
-                  v-if="supported(r.object.type, op) || r.rights?.has(op)"
+                  v-if="cell.visible"
                   class="right-cell"
                   :class="{
-                    add: edits.get(r.key)?.changes.get(op) === true,
-                    remove: edits.get(r.key)?.changes.get(op) === false,
+                    inherited: cell.source,
+                    add: cell.change === true,
+                    remove: cell.change === false,
                   }"
-                  :title="
-                    describe(
-                      r.label,
-                      op,
-                      edits.get(r.key)?.changes.get(op),
-                      !!r.rights?.has(op),
-                      !!r.rights?.get(op),
-                    )
-                  "
+                  :title="cell.title"
                 >
                   <input
                     type="checkbox"
-                    :disabled="readonly || disabled || !supported(r.object.type, op)"
-                    :aria-label="r.label + ' ' + op"
-                    :checked="edits.get(r.key)?.changes.get(op) ?? !!r.rights?.has(op)"
-                    @change="emit('toggle', r.user, r.object, op)"
+                    :disabled="cell.locked"
+                    :aria-label="r.label + ' ' + cell.op"
+                    :aria-description="cell.source"
+                    :checked="cell.checked"
+                    @change="emit('toggle', r.user, r.object, cell.op)"
                   />
                   <span class="mark">
-                    <Plus v-if="edits.get(r.key)?.changes.get(op) === true" />
-                    <Minus v-else-if="edits.get(r.key)?.changes.get(op) === false" />
-                    <Check v-else-if="r.rights?.has(op)" />
+                    <Check v-if="cell.source" />
+                    <Plus v-else-if="cell.change === true" />
+                    <Minus v-else-if="cell.change === false" />
+                    <Check v-else-if="cell.checked" />
                   </span>
-                  <KeyRound v-if="r.rights?.get(op)" class="can-grant amber" aria-label="可转授权" />
+                  <KeyRound v-if="cell.grantable" class="can-grant amber" aria-label="可转授权" />
                 </label>
                 <span v-else class="muted" title="此类型不提供该项编辑">—</span>
               </td>
@@ -222,6 +268,7 @@ function describe(
                 <button
                   v-if="edits.has(r.key)"
                   class="icon"
+                  :disabled="disabled"
                   :title="'还原 ' + r.label"
                   @click="emit('restore', r.key)"
                 >
@@ -238,21 +285,32 @@ function describe(
         </tbody>
       </table>
       <div v-if="!rows.length" class="center sub">
-        {{ term ? '没有匹配的' + noun : onlyGranted ? '没有可见的直接授权' : '没有可见的' + noun }}
+        {{ term ? '没有匹配的' + noun : onlyGranted ? '没有可见的授权' : '没有可见的' + noun }}
         <button v-if="term || onlyGranted" class="link" @click="clearFilters">清空筛选</button>
       </div>
     </div>
     <div class="line matrix-note sub">
-      <Info />
-      <span>
-        {{
-          pg
-            ? '仅显示表级直接授权。实际权限还可能来自角色继承、PUBLIC 或所有权。'
-            : '仅显示表级直接授权。实际权限还可能来自全局、数据库或角色。'
-        }}
-      </span>
+      <template v-if="pg || directOnly">
+        <Info />
+        <span v-if="pg">仅显示表级直接授权。实际权限还可能来自角色继承、PUBLIC 或所有权。</span>
+        <span v-else>仅显示表级直接授权。撤销表级授权后，其他来源的权限仍然有效。</span>
+      </template>
+      <template v-else>
+        <span class="line">
+          <span class="mark direct"><Check /></span>
+          表级授权
+        </span>
+        <span
+          v-if="origins"
+          class="line"
+          title="悬停在勾选项上查看来源。角色按登录时启用的角色计算，具体会话可能不同。"
+        >
+          <span class="mark inherited"><Check /></span>
+          来自{{ origins }}（只读）
+        </span>
+      </template>
       <span class="grow" />
-      <span class="line">
+      <span class="line key-note">
         <KeyRound class="amber" />
         可转授权
       </span>
@@ -420,6 +478,12 @@ thead small {
 .right-cell input:enabled {
   cursor: pointer;
 }
+.right-cell input:disabled {
+  pointer-events: none;
+}
+.right-cell:has(input:disabled) {
+  cursor: help;
+}
 .right-cell:hover:has(input:enabled) {
   background: var(--hover);
 }
@@ -440,7 +504,8 @@ thead small {
   height: 12px;
   stroke-width: 3;
 }
-input:checked + .mark {
+input:checked + .mark,
+.mark.direct {
   color: var(--surface);
   background: var(--blue);
   border-color: var(--blue);
@@ -463,6 +528,12 @@ input:focus-visible + .mark {
   background: var(--tone);
   border-color: var(--tone);
 }
+.right-cell.inherited .mark,
+.mark.inherited {
+  color: var(--violet);
+  border-color: var(--violet);
+  background: color-mix(in srgb, var(--violet) 10%, var(--surface));
+}
 .right-cell .can-grant {
   position: absolute;
   left: calc(50% + 11px);
@@ -472,7 +543,16 @@ input:focus-visible + .mark {
 .matrix-note {
   font-size: 11px;
 }
-.matrix-note .line {
+.matrix-note .mark {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+.matrix-note .mark svg {
+  width: 10px;
+  height: 10px;
+}
+.matrix-note .key-note {
   white-space: nowrap;
 }
 .center {
@@ -508,7 +588,16 @@ input:focus-visible + .mark {
   }
 }
 @container (max-width:478px) {
-  .matrix-note .line {
+  .matrix-tools {
+    flex-wrap: wrap;
+  }
+  .matrix-tools .search {
+    flex: 1 1 82px;
+  }
+  .matrix-tools .grow {
+    display: none;
+  }
+  .matrix-note .key-note {
     display: none;
   }
   .group button {

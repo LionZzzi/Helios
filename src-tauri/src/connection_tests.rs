@@ -785,7 +785,18 @@ fn access_matrix() -> Output<()> {
             .await?;
             let read = || tree_run(&s, json!({"action":"accessMatrix","schema":schema}));
             let granted = read().await?;
-            tree_sql(&s, &format!("REVOKE UPDATE ON {table} FROM {actor}")).await?;
+            // The permissions panel sends all changes in one confirmed request.
+            let target = format!("{}.{table}", s.profile.kind.quote(schema));
+            let target = if mysql {
+                target
+            } else {
+                format!("TABLE {target}")
+            };
+            tree_run(&s, json!({
+                "action":"query", "task":"access-apply", "confirmed":true,
+                "schema": if mysql { None } else { Some(schema) },
+                "sql":format!("GRANT INSERT ON {target} TO {actor};\nREVOKE UPDATE ON {target} FROM {actor};")
+            })).await?;
             let revoked = read().await?;
             tree_sql(
                 &s,
@@ -805,12 +816,86 @@ fn access_matrix() -> Output<()> {
                 has(&revoked, "SELECT") && !has(&revoked, "UPDATE"),
                 "{revoked}"
             );
+            assert!(
+                revoked
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r[0] == format!("{name}.a") && r[2] == key && r[3] == "INSERT"),
+                "{revoked}"
+            );
             assert!(granted
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|r| r[0] == format!("{name}_v") && r[1] == "VIEW" && r[2].is_null()));
         }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MySQL 8 with helios_check"]
+fn access_sources() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        let s = tree_session(true).await?;
+        let name = format!("access_{}", std::process::id());
+        let user = format!("'{name}'@'%'");
+        let role = format!("'{name}_role'@'%'");
+        let variables = tree_run(
+            &s,
+            json!({"action":"query","task":"fixture","sql":"SELECT @@global.partial_revokes"}),
+        )
+        .await?;
+        let partial = variables["sets"][0]["rows"][0][0] == "1";
+        let pattern = if partial {
+            "helios_check"
+        } else {
+            r"helios\_check"
+        };
+        tree_sql(
+            &s,
+            &format!(
+                "CREATE USER {user}; CREATE ROLE {role};
+            GRANT SELECT, DELETE ON *.* TO {user} WITH GRANT OPTION;
+            GRANT INSERT ON `{pattern}`.* TO {role};
+            GRANT {role} TO {user}; SET DEFAULT ROLE {role} TO {user}"
+            ),
+        )
+        .await?;
+        if partial {
+            tree_sql(&s, &format!("REVOKE DELETE ON helios_check.* FROM {user}")).await?;
+        } else {
+            tree_sql(&s, &format!("GRANT UPDATE ON `helios%`.* TO {role}")).await?;
+        }
+        let read = |scope: &str| tree_run(&s, json!({"action":"accessSources", "schema":scope}));
+        let data = read("helios_check").await?;
+        let other = read("heliosXcheck").await?;
+        tree_sql(&s, &format!("DROP USER {user}; DROP ROLE {role}")).await?;
+        assert!(data["warning"].is_null(), "{data}");
+        let has =
+            |data: &Value, key: &str, row: Value| data[key].as_array().unwrap().contains(&row);
+        assert!(
+            has(&data, "global", json!([user, "SELECT", "YES"])),
+            "{data}"
+        );
+        assert_eq!(
+            has(&data, "global", json!([user, "DELETE", "YES"])),
+            !partial,
+            "{data}"
+        );
+        assert!(has(&other, "global", json!([user, "DELETE", "YES"])));
+        assert!(
+            has(&data, "database", json!([role, "INSERT", "NO"])),
+            "{data}"
+        );
+        assert!(!has(&other, "database", json!([role, "INSERT", "NO"])));
+        assert!(!has(&data, "database", json!([role, "UPDATE", "NO"])));
+        assert_eq!(
+            has(&other, "database", json!([role, "UPDATE", "NO"])),
+            !partial
+        );
+        assert!(has(&data, "roles", json!([user, role, "YES"])), "{data}");
         Ok(())
     })
 }
@@ -938,6 +1023,20 @@ fn tree_restricted_account() -> Output<()> {
                 assert_eq!(accounts["partial"], true);
                 assert_eq!(accounts["accounts"][0][0], name);
                 assert_eq!(accounts["accounts"][0][1], "%");
+                let sources = tree_run(
+                    &restricted,
+                    json!({"action":"accessSources","schema":schema}),
+                )
+                .await?;
+                assert!(
+                    sources["global"].as_array().unwrap().is_empty(),
+                    "{sources}"
+                );
+                assert!(
+                    sources["database"].as_array().unwrap().is_empty(),
+                    "{sources}"
+                );
+                assert!(sources["roles"].as_array().unwrap().is_empty(), "{sources}");
             }
             let grants = tree_run(
                 &restricted,

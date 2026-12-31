@@ -53,6 +53,7 @@ import {
   choose,
   ask,
   label,
+  recordQuery,
   uid,
   notify,
   resize,
@@ -345,19 +346,7 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
     t.busy = false
     task.value = ''
     ms.value = Math.round(performance.now() - start)
-    w.history.unshift({
-      key: uid(),
-      title: label(t.id, t.db, t.schema),
-      id: t.id,
-      db: t.db,
-      schema: t.schema,
-      sql: text,
-      date: new Date().toLocaleDateString('sv-SE'),
-      time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      ms: ms.value,
-      error: error.value,
-    })
-    if (w.history.length > 500) w.history.length = 500
+    recordQuery(t, text, ms.value, error.value)
   }
 }
 function save() {

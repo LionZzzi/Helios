@@ -149,6 +149,10 @@
 .editor .cm-activeLineGutter {
   background: var(--hover);
 }
+/* CodeMirror paints the selection underneath the text lines. */
+.editor:has(.cm-selectionBackground) .cm-activeLine {
+  background: transparent;
+}
 .editor .cm-activeLineGutter {
   color: var(--fg);
 }
@@ -171,7 +175,7 @@
 }
 .editor .cm-selectionBackground,
 .editor .cm-focused .cm-selectionBackground {
-  background: var(--select) !important;
+  background: color-mix(in srgb, var(--blue) 18%, var(--select)) !important;
 }
 .editor .cm-tooltip,
 .editor .cm-panels {

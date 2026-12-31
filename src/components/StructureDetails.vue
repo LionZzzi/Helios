@@ -123,9 +123,9 @@ defineExpose({ add })
             </button>
           </td>
           <td>{{ r.label }}</td>
-          <td>{{ r.ty || '—' }}</td>
+          <td>{{ r.ty }}</td>
           <td>
-            <code>{{ r.detail || r.comment || '—' }}</code>
+            <code>{{ r.detail || r.comment }}</code>
           </td>
         </tr>
         <template v-if="indexes && editable">

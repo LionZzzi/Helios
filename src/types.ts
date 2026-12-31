@@ -104,6 +104,7 @@ export type Request =
   | { action: 'objects'; schema: string; group: RelationGroup; offset: number }
   | { action: 'accounts' }
   | { action: 'accessMatrix'; schema: string }
+  | { action: 'accessSources'; schema: string }
   | { action: 'grants'; name: string; host: string }
   | { action: 'findObjects'; term: string; offset: number }
   | { action: 'browse'; group: MetadataGroup; schema: string; parent: string; offset: number }

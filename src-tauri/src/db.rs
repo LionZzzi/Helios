@@ -35,6 +35,9 @@ pub enum Request {
     AccessMatrix {
         schema: String,
     },
+    AccessSources {
+        schema: String,
+    },
     Grants {
         name: String,
         #[serde(default)]
@@ -499,6 +502,7 @@ impl Database {
         let list = match request {
             Request::Accounts => return self.accounts().await,
             Request::AccessMatrix { schema } => tree::access_matrix(k, &schema),
+            Request::AccessSources { schema } => return self.access_sources(&schema).await,
             Request::Grants { name, host } => return self.grants(&name, &host).await,
             Request::Databases if mysql => "SHOW DATABASES".to_owned(),
             Request::Databases => "SELECT datname FROM pg_database WHERE datallowconn

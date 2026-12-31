@@ -84,6 +84,32 @@ test('执行当前 SQL、选区、写入确认、历史和收藏', async ({ page
   await page.getByTitle('SQL 库 (⌘⇧L)', { exact: true }).click()
   await expect(page.locator('.saved')).toContainText('名称变更.sql')
 })
+test('拖选中间一条 SQL 时选区可见，运行按钮和快捷键只执行选中内容', async ({ page }) => {
+  const queries: string[] = []
+  await connectTestSession(page, (request) => {
+    if (request.action !== 'query') return []
+    queries.push(request.sql)
+    return { columns: [{ name: 'value', ty: 'int' }], rows: [['2']], affected: 0 }
+  })
+  await page.getByRole('banner').getByText('新建查询').click()
+  const editor = page.getByLabel('SQL 编辑器')
+  const selected = 'SELECT 2 AS value'
+  await editor.click()
+  await page.keyboard.insertText(`SELECT 1;\n${selected};\nSELECT 3;`)
+  const middle = editor.locator('.cm-line').nth(1)
+  await middle.dragTo(middle, { sourcePosition: { x: 1, y: 8 } })
+  await expect(page.locator('.cm-selectionBackground')).toBeVisible()
+  await expect(middle).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await page.getByTitle('运行选中内容或当前语句 (⌘↵)').click()
+  await expect(page.locator('.results tbody')).toBeVisible()
+  expect(queries).toEqual([selected + ';'])
+  // Exclude the semicolon to distinguish the selection from the full statement.
+  await editor.press('Shift+ArrowLeft')
+  await editor.press('Meta+Enter')
+  await expect.poll(() => queries).toEqual([selected + ';', selected])
+  await editor.press('ArrowRight')
+  await expect(middle).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+})
 test('修改、回滚、预览、提交、新增、删除和刷新', async ({ page }) => {
   await openWorkspace(page)
   await page.locator('.tree-row').getByText('codes', { exact: true }).click()
