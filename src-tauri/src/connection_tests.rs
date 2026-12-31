@@ -115,6 +115,22 @@ async fn exercise(mysql: bool) -> Output<()> {
         schema: schema.clone(),
         name: object.to_owned(),
     };
+    let columns = |target: &str, structure: bool| {
+        s.handle(
+            name.clone(),
+            Request::Columns {
+                table: object(target),
+                structure,
+            },
+        )
+    };
+    let editable = columns(&table, true).await?;
+    assert_eq!(editable["columns"], columns(&table, false).await?);
+    assert_eq!(editable["view"], false);
+    assert_eq!(editable["mysqlDdl"].is_string(), mysql);
+    let preview = columns(&view, true).await?;
+    assert_eq!(preview["view"], true);
+    assert!(preview["mysqlDdl"].is_null());
     let downstream = s
         .handle(
             name.clone(),

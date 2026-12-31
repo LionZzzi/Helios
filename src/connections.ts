@@ -10,7 +10,7 @@ export const blankProfile = (id: string): Profile => ({
   user: 'root',
   database: '',
   remember: false,
-  tls: true,
+  tls: false,
   connectTimeout: 10,
   queryTimeout: 90,
   idleTimeout: 600,
@@ -68,8 +68,7 @@ export function parseUrl(raw: string) {
     throw Error('支持 MySQL、PostgreSQL 连接 URL，特殊字符请先编码。')
   const params = new Map<string, string>()
   url.searchParams.forEach((v, k) => params.set(k.toLowerCase().replaceAll('-', ''), v))
-  const tlsMode = params.get('sslmode') ?? params.get('usessl') ?? params.get('ssl') ?? ''
-  const tls = !/^(?:false|disabled?|off|0)$/i.test(tlsMode)
+  const tlsMode = params.get('sslmode') ?? params.get('usessl') ?? params.get('ssl')
   const host = decodeURIComponent(url.hostname.replace(/^\[|\]$/g, ''))
   const port = Number(url.port || (kind === 'mysql' ? 3306 : 5432))
   if (!port) throw Error('端口号无效')
@@ -80,7 +79,7 @@ export function parseUrl(raw: string) {
     database: decodeURIComponent(url.pathname.slice(1)),
     user: decodeURIComponent(url.username) || params.get('user') || params.get('username') || '',
     schema: kind === 'postgres' ? (params.get('currentschema') ?? '') : '',
-    tls,
+    ...(tlsMode === undefined ? {} : { tls: !/^(?:false|disabled?|off|0)$/i.test(tlsMode) }),
   }
   const password = decodeURIComponent(url.password) || params.get('password') || ''
   const ignored = Array.from(params.keys()).filter(

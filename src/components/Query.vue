@@ -80,15 +80,18 @@ const t = props.tab
 const editor = ref<HTMLDivElement>(),
   wrap = ref<HTMLElement>(),
   height = ref(49),
+  planHeight = ref(30),
   resultOpen = ref(true)
 const results = ref<Grid[]>([]),
   selected = ref(0),
   plan = ref(false),
   showPlan = ref(false),
+  planExpanded = ref(false),
   task = ref(''),
   stopping = ref(false)
 const omitted = ref(0)
 const result = computed(() => results.value[selected.value])
+const fullPlan = computed(() => showPlan.value && resultOpen.value && planExpanded.value && !t.busy)
 const runningTx = computed(() => !!t.transaction)
 const locked = computed(() => runningTx.value || t.busy)
 const ms = ref(0),
@@ -145,7 +148,7 @@ function resetResult() {
   omitted.value = 0
   results.value = []
   selected.value = 0
-  plan.value = showPlan.value = false
+  plan.value = showPlan.value = planExpanded.value = false
 }
 watch(() => t.resultVersion, resetResult)
 const production = computed(() => isProduction(profile.value, t.db))
@@ -329,6 +332,7 @@ async function execute(mode: 'current' | 'all' | 'plan' = 'current') {
     const sets = 'sets' in data ? data.sets : [data]
     results.value = sets.map((g) => ({ ...g, sql: g.sql || text }))
     plan.value = showPlan.value = mode === 'plan'
+    planExpanded.value = false
     selected.value = 0
     if (confirmed && !t.transaction) {
       refreshTables(t.id, t.db)
@@ -392,9 +396,10 @@ async function format() {
   }
 }
 function split(e: PointerEvent) {
+  const size = showPlan.value ? planHeight : height
   const h = wrap.value!.clientHeight,
-    start = height.value
-  resize(e, (_, dy) => (height.value = Math.min(82, Math.max(18, start + (dy / h) * 100))))
+    start = size.value
+  resize(e, (_, dy) => (size.value = Math.min(82, Math.max(18, start + (dy / h) * 100))))
 }
 function switchConnection(e: Event) {
   t.id = (e.target as HTMLSelectElement).value
@@ -606,9 +611,14 @@ onBeforeUnmount(() => {
         </select>
       </div>
     </div>
-    <div ref="editor" class="editor" :style="{ height: height + '%' }" />
+    <div
+      v-show="!fullPlan"
+      ref="editor"
+      class="editor"
+      :style="{ height: (showPlan ? planHeight : height) + '%' }"
+    />
     <div class="bar result-bar">
-      <i class="handle y" v-if="resultOpen" @pointerdown="split" />
+      <i class="handle y" v-if="resultOpen && !fullPlan" @pointerdown="split" />
       <span class="sub">{{ t.transaction ? '手动事务' : '数据表' }}</span>
       <i class="divider" />
       <span v-if="omitted" class="amber" title="仅保留前 512 组执行结果">另有 {{ omitted }} 组未显示</span>
@@ -655,7 +665,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <Transition name="results">
-      <div v-if="resultOpen" class="result-content">
+      <div v-if="resultOpen" class="result-content" :style="{ minHeight: showPlan ? '160px' : undefined }">
         <div v-if="t.busy" class="center sub">
           <LoaderCircle class="spin" />
           执行中…
@@ -667,7 +677,6 @@ onBeforeUnmount(() => {
           </p>
           <pre>{{ error }}</pre>
         </div>
-        <ExecutionPlan v-else-if="showPlan && result" :grid="result" />
         <div v-else-if="selected === -1" class="summary">
           <table class="info">
             <thead>
@@ -688,7 +697,10 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
         </div>
-        <DataGrid v-else-if="result" :key="selected" :tab="t" :result="result" :query-ms="ms" />
+        <template v-else-if="result">
+          <ExecutionPlan v-if="plan" v-show="showPlan" v-model:expanded="planExpanded" :grid="result" />
+          <DataGrid v-if="!showPlan" :key="selected" :tab="t" :result="result" :query-ms="ms" />
+        </template>
         <div v-else class="center sub">
           <SquareTerminal />
           按 ⌘↵ 执行选中内容或当前语句

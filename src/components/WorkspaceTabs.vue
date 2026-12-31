@@ -16,6 +16,7 @@ import {
   RefreshCw,
   SquarePen,
   Table2,
+  TableProperties,
   X,
 } from '@lucide/vue'
 import { isProduction } from '../connections'
@@ -147,6 +148,7 @@ onBeforeUnmount(() => {
       >
         <LoaderCircle v-if="t.busy" class="spin" />
         <CodeXml v-else-if="t.type === 'query'" class="blue" />
+        <TableProperties v-else-if="t.type === 'structure'" class="violet" />
         <Table2 v-else class="green" />
         <span class="env-tag" v-if="isProduction(profileFor(t.id), t.db)">生产</span>
         <LockKeyhole v-if="profileFor(t.id)?.readOnly" class="amber" />
@@ -207,7 +209,7 @@ onBeforeUnmount(() => {
           @click="target.refresh++"
         >
           <RefreshCw />
-          刷新数据
+          {{ target.type === 'structure' ? '刷新结构' : '刷新数据' }}
         </button>
         <button role="menuitem" @click="copy(target.table.name)">
           <Copy />

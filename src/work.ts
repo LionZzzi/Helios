@@ -44,6 +44,7 @@ type LineageSource =
   | { mode: 'sql'; sql: string }
   | { mode: 'upstream'; sql: string; definitions: boolean }
   | { mode: 'dependencies'; object: Table }
+export type DdlTarget = { profile: Profile; db: string; table: Table }
 export const w = reactive({
   profiles: stored<Profile[]>('profiles', []),
   recentIds: stored<string[]>('recentIds', []),
@@ -57,7 +58,6 @@ export const w = reactive({
   servers: {} as Record<string, ServerInfo>,
   lost: new Set<string>(),
   dark: stored('dark', false),
-  moduleLabels: stored('moduleLabels', true),
   lineageFlow: stored<boolean | null>('lineageFlow', null),
   lineageHideCtes: stored('lineageHideCtes', false),
   lineageCatalogOpen: stored('lineageCatalogOpen', false),
@@ -73,7 +73,8 @@ export const w = reactive({
   sidebar: true,
   leftWidth: stored('leftWidth', 232),
   rightWidth: stored('rightWidth', 285),
-  panel: '' as '' | 'history' | 'library',
+  ddlWidth: stored('ddlWidth', 440),
+  panel: '' as '' | 'history' | 'library' | DdlTarget,
   tabs: [] as Tab[],
   current: '',
   chosen: '',
@@ -103,12 +104,12 @@ for (const k of [
   'keepHistory',
   'keepDrafts',
   'dark',
-  'moduleLabels',
   'lineageFlow',
   'lineageHideCtes',
   'lineageCatalogOpen',
   'leftWidth',
   'rightWidth',
+  'ddlWidth',
 ] as const) {
   watch(
     () => w[k],
@@ -133,7 +134,10 @@ if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
         t &&
         !(retired && t.id === retiredId) &&
         typeof t.sql === 'string' &&
-        (t.type === 'query' || (t.type === 'table' && t.table && w.profiles.some((p) => p.id === t.id))),
+        (t.type === 'query' ||
+          ((t.type === 'table' || t.type === 'structure') &&
+            t.table &&
+            w.profiles.some((p) => p.id === t.id))),
     )
     .map((t) => ({
       key: t.key,
@@ -318,12 +322,17 @@ export function duplicateQuery(t: Tab) {
     dirty: !!t.sql,
   })
 }
-export function openTable(id: string, db: string, table: Table) {
+export function openTable(id: string, db: string, table: Table, type: 'table' | 'structure' = 'table') {
   const match = w.tabs.find(
-    (t) => t.id === id && t.db === db && t.table?.schema === table.schema && t.table.name === table.name,
+    (t) =>
+      t.type === type &&
+      t.id === id &&
+      t.db === db &&
+      t.table?.schema === table.schema &&
+      t.table.name === table.name,
   )
   if (match) return activate(match)
-  add({ ...tab(id, db, table.name), table, type: 'table' })
+  add({ ...tab(id, db, table.name), table, type })
 }
 export function openSnippet(s: Snippet) {
   s.openCount = (s.openCount ?? 0) + 1
@@ -331,7 +340,10 @@ export function openSnippet(s: Snippet) {
   newQuery(s.sql, s.id, s.db, s.schema ?? '', s.title + '.sql')
 }
 export function tabTitle(t: Tab) {
-  if (t.table) return t.table.name + '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')
+  if (t.table) {
+    const name = t.table.name + '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')
+    return t.type === 'structure' ? '结构 · ' + name : name
+  }
   return t.title + (t.db ? '@' + t.db : '') + (t.schema ? '.' + t.schema : '')
 }
 export async function closeTabs(tabs: Tab[]) {
@@ -339,10 +351,16 @@ export async function closeTabs(tabs: Tab[]) {
   const targets = w.tabs.filter((t) => keys.has(t.key))
   if (!targets.length) return
   if (targets.some((t) => t.busy)) return notify('操作进行中，请稍后关闭')
+  if (targets.length === 1 && targets[0].type === 'structure' && targets[0].dirty) {
+    activate(targets[0])
+    targets[0].confirmClose = true
+    return
+  }
   const transactions = targets.filter((t) => t.transaction)
   const warnings = [
     targets.some((t) => t.dirty && !t.table) && '尚未保存的 SQL 会被丢弃。',
-    targets.some((t) => t.dirty && t.table) && '尚未提交的表格变更会被丢弃。',
+    targets.some((t) => t.dirty && t.type === 'table') && '尚未提交的表格变更会被丢弃。',
+    targets.some((t) => t.dirty && t.type === 'structure') && '尚未生成 SQL 的结构变更会被丢弃。',
     transactions.length > 0 && '未提交的事务会回滚。',
   ].filter(Boolean)
   if (warnings.length) {
@@ -476,7 +494,7 @@ export async function stop(id: string, keepQueries = false) {
   }
   if (related.some((t) => t.transaction || (t.dirty && (!keepQueries || t.table)))) {
     const note = keepQueries
-      ? '未提交的事务和表格变更将回滚，SQL 草稿保留。'
+      ? '未提交的事务将回滚，表格和结构变更将丢弃，SQL 草稿保留。'
       : '连接相关的标签页将关闭，未保存的修改将丢弃，未提交的事务将回滚。'
     if (!(await ask('确认断开连接？', note, '断开连接', undefined, true))) return false
   }

@@ -528,24 +528,6 @@ table {
   width: 78px;
   font-size: 11px;
 }
-.info {
-  width: 100%;
-  font-size: 12px;
-}
-.info td,
-.info th {
-  text-align: left;
-  padding: 8px;
-  white-space: nowrap;
-  border-bottom: 1px solid var(--line);
-}
-.info th {
-  background: var(--hover);
-}
-.info svg {
-  width: 12px;
-  margin-right: 5px;
-}
 .change {
   border-top: 1px solid var(--line);
   padding: 9px 2px;

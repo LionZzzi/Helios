@@ -13,7 +13,8 @@ for (const kind of ['mysql', 'postgres'] as const) {
           invoke: async (command: string, args: Record<string, any>) => {
             if (command.startsWith('plugin:') || command === 'disconnect') return
             if (command === 'connect') {
-              if (!args.profile?.tls || args.profile.database !== 'shop') throw Error('连接字段丢失')
+              if (args.profile?.tls !== false || args.profile.database !== 'shop')
+                throw Error('连接字段异常')
               if (args.test && args.password !== 'dummy') throw Error('密码参数丢失')
               return
             }
@@ -57,6 +58,7 @@ for (const kind of ['mysql', 'postgres'] as const) {
     await page.goto('/')
     await page.locator('.shortcuts').getByText('新建连接').click()
     if (kind === 'postgres') await page.getByText('PostgreSQL', { exact: true }).click()
+    await expect(page.locator('.conn .flags')).toContainText('未加密')
     await page.getByPlaceholder('我的数据库').fill(kind + '-dev')
     await page.getByPlaceholder(/连接后选择|默认 postgres/).fill('shop')
     await page.getByPlaceholder('输入密码').fill('dummy')
@@ -95,3 +97,23 @@ for (const kind of ['mysql', 'postgres'] as const) {
     expect(await page.pageErrors()).toEqual([])
   })
 }
+
+test('连接 URL 仅在明确指定 SSL 时更改 TLS 设置', async ({ page }) => {
+  await page.goto('/')
+  await page.locator('.shortcuts').getByText('新建连接').click()
+  const flags = page.locator('.conn .flags')
+  const parse = async (url: string) => {
+    await page.getByLabel('连接 URL').fill(url)
+    await page.getByText('解析', { exact: true }).click()
+  }
+  await parse('mysql://reader@db.test/shop')
+  await expect(flags).toHaveText('未加密')
+  await parse('jdbc:mysql://db.test/shop?useSSL=true')
+  await expect(flags).toHaveText('TLS')
+  await parse('mysql://reader@db.test/shop')
+  await expect(flags).toHaveText('TLS')
+  await parse('postgresql://reader@pg.test/shop?sslmode=disable')
+  await expect(flags).toHaveText('未加密')
+  await parse('postgresql://reader@pg.test/shop?sslmode=verify-full')
+  await expect(flags).toHaveText('TLS')
+})

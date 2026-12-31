@@ -138,11 +138,17 @@ const term = ref('')
 const { allDatabases, results, fetchPage, searchNodes } = useTreeSearch(term, roots)
 const closed = ref(new Set<string>())
 const menu = ref<{ p: Profile; x: number; y: number; n?: Node }>()
+const menuEl = ref<HTMLElement>()
+const sqlTrigger = ref<HTMLButtonElement>()
+const sqlMenu = ref<HTMLElement>()
+const sqlOpen = ref(false)
+const selectTemplate = { SELECT: Search }
+const tableTemplates = { ...selectTemplate, INSERT: Plus, UPDATE: SquarePen, DELETE: Trash2 }
+let sqlCloseTimer: number | undefined
 const draftGroup = ref<{ path: string; name: string }>()
 const manage = ref(''),
   groupName = ref(''),
   onlyOnline = ref(false)
-const ddl = ref('')
 type DragItem = Profile | string // A connection or the full path of a group.
 const dragged = ref<DragItem>()
 const over = ref<DragItem>()
@@ -152,9 +158,14 @@ const tree = ref<HTMLElement>()
 const exporting = ref<{ p: Profile; n: Node; data: boolean }>()
 const details = ref<{ p: Profile; n: Node; text: string }>()
 const accounts = ref<Profile>()
-const browser = ref<{ p: Profile; n: Node; editing: boolean }>()
-function browse(p: Profile, n: Node, editing = false) {
-  browser.value = { p, n, editing }
+const browser = ref<{ p: Profile; n: Node }>()
+function browse(p: Profile, n: Node) {
+  browser.value = { p, n }
+}
+function editStructure(p: Profile, n: Node) {
+  if (n.kind !== 'table' || p.readOnly || !w.online.has(p.id)) return
+  browser.value = undefined
+  openTable(p.id, n.db, { name: n.label, schema: n.schema }, 'structure')
 }
 function openFromBrowser(n: Node) {
   const p = browser.value!.p
@@ -181,7 +192,42 @@ async function editView(p: Profile, n: Node) {
     notify(message(e), true)
   }
 }
+async function openSqlMenu(focus = false) {
+  clearTimeout(sqlCloseTimer)
+  sqlOpen.value = true
+  await nextTick()
+  const panel = sqlMenu.value
+  const anchor = sqlTrigger.value?.getBoundingClientRect()
+  if (!panel || !anchor) return
+  const left =
+    anchor.right + panel.offsetWidth <= innerWidth - 6 ? anchor.right : anchor.left - panel.offsetWidth
+  panel.style.left = Math.max(6, left) + 'px'
+  panel.style.top = Math.max(6, Math.min(anchor.top - 5, innerHeight - panel.offsetHeight - 6)) + 'px'
+  if (focus) panel.querySelector('button')?.focus({ preventScroll: true })
+}
+function closeSqlMenu() {
+  clearTimeout(sqlCloseTimer)
+  if (sqlMenu.value?.contains(document.activeElement)) sqlTrigger.value?.focus({ preventScroll: true })
+  sqlOpen.value = false
+}
+function leaveSqlMenu() {
+  // Allow a diagonal pointer path from the trigger to the last item.
+  sqlCloseTimer = window.setTimeout(closeSqlMenu, 180)
+}
+function moveInMenu(step: number) {
+  const panel = sqlMenu.value?.contains(document.activeElement) ? sqlMenu.value : menuEl.value
+  if (!panel) return
+  if (panel === menuEl.value) closeSqlMenu()
+  const items = Array.from(
+    panel.querySelectorAll<HTMLButtonElement>(':scope > button:enabled, :scope > .sql-entry > button'),
+  )
+  const current = items.indexOf(document.activeElement as HTMLButtonElement)
+  const index =
+    current < 0 ? (step > 0 ? 0 : items.length - 1) : (current + step + items.length) % items.length
+  items[index]?.focus()
+}
 function hide() {
+  closeSqlMenu()
   menu.value = undefined
 }
 function outside(event: PointerEvent) {
@@ -189,7 +235,9 @@ function outside(event: PointerEvent) {
 }
 function escape(event: KeyboardEvent) {
   if (event.key === 'Escape' && menu.value) {
-    hide()
+    if (sqlOpen.value) closeSqlMenu()
+    else hide()
+    event.preventDefault()
     event.stopPropagation()
   }
 }
@@ -197,14 +245,19 @@ onMounted(() => {
   window.addEventListener('click', hide)
   window.addEventListener('pointerdown', outside, true)
   window.addEventListener('keydown', escape, true)
+  window.addEventListener('blur', hide)
+  window.addEventListener('resize', hide)
 })
 onBeforeUnmount(() => {
+  clearTimeout(sqlCloseTimer)
   window.removeEventListener('click', hide)
   window.removeEventListener('pointerdown', outside, true)
   window.removeEventListener('keydown', escape, true)
+  window.removeEventListener('blur', hide)
+  window.removeEventListener('resize', hide)
 })
-const menuEl = ref<HTMLElement>()
 function context(e: MouseEvent, p: Profile, n?: Node) {
+  closeSqlMenu()
   menu.value = {
     p,
     n,
@@ -212,8 +265,10 @@ function context(e: MouseEvent, p: Profile, n?: Node) {
     y: e.clientY,
   }
   void nextTick(() => {
-    if (menu.value && menuEl.value)
+    if (menu.value && menuEl.value) {
       menu.value.y = Math.max(4, Math.min(e.clientY, window.innerHeight - menuEl.value.offsetHeight - 6))
+      menuEl.value.focus({ preventScroll: true })
+    }
   })
 }
 async function build(p: Profile, previous?: Node[]) {
@@ -249,6 +304,7 @@ watch(
         if (browser.value?.p.id === id) browser.value = undefined
         if (exporting.value?.p.id === id) exporting.value = undefined
         if (details.value?.p.id === id) details.value = undefined
+        if (typeof w.panel === 'object' && w.panel.profile.id === id) w.panel = ''
         if (menu.value?.p.id === id) hide()
       }
     for (const p of profiles.value) if (ids.includes(p.id) && !roots.value[p.id]) build(p)
@@ -546,14 +602,10 @@ function pathOf(p: Profile, n: Node) {
   const q = (s: string) => quoted(p.kind, s)
   return q(n.schema) + '.' + q(n.parent || n.label)
 }
-async function definition(p: Profile, n: Node) {
-  try {
-    ddl.value = await run<string>(p.id, n.db, { action: 'ddl', table: { name: n.label, schema: n.schema } })
-  } catch (e) {
-    notify(message(e), true)
-  }
+function definition(profile: Profile, n: Node) {
+  w.panel = { profile, db: n.db, table: { name: n.label, schema: n.schema } }
 }
-async function template(p: Profile, n: Node, action: string) {
+async function template(p: Profile, n: Node, action: keyof typeof tableTemplates) {
   const path = pathOf(p, n)
   if (action === 'SELECT') return queryAt(p, n, 'SELECT * FROM ' + path + ' LIMIT 100;')
   try {
@@ -872,7 +924,14 @@ function lineage(p: Profile, n: Node, dependencies = false) {
         class="menu db-menu"
         ref="menuEl"
         v-if="menu"
+        tabindex="-1"
         :style="{ top: menu.y + 'px', left: menu.x + 'px' }"
+        @keydown.up.prevent="moveInMenu(-1)"
+        @keydown.down.prevent="moveInMenu(1)"
+        @keydown.left.prevent="closeSqlMenu"
+        @keydown.tab="hide"
+        @scroll.self="closeSqlMenu"
+        @contextmenu.prevent
       >
         <template v-if="menu.n">
           <button v-if="menu.n.kind !== 'users'" @click="queryAt(menu.p, menu.n)">
@@ -915,7 +974,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             </button>
             <button
               v-if="menu.n.kind === 'table' && !menu.p.readOnly"
-              @click="browse(menu.p, menu.n, true)"
+              @click="editStructure(menu.p, menu.n)"
             >
               <SquarePen />
               编辑结构
@@ -943,16 +1002,40 @@ function lineage(p: Profile, n: Node, dependencies = false) {
               分析血缘
             </button>
             <hr />
-            <button
-              v-for="action of menu.n.kind !== 'table' || menu.p.readOnly
-                ? ['SELECT']
-                : ['SELECT', 'INSERT', 'UPDATE', 'DELETE']"
-              :key="action"
-              @click="template(menu.p, menu.n!, action)"
-            >
-              <FileText />
-              生成 {{ action }}
-            </button>
+            <div class="sql-entry" @mouseenter="openSqlMenu()" @mouseleave="leaveSqlMenu">
+              <button
+                ref="sqlTrigger"
+                aria-haspopup="menu"
+                :aria-expanded="sqlOpen"
+                :aria-controls="sqlOpen ? 'sql-templates' : undefined"
+                @click.stop="openSqlMenu(true)"
+                @keydown.right.prevent="openSqlMenu(true)"
+              >
+                <FileText />
+                生成 SQL
+                <ChevronRight class="submenu-arrow" />
+              </button>
+              <div
+                v-if="sqlOpen"
+                id="sql-templates"
+                ref="sqlMenu"
+                class="menu sql-menu"
+                role="menu"
+                aria-label="生成 SQL"
+              >
+                <button
+                  v-for="(icon, action) in menu.n.kind === 'table' && !menu.p.readOnly
+                    ? tableTemplates
+                    : selectTemplate"
+                  :key="action"
+                  role="menuitem"
+                  @click="template(menu.p, menu.n!, action)"
+                >
+                  <component :is="icon" />
+                  {{ action }}
+                </button>
+              </div>
+            </div>
           </template>
           <hr />
           <button v-if="canPin(menu.n)" @click="togglePin(menu.p, menu.n)">
@@ -1070,7 +1153,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
       v-if="browser && w.online.has(browser.p.id)"
       :profile="browser.p"
       :node="browser.n"
-      :editing="browser.editing"
+      @edit="editStructure(browser.p, browser.n)"
       @open="openFromBrowser"
       @close="browser = undefined"
     />
@@ -1099,16 +1182,6 @@ function lineage(p: Profile, n: Node, dependencies = false) {
           复制
         </button>
         <button class="btn primary" @click="details = undefined">关闭</button>
-      </footer>
-    </Modal>
-    <Modal v-if="ddl" title="查看 DDL" :width="710" @close="ddl = ''">
-      <pre class="preview">{{ ddl }}</pre>
-      <footer>
-        <button class="btn" @click="copy(ddl)">
-          <Copy />
-          复制 DDL
-        </button>
-        <button class="btn primary" @click="ddl = ''">关闭</button>
       </footer>
     </Modal>
   </aside>
@@ -1214,6 +1287,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
 }
 .db-menu {
   width: 192px;
+  outline: none;
   max-height: calc(100vh - 12px);
   overflow: auto;
 }
@@ -1223,5 +1297,17 @@ function lineage(p: Profile, n: Node, dependencies = false) {
 }
 .db-menu svg {
   width: 14px;
+}
+.sql-entry > button[aria-expanded='true'] {
+  background: var(--active);
+}
+.submenu-arrow {
+  margin-left: auto;
+  color: var(--sub);
+}
+.sql-menu {
+  width: 132px;
+  max-height: calc(100vh - 12px);
+  overflow: auto;
 }
 </style>

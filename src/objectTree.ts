@@ -109,8 +109,9 @@ export function scopeGroups(pg: boolean): Group[] {
     ? ['tables', 'views', 'materialized', 'procedures', 'functions', 'aggregates', 'sequences', 'types']
     : ['tables', 'views', 'procedures', 'functions', 'triggers', 'events', 'queries']
 }
-export function tableGroups(table: boolean): Group[] {
-  const items: Group[] = ['columns']
+export type TableDetail = 'indexes' | 'foreignKeys' | 'constraints' | 'triggers' | 'partitions'
+export function tableGroups(table: boolean): ('columns' | TableDetail)[] {
+  const items: ('columns' | TableDetail)[] = ['columns']
   if (table) {
     items.push('indexes', 'foreignKeys', 'constraints', 'triggers', 'partitions')
   }

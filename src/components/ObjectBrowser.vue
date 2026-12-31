@@ -26,14 +26,13 @@ import {
   nodeId,
   canPin,
 } from '../objectTree'
-import type { Profile, Column, Grid } from '../types'
+import type { Profile, Grid } from '../types'
 import { message, run } from '../api'
 import Modal from './Modal.vue'
 import ExportGrid from './ExportGrid.vue'
-import StructureChanges from './StructureChanges.vue'
 
-const props = defineProps<{ profile: Profile; node: Node; editing: boolean }>()
-const emit = defineEmits<{ close: []; open: [n: Node] }>()
+const props = defineProps<{ profile: Profile; node: Node }>()
+const emit = defineEmits<{ close: []; open: [n: Node]; edit: [] }>()
 const p = props.profile,
   n = props.node,
   pg = p.kind === 'postgres',
@@ -46,16 +45,12 @@ const groups = computed<Group[]>(() => {
   if (scope && !schema.value) return ['extensions', 'eventTriggers', 'queries']
   return scopeGroups(pg)
 })
-const group = ref<Group>(
-  !props.editing && n.group && groups.value.includes(n.group) ? n.group : groups.value[0],
-)
+const group = ref<Group>(n.group && groups.value.includes(n.group) ? n.group : groups.value[0])
 const term = ref(''),
   error = ref(''),
   loading = ref(false),
   more = ref(false)
-const rows = ref<Node[]>([]),
-  columns = ref<Column[]>([])
-const editing = ref(props.editing)
+const rows = ref<Node[]>([])
 const visible = computed(() =>
   ordered(
     p,
@@ -119,7 +114,6 @@ async function load(append = false) {
     if (version !== generation) return
     more.value = !['columns', 'queries'].includes(group.value) && result.length > pageSize
     rows.value.push(...(more.value ? result.slice(0, pageSize) : result))
-    if (group.value === 'columns') columns.value = rows.value.map((r) => r.column!)
   } catch (e) {
     if (version === generation) error.value = message(e)
   } finally {
@@ -135,17 +129,9 @@ watch(
   },
   { immediate: true },
 )
-function edit() {
-  group.value = 'columns'
-  editing.value = true
-}
 </script>
 <template>
-  <Modal
-    :title="relation ? (editing ? '编辑结构' : '预览结构') : '对象浏览器'"
-    :width="825"
-    @close="emit('close')"
-  >
+  <Modal :title="relation ? '预览结构' : '对象浏览器'" :width="825" @close="emit('close')">
     <div class="browser-bar line">
       <Table2 class="blue" />
       <strong class="name">
@@ -223,18 +209,10 @@ function edit() {
         </template>
       </div>
     </div>
-    <StructureChanges
-      v-if="editing && !p.readOnly && n.kind === 'table'"
-      :columns="columns"
-      :profile="p"
-      :db="n.db"
-      :table="{ name: n.label, schema: n.schema }"
-      @close="emit('close')"
-    />
-    <footer v-else>
+    <footer>
       <ExportGrid v-if="visible.length" :grid="grid" :name="n.label + '-' + labels[group]" />
       <span class="grow" />
-      <button v-if="!p.readOnly && n.kind === 'table'" class="btn" @click="edit">
+      <button v-if="!p.readOnly && n.kind === 'table'" class="btn" @click="emit('edit')">
         <Pencil />
         编辑结构
       </button>

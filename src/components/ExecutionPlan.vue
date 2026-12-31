@@ -1,196 +1,518 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { ChevronRight, Waypoints } from '@lucide/vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import {
+  ArrowDown,
+  TableProperties,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  ListTree,
+  Maximize2,
+  Minimize2,
+  PanelRightOpen,
+  Search,
+  Waypoints,
+  X,
+} from '@lucide/vue'
 import type { Grid } from '../types'
-import Fold from './Fold.vue'
+import { estimate, parseExecutionPlan, type PlanNode } from '../executionPlan'
+import PlanIcon from './PlanIcon.vue'
+import PlanFlow from './PlanFlow.vue'
+import PlanInspector from './PlanInspector.vue'
+
 const props = defineProps<{ grid: Grid }>()
-type Step = {
-  id: number
-  parent: number
-  title: string
-  target: string
-  cost: number
-  rows?: number
-  detail: string
-  depth: number
-}
+const expanded = defineModel<boolean>('expanded')
+const nodes = computed(() => parseExecutionPlan(props.grid))
+const tree = ref<HTMLElement>()
+const flow = ref(false)
 const closed = ref(new Set<number>())
-watch(
-  () => props.grid,
-  () => closed.value.clear(),
-)
-const steps = computed(() => {
-  const out: Step[] = []
-  function add(
-    title: string,
-    target: string,
-    cost: number,
-    rows: number | undefined,
-    detail: string,
-    parent = -1,
-  ) {
-    const id = out.length
-    out.push({
-      id,
-      parent,
-      title,
-      target,
-      cost,
-      rows,
-      detail,
-      depth: parent < 0 ? 0 : out[parent].depth + 1,
-    })
-    return id
-  }
-  function pg(n: any, parent = -1) {
-    const id = add(
-      n['Node Type'],
-      n['Relation Name'] || n['Alias'] || '',
-      +n['Total Cost'] || 0,
-      n['Plan Rows'],
-      [n['Index Name'], n['Index Cond'], n['Hash Cond'], n['Join Type'], n['Filter'], n['Sort Key']]
-        .filter(Boolean)
-        .join(' · '),
-      parent,
-    )
-    for (const child of n.Plans ?? []) pg(child, id)
-  }
-  function mysql(n: any, name: string, parent = -1) {
-    if (!n || typeof n !== 'object') return
-    if (Array.isArray(n)) {
-      for (const child of n) mysql(child, name, parent)
-      return
-    }
-    const info = n.cost_info
-    const id = add(
-      n.access_type || name.replaceAll('_', ' '),
-      n.table_name || '',
-      Number(info?.prefix_cost ?? info?.query_cost ?? info?.read_cost ?? 0),
-      n.rows_produced_per_join ?? n.rows_examined_per_scan,
-      [n.key, n.attached_condition, n.message].filter(Boolean).join(' · '),
-      parent,
-    )
-    for (const [key, v] of Object.entries(n))
-      if (key !== 'cost_info' && v && typeof v === 'object') mysql(v, key, id)
-  }
-  const data = props.grid.rows
-  try {
-    const plan = JSON.parse(data[0]?.[0] ?? '{}')
-    if (plan[0]?.Plan) pg(plan[0].Plan)
-    else if (plan.query_block) mysql(plan.query_block, 'Query Block')
-  } catch {
-    /* Some servers return tabular plans. */
-  }
-  if (!out.length) {
-    const ids = new Map<string, number>()
-    for (const row of data) {
-      if (row.length === 4) ids.set(row[0]!, add(row[3] ?? 'Scan', '', 0, undefined, '', ids.get(row[1]!)))
-      else add(row[1] || '执行步骤', row[2] || '', 0, undefined, row.filter(Boolean).join(' · '))
-    }
-  }
-  return out
+const selected = ref<number>()
+const current = computed(() => nodes.value[selected.value ?? -1])
+const panel = ref<boolean>()
+const search = ref('')
+const hasExamined = computed(() => nodes.value.some((n) => n.examined != null))
+const depth = computed(() => nodes.value.reduce((max, n) => Math.max(max, n.depth), 0))
+const maxCost = computed(() => nodes.value.reduce((max, n) => Math.max(max, n.cost ?? 0), 0))
+const accesses = computed(() => {
+  const metric = hasExamined.value ? 'examined' : 'rows'
+  return nodes.value
+    .filter((n) => n.target && (n.kind === 'scan' || n.kind === 'index'))
+    .sort((a, b) => (b[metric] ?? -1) - (a[metric] ?? -1))
 })
-const max = computed(() => Math.max(1, ...steps.value.map((s) => s.cost)))
-const hidden = computed(() => {
-  const ids = new Set<number>()
-  for (const step of steps.value) {
-    if (closed.value.has(step.parent) || ids.has(step.parent)) ids.add(step.id)
+const groups = computed(() =>
+  [
+    { label: '全表扫描', items: nodes.value.filter((n) => n.kind === 'scan') },
+    { label: '连接', items: nodes.value.filter((n) => n.kind === 'join') },
+    { label: '排序', items: nodes.value.filter((n) => n.kind === 'sort' || n.filesort) },
+    { label: '临时表', items: nodes.value.filter((n) => n.temporary) },
+  ].filter((group) => group.items.length),
+)
+
+// Draw the branch line through a subtree only if its parent has another input.
+const visible = computed(() => {
+  const hidden = new Set<number>()
+  const guides: boolean[] = []
+  const rows = []
+  for (const n of nodes.value) {
+    const p = n.parent
+    if (p != null && (closed.value.has(p) || hidden.has(p))) {
+      hidden.add(n.id)
+      continue
+    }
+    guides.length = n.depth
+    if (p != null) guides[n.depth - 1] = nodes.value[p].children.at(-1) !== n.id
+    rows.push({ n, lines: guides.slice() })
   }
-  return ids
+  return rows
+})
+function toggle(n: PlanNode) {
+  if (!closed.value.delete(n.id)) {
+    closed.value.add(n.id)
+    if (current.value && !visible.value.some((row) => row.n === current.value)) select(n)
+  }
+}
+function toggleAll() {
+  if (closed.value.size) closed.value.clear()
+  else {
+    closed.value = new Set(nodes.value.filter((n) => n.children.length).map((n) => n.id))
+    overview()
+  }
+}
+function overview(open?: boolean) {
+  selected.value = undefined
+  panel.value = open
+}
+function select(n: PlanNode) {
+  selected.value = n.id
+  panel.value = true
+}
+async function reveal(n: PlanNode) {
+  for (let p = n.parent; p != null; p = nodes.value[p].parent) closed.value.delete(p)
+  select(n)
+  await nextTick()
+  tree.value
+    ?.querySelector('[aria-pressed="true"] .node-label b')
+    ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+function cycle(items: PlanNode[], backwards = false) {
+  if (!items.length) return
+  const i = items.findIndex((n) => n.id === selected.value)
+  const next = backwards ? (i < 1 ? items.length - 1 : i - 1) : (i + 1) % items.length
+  reveal(items[next])
+}
+const matches = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  if (!q) return []
+  return nodes.value.filter((n) =>
+    [n.title, n.target, n.index, n.operator, ...n.details.map(([, v]) => v)].some((value) =>
+      value?.toLowerCase().includes(q),
+    ),
+  )
+})
+const highlights = computed(() => new Set(matches.value))
+watch(flow, () => {
+  if (!flow.value && current.value) reveal(current.value)
+})
+watch(nodes, () => {
+  closed.value.clear()
+  search.value = ''
+  overview()
 })
 </script>
+
 <template>
   <div class="plan">
-    <div class="step header">
-      <span class="line">
-        <Waypoints />
-        执行计划 · {{ steps.length }} 个节点
-      </span>
-      <span>预估行数</span>
-      <span>预估成本</span>
+    <div v-if="!nodes.length" class="center sub">
+      {{
+        grid.truncated
+          ? '执行计划已截断'
+          : grid.rows.length
+            ? '无法识别执行计划格式，可切换至「结果 1」查看原文'
+            : '数据库未返回执行计划'
+      }}
     </div>
-    <Fold v-for="s in steps" :key="s.id" :open="!hidden.has(s.id)">
-      <div class="step">
-        <div class="line" :style="{ paddingLeft: s.depth * 18 + 'px' }">
-          <button
-            v-if="steps[s.id + 1]?.parent === s.id"
-            class="icon"
-            title="展开或折叠"
-            :aria-expanded="!closed.has(s.id)"
-            @click="closed.has(s.id) ? closed.delete(s.id) : closed.add(s.id)"
-          >
-            <ChevronRight class="chev" :class="{ rotated: !closed.has(s.id) }" />
+    <template v-else>
+      <div class="plan-tools bar">
+        <div class="views">
+          <button :aria-pressed="!flow" title="计划树" @click="flow = false">
+            <ListTree />
+            计划树
           </button>
-          <i v-else />
-          <div>
-            <strong :class="/seq scan|^scan|^all$/i.test(s.title) ? 'amber' : 'blue'">{{ s.title }}</strong>
-            {{ s.target }}
-            <small v-if="s.detail">{{ s.detail }}</small>
+          <button :aria-pressed="flow" title="流程图" @click="flow = true">
+            <Waypoints />
+            流程图
+          </button>
+        </div>
+        <span class="count sub">{{ nodes.length }} 个节点</span>
+        <div class="groups">
+          <button
+            v-for="{ label, items } in groups"
+            :key="label"
+            :title="'逐个定位' + label"
+            @click="cycle(items)"
+          >
+            <TableProperties v-if="label === '临时表'" />
+            <PlanIcon v-else :kind="items[0].kind" />
+            {{ label }}
+            <b>{{ items.length }}</b>
+          </button>
+        </div>
+        <span class="grow" />
+        <div class="search">
+          <Search />
+          <input
+            v-model="search"
+            placeholder="搜索表、索引、条件"
+            aria-label="搜索计划节点"
+            @keydown.enter.prevent="cycle(matches, $event.shiftKey)"
+            @keydown.esc.stop="search = ''"
+          />
+          <template v-if="search">
+            <small>{{ matches.length }}</small>
+            <button
+              class="icon"
+              title="下一个匹配节点 (Enter)"
+              :disabled="!matches.length"
+              @click="cycle(matches)"
+            >
+              <ArrowDown />
+            </button>
+            <button class="icon" title="清空搜索" @click="search = ''"><X /></button>
+          </template>
+        </div>
+        <button
+          v-if="!flow"
+          class="icon"
+          :title="closed.size ? '展开全部' : '折叠全部'"
+          :disabled="!nodes.some((n) => n.children.length)"
+          @click="toggleAll"
+        >
+          <ChevronsUpDown v-if="closed.size" />
+          <ChevronsDownUp v-else />
+        </button>
+        <button v-if="accesses.length" class="icon" title="表访问概览" @click="overview(true)">
+          <PanelRightOpen />
+        </button>
+        <button
+          class="icon"
+          :title="expanded ? '还原编辑器' : '最大化执行计划'"
+          @click="expanded = !expanded"
+        >
+          <Minimize2 v-if="expanded" />
+          <Maximize2 v-else />
+        </button>
+      </div>
+      <div class="body">
+        <PlanFlow v-if="flow" :nodes :current @select="select" />
+        <div
+          v-else
+          ref="tree"
+          class="plan-tree"
+          :class="{ examined: hasExamined }"
+          role="region"
+          aria-label="执行计划树"
+        >
+          <div class="table" :style="{ '--levels': depth }">
+            <div class="head metrics">
+              <span>操作与对象</span>
+              <span v-if="hasExamined" title="预估每次扫描检查的行数">每次扫描</span>
+              <span title="预估输出行数，MySQL 查询块中为连接后的行数">预估输出</span>
+              <span title="数据库估算值，可能包含下级节点或此前的连接成本，不能相加或视为实际耗时">
+                预估成本
+              </span>
+            </div>
+            <div class="step" v-for="{ n, lines } in visible" :key="n.id" :style="{ '--depth': n.depth }">
+              <div class="lines" :class="{ leaf: !n.children.length }" aria-hidden="true">
+                <i v-for="(through, i) in lines" :key="i" :class="{ through }" />
+              </div>
+              <button
+                v-if="n.children.length"
+                class="icon fold-step"
+                :title="(closed.has(n.id) ? '展开' : '折叠') + n.title + (n.target || '')"
+                :aria-expanded="!closed.has(n.id)"
+                @click="toggle(n)"
+              >
+                <ChevronRight class="chev" :class="{ rotated: !closed.has(n.id) }" />
+              </button>
+              <button
+                class="metrics entry"
+                :aria-pressed="selected === n.id"
+                :class="{ match: highlights.has(n) }"
+                @click="select(n)"
+              >
+                <span
+                  class="node-label"
+                  :title="[n.title, n.operator, n.target, n.index, n.hint].filter(Boolean).join(' · ')"
+                >
+                  <PlanIcon :kind="n.kind" />
+                  <b>{{ n.title }}</b>
+                  <code v-if="n.target" class="name">{{ n.target }}</code>
+                  <small v-if="n.filesort" class="flag">文件排序</small>
+                  <small v-if="n.temporary" class="flag">临时表</small>
+                  <small v-if="n.index" class="name">{{ n.index }}</small>
+                  <small v-else-if="n.hint" class="name">{{ n.hint }}</small>
+                  <small v-if="n.operator !== n.title" class="name">{{ n.operator }}</small>
+                </span>
+                <span v-if="hasExamined">{{ estimate(n.examined) }}</span>
+                <span>{{ estimate(n.rows) }}</span>
+                <span class="cost" :title="n.costLabel">
+                  <i v-if="n.cost && maxCost" :style="{ width: (n.cost / maxCost) * 100 + '%' }" />
+                  {{ estimate(n.cost) }}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
-        <span>{{ s.rows?.toLocaleString() ?? '—' }}</span>
-        <span class="cost">
-          <b :style="{ width: (s.cost / max) * 100 + '%' }" />
-          {{ s.cost || '—' }}
-        </span>
+        <PlanInspector
+          v-if="panel !== false && (current || accesses.length)"
+          :class="{ automatic: panel == null }"
+          :nodes
+          :current
+          :accesses
+          :has-examined="hasExamined"
+          @reveal="reveal"
+          @overview="overview(true)"
+          @close="overview(false)"
+        />
       </div>
-    </Fold>
-    <p v-if="!steps.length" class="sub">未返回执行计划，请切换到数据表查看。</p>
+    </template>
   </div>
 </template>
+
 <style scoped>
-.plan {
-  overflow: auto;
+.plan,
+.body,
+.views,
+.groups,
+.lines,
+.node-label {
+  display: flex;
+  min-width: 0;
+}
+.plan,
+.body,
+.plan-tree {
   flex: 1;
   min-height: 0;
+}
+.plan {
+  flex-direction: column;
   font-size: 12px;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.step {
-  display: grid;
-  grid-template-columns: minmax(258px, 1fr) 88px 115px;
-  gap: 12px;
-  align-items: center;
-  padding: 8px 15px;
-  border-bottom: 1px solid var(--line);
-  min-width: 510px;
-}
-.step span:not(:first-child) {
-  text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.step.header {
+.plan-tools {
+  height: 37px;
+  padding-inline: 8px;
+  gap: 3px;
+  font-size: 11.5px;
+}
+.plan-tools button {
+  gap: 4px;
+  height: 24px;
+  color: var(--sub);
+}
+.plan-tools svg {
+  width: 14px;
+  height: 14px;
+}
+.views {
+  flex: none;
+  background: var(--strip);
+  padding: 2px;
+  border-radius: 6px;
+}
+.views button {
+  height: 22px;
+}
+.views button[aria-pressed='true'] {
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: 0 1px 3px #0002;
+}
+.count {
+  margin: 0 7px;
+}
+.groups {
+  overflow: auto;
+  scrollbar-width: none;
+}
+.groups b {
+  color: var(--fg);
+}
+.plan-tools .search {
+  margin: 0 4px;
+  height: 24px;
+  width: clamp(140px, 18cqi, 200px);
+  padding: 0 4px 0 6px;
+  gap: 4px;
+}
+.search button.icon {
+  height: 20px;
+  width: 18px;
+}
+.plan-tools input {
+  font-size: 11px;
+}
+.body {
+  position: relative;
+  overflow: clip;
+}
+.plan-tree {
+  overflow: auto;
+  min-width: 0;
+  container-type: inline-size;
+  scroll-padding-top: 28px;
+}
+.table {
+  --indent: 16px;
+  --columns: 0px;
+  min-width: calc(403px + var(--columns) + var(--levels) * var(--indent));
+}
+.examined .table {
+  --columns: 76px;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--columns) 84px 100px;
+  align-items: center;
+  text-align: right;
+  gap: 0;
+  padding: 0 10px 0 0;
+}
+.metrics > span:first-child {
+  text-align: left;
+}
+.plan-tree:not(.examined) .metrics > span:nth-child(2) {
+  grid-column: 3;
+}
+.head {
+  height: 28px;
+  padding: 0 10px 0 14px;
   background: var(--chrome);
+  color: var(--sub);
+  font-size: 11.5px;
+  font-weight: 500;
   position: sticky;
   top: 0;
-  color: var(--sub);
-  font-weight: 550;
+  z-index: 2;
+  border-bottom: 1px solid var(--line);
+}
+.head span {
+  padding-right: 4px;
+}
+.step {
+  position: relative;
+  --left: calc(5px + var(--depth) * var(--indent));
+}
+.entry {
+  width: 100%;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
+  border-radius: 0;
+  height: 29px;
+  font-size: 12px;
+}
+.entry.match {
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
+}
+.entry[aria-pressed='true'] {
+  background: var(--select);
+  box-shadow: inset 3px 0 var(--blue);
+}
+.lines {
+  position: absolute;
+  inset: 0 auto 0 16px;
+  pointer-events: none;
+}
+.lines i {
+  width: var(--indent);
+  position: relative;
+}
+.lines i.through {
+  box-shadow: inset 1px 0 var(--strong);
+}
+.lines i:last-child::before {
+  content: '';
+  position: absolute;
+  inset: 0 7px 50% 0;
+  border: solid var(--strong);
+  border-width: 0 0 1px 1px;
+}
+.lines.leaf i:last-child::before {
+  right: -8px;
+}
+.fold-step {
+  position: absolute;
   z-index: 1;
+  left: var(--left);
+  top: 3px;
+  width: 22px;
+  height: 22px;
 }
-.step i {
-  display: block;
-  flex: none;
-  width: 7px;
-  height: 7px;
-  background: var(--green);
-  border-radius: 50%;
-  margin: 0 9px;
+.node-label {
+  align-items: center;
+  gap: 7px;
+  padding-left: calc(var(--left) + 24px);
+  overflow: hidden;
 }
-.step small {
-  display: block;
-  font: 11px/1.5 var(--mono);
-  color: var(--sub);
-  overflow-wrap: anywhere;
+.node-label code {
+  font: 12px var(--mono);
+  flex-shrink: 0;
+  max-width: 55%;
+}
+.node-label b {
+  scroll-margin: 7px 120px 7px 50px;
+}
+.flag {
+  color: color-mix(in srgb, var(--amber) 75%, var(--fg));
+  background: color-mix(in srgb, var(--amber) 11%, transparent);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.entry > span:not(:first-child) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 3px 4px;
 }
 .cost {
+  margin-left: 10px;
   position: relative;
-  padding: 4px;
+  font-size: 11.5px;
 }
-.cost b {
+.cost i {
   position: absolute;
   inset: 0 auto 0 0;
   background: color-mix(in srgb, var(--blue) 12%, transparent);
   border-radius: 3px;
+}
+@container (max-width:830px) {
+  .plan-tools .count,
+  .groups svg {
+    display: none;
+  }
+}
+@container (max-width:690px) {
+  .groups {
+    display: none;
+  }
+  .table {
+    --indent: 12px;
+  }
+}
+@container (max-width:480px) {
+  .views svg {
+    display: none;
+  }
+  .plan-tools {
+    padding-inline: 4px;
+    gap: 1px;
+  }
+  .plan-tools .search {
+    flex: 1;
+    min-width: 72px;
+  }
+  .plan-tools .search > svg {
+    display: none;
+  }
 }
 </style>

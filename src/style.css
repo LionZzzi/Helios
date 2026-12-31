@@ -92,15 +92,12 @@ body,
 }
 #app {
   --panel-gap: 8px;
-  --rail-width: 64px;
+  --rail-width: 42px;
   display: flex;
   flex-direction: column;
   background: var(--window);
   user-select: none;
   -webkit-user-select: none;
-}
-#app:has(.module-rail.compact) {
-  --rail-width: 42px;
 }
 button,
 input,
@@ -267,7 +264,7 @@ strong {
   box-shadow: 0 1px 2px #00000008;
 }
 .btn.primary,
-.btn.commit,
+.grid-actions .commit:enabled,
 .result-bar strong {
   background: var(--primary);
   color: var(--contrast);
@@ -279,7 +276,7 @@ strong {
   border-color: transparent;
 }
 .btn.primary:hover:not(:disabled),
-.btn.commit:hover:not(:disabled) {
+.grid-actions .commit:enabled:hover {
   background: var(--primary);
   opacity: 0.84;
 }
@@ -433,10 +430,6 @@ aside,
   }
   .closed .library-leave-to {
     opacity: 0;
-  }
-  .toolbar .appicon,
-  .module-rail {
-    transition: width var(--panel-motion);
   }
   .chev:not(.spin),
   .notes summary svg:last-child {

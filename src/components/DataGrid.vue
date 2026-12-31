@@ -25,7 +25,7 @@ import {
   Undo2,
   X,
 } from '@lucide/vue'
-import { w, recover, profileFor, label, notify, copy, copiedRow, ask, resize } from '../work'
+import { w, recover, profileFor, label, notify, copy, copiedRow, ask, resize, openTable } from '../work'
 import { run, message } from '../api'
 import type { Cell, Change, Column, Grid, Row, Tab } from '../types'
 import { describeFilter, type Filter } from '../gridFilter'
@@ -60,7 +60,6 @@ const selected = ref<{ r: number; c: number }>(),
   editing = ref<{ r: number; c: number; expanded: boolean }>(),
   input = ref('')
 const preview = ref(false),
-  structure = ref(false),
   filtering = ref(false)
 const scroller = ref<HTMLElement>()
 const drafts = reactive(new Map<number, Change>())
@@ -455,7 +454,7 @@ watch(
         <span v-if="production" class="env-tag">生产</span>
         <span class="sub">{{ cols.length }} 字段</span>
         <ExportGrid v-if="grid" :grid="grid" :name="table.name" />
-        <button :disabled="!grid" @click="structure = true">
+        <button :disabled="!w.online.has(t.id)" @click="openTable(t.id, t.db, table, 'structure')">
           <Columns3 />
           表结构
         </button>
@@ -544,7 +543,7 @@ watch(
             <Undo2 v-if="pick && drafts.get(pick.r)?.kind === 'delete'" />
             <Trash2 v-else />
           </button>
-          <button class="btn commit" :disabled="!drafts.size || t.busy" @click="showPreview">
+          <button class="commit" :disabled="!drafts.size || t.busy" @click="showPreview">
             <Save />
             提交{{ drafts.size ? ' ' + drafts.size : '' }}
           </button>
@@ -815,31 +814,6 @@ watch(
         </button>
         <button class="btn primary" @click="detail = undefined">关闭</button>
       </footer>
-    </Modal>
-    <Modal v-if="structure" title="表结构" :width="620" @close="structure = false">
-      <div class="dialog-scroll">
-        <table class="info">
-          <thead>
-            <tr>
-              <th>字段</th>
-              <th>类型</th>
-              <th>允许空值</th>
-              <th>默认值</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="col in cols" :key="col.name">
-              <td>
-                <KeyRound v-if="col.pk" class="amber" />
-                {{ col.name }}
-              </td>
-              <td>{{ col.ty }}</td>
-              <td>{{ col.nullable ? '是' : '否' }}</td>
-              <td>{{ col.generated ? '自动生成' : (col.default ?? '—') }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
     </Modal>
     <Modal
       v-if="preview"

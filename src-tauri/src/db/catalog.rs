@@ -33,6 +33,17 @@ impl Database {
         Ok(json!(rows.rows))
     }
 
+    pub(super) async fn mysql_ddl(&self, path: &str) -> Output<String> {
+        self.read(format!("SHOW CREATE TABLE {path}"), 1)
+            .await?
+            .rows
+            .first()
+            .and_then(|r| r.get(1))
+            .and_then(Option::as_ref)
+            .map(|s| format!("{s};"))
+            .ok_or_else(|| "无法读取表定义".into())
+    }
+
     pub(super) async fn ddl(&self, table: &Table) -> Output<Value> {
         let info = self.columns(table, false).await?;
         if !info.readable {
@@ -41,14 +52,7 @@ impl Database {
         let k = self.kind();
         let path = k.path(table);
         if k == Kind::Mysql {
-            let result = self.read(format!("SHOW CREATE TABLE {path}"), 1).await?;
-            return result
-                .rows
-                .first()
-                .and_then(|r| r.get(1))
-                .and_then(Option::as_ref)
-                .map(|s| json!(format!("{s};")))
-                .ok_or_else(|| "无法读取表定义".into());
+            return Ok(json!(self.mysql_ddl(&path).await?));
         }
         let oid = format!("{}::regclass", k.literal(&path));
         if info.is_view {

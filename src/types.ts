@@ -91,7 +91,7 @@ export type Request =
   | { action: 'findObjects'; term: string; offset: number }
   | { action: 'browse'; group: MetadataGroup; schema: string; parent: string; offset: number }
   | { action: 'objectSource'; group: MetadataGroup; schema: string; name: string; identity?: string }
-  | { action: 'columns'; table: Table }
+  | { action: 'columns'; table: Table; structure?: boolean }
   | { action: 'viewDefinition' | 'viewConsumers'; table: Table }
   | { action: 'lineageMetadata'; table: Table }
   | { action: 'catalog'; schema: string }
@@ -113,11 +113,12 @@ export type Tab = {
   id: string
   db: string
   title: string
-  type: 'query' | 'table'
+  type: 'query' | 'table' | 'structure'
   table?: Table
   schema?: string
   sql: string
   dirty: boolean
+  confirmClose?: boolean
   busy: boolean
   transaction?: string
   file?: boolean

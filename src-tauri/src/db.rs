@@ -66,6 +66,8 @@ pub enum Request {
     },
     Columns {
         table: Table,
+        #[serde(default)]
+        structure: bool,
     },
     ViewConsumers {
         table: Table,
@@ -311,8 +313,8 @@ impl Database {
         let k = self.kind();
         let schema = k.literal(&table.schema);
         let name = k.literal(&table.name);
-        // Only lineage requests need comments. MySQL reports "VIEW" as a
-        // synthetic table comment, and PostgreSQL table comments can be large.
+        // MySQL reports "VIEW" as a synthetic table comment. Avoid fetching
+        // potentially large comments on data and DDL requests.
         let comments = match (k, with_comments) {
             (_, false) => "",
             (Kind::Mysql, true) => ", c.column_comment, CASE WHEN t.table_type='BASE TABLE' THEN t.table_comment END",
@@ -501,7 +503,23 @@ impl Database {
                     .object_source(group, &schema, &name, identity.as_deref())
                     .await
             }
-            Request::Columns { table } => return Ok(json!(self.columns(&table, true).await?.cols)),
+            Request::Columns { table, structure } => {
+                let info = self.columns(&table, true).await?;
+                if !structure {
+                    return Ok(json!(info.cols));
+                }
+                // MODIFY COLUMN must restate the whole definition. Without
+                // SHOW CREATE the editor can still rename or add columns.
+                let ddl = if mysql && !info.is_view && info.readable {
+                    self.mysql_ddl(&k.path(&table)).await.ok()
+                } else {
+                    None
+                };
+                return Ok(json!({
+                    "columns": info.cols, "comment": info.comment,
+                    "view": info.is_view, "mysqlDdl": ddl
+                }));
+            }
             Request::ViewDefinition { table } => return self.view_definition(&table).await,
             Request::ViewConsumers { table } => return self.view_consumers(&table).await,
             Request::LineageMetadata { table } => {

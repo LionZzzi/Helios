@@ -145,6 +145,9 @@ test('URL 填表、SSH 和证书、分组、复制、保护、超时均可保存
   await page.getByLabel('SSH 主机').fill('jump.example')
   await page.getByLabel('SSH 用户名').fill('user')
   await page.getByText('TLS / SSL', { exact: true }).click()
+  const tls = page.getByRole('combobox', { name: 'TLS', exact: true })
+  await expect(tls).toHaveValue('false')
+  await tls.selectOption('true')
   await page.getByLabel('CA 证书', { exact: true }).fill('/tmp/ca.pem')
   await page.getByText('高级', { exact: true }).click()
   await page.getByLabel('查询超时').fill('42')
@@ -171,6 +174,7 @@ test('URL 填表、SSH 和证书、分组、复制、保护、超时均可保存
     production: true,
     ssh: { host: 'jump.example' },
     queryTimeout: 42,
+    tls: true,
     ca: '/tmp/ca.pem',
   })
   expect(data[1].id).not.toBe(data[0].id)
@@ -260,7 +264,13 @@ test('多结果、执行计划、手动事务回滚及提交、表 DDL', async (
   }
   await page.locator('.tree').getByText('codes', { exact: true }).click({ button: 'right' })
   await page.getByText('查看 DDL', { exact: true }).click()
-  await expect(page.locator('dialog pre')).toContainText('CREATE TABLE codes')
+  const ddl = page.locator('#reference').getByRole('complementary', { name: '查看 DDL' })
+  await expect(ddl.getByLabel('DDL 内容')).toContainText('CREATE TABLE codes')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.locator('.results:visible tbody')).toContainText('手动事务')
+  await page.getByTitle('SQL 库 (⌘⇧L)').click()
+  await expect(ddl).toBeHidden()
+  await expect(page.getByRole('complementary', { name: 'SQL 库' })).toBeVisible()
 })
 test('打开 SQL 文件不自动执行，另存和执行全部', async ({ page }) => {
   await desktop(page)

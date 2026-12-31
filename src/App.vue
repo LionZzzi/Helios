@@ -20,8 +20,10 @@ import Lineage from './components/Lineage.vue'
 import SidePanel from './components/SidePanel.vue'
 import Sidebar from './components/Sidebar.vue'
 import Library from './components/Library.vue'
+import DdlPanel from './components/DdlPanel.vue'
 import Query from './components/Query.vue'
 import DataGrid from './components/DataGrid.vue'
+import StructureEditor from './components/StructureEditor.vue'
 import Modal from './components/Modal.vue'
 import ImportConnections from './components/ImportConnections.vue'
 import WorkspaceTabs from './components/WorkspaceTabs.vue'
@@ -40,6 +42,8 @@ import {
 import { desktop } from './api'
 
 const inDatabase = computed(() => w.module === 'database')
+const tabViews = { query: Query, table: DataGrid, structure: StructureEditor }
+const panelWidth = computed(() => (typeof w.panel === 'object' ? 'ddlWidth' : 'rightWidth'))
 const appWindow = desktop ? getCurrentWindow() : undefined
 const macOS = navigator.platform.startsWith('Mac')
 const windowMode = ref<'normal' | 'maximized' | 'fullscreen'>('normal')
@@ -58,6 +62,11 @@ function toggle(name: 'library' | 'history') {
 }
 function key(e: KeyboardEvent) {
   if (e.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (e.key === 'F5' && inDatabase.value && active.value?.type === 'structure') {
+    e.preventDefault()
+    if (!active.value.dirty && w.online.has(active.value.id)) active.value.refresh++
+    return
+  }
   if (e.key === 'Escape' && inDatabase.value) w.panel = ''
   if (!(e.metaKey || e.ctrlKey)) return
   const key = e.key.toLowerCase()
@@ -194,7 +203,7 @@ onBeforeUnmount(() => {
       <WorkspaceTabs v-if="w.tabs.length || !w.sidebar" />
       <Welcome v-if="!w.tabs.length" />
       <template v-for="t in w.tabs" :key="t.key">
-        <component :is="t.type === 'query' ? Query : DataGrid" v-show="t.key === w.current" :tab="t" />
+        <component :is="tabViews[t.type]" v-show="t.key === w.current" :tab="t" />
       </template>
     </div>
     <SidePanel
@@ -203,11 +212,12 @@ onBeforeUnmount(() => {
       right
       :open="!!w.panel"
       v-show="inDatabase"
-      v-model="w.rightWidth"
+      v-model="w[panelWidth]"
     >
       <Transition name="library">
+        <DdlPanel v-if="typeof w.panel === 'object'" :target="w.panel" />
         <Library
-          v-if="w.panel"
+          v-else-if="w.panel"
           :key="w.panel"
           :aria-label="w.panel === 'library' ? 'SQL 库' : '执行历史'"
         />

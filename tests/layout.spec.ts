@@ -120,17 +120,19 @@ test('桌面顶栏全屏时靠左，退出全屏后为窗口按钮留出空间',
   await expect.poll(() => left(toolbar.getByText('血缘分析'))).toBe(normal)
 })
 
-test('主模块纵向排列，规划中的模块禁用，紧凑模式刷新后仍保留', async ({ page }) => {
+test('主模块栏仅纵向显示三个图标，保留提示并禁用监控', async ({ page }) => {
   const { nav, connections, workspace } = layout(page)
   await expectGaps(nav, connections, workspace)
   const rail = await box(nav)
   const names = ['数据库连接', '血缘分析', '监控']
-  const button = (name: string) => nav.getByRole('button', { name, exact: true })
+  expect(rail.width).toBe(42)
+  await expect(nav.getByRole('button')).toHaveCount(names.length)
   let bottom = rail.y
   for (const name of names) {
-    const item = button(name)
+    const item = nav.getByRole('button', { name, exact: true })
     await expect(item.locator('svg')).toBeVisible()
-    await expect(item).toHaveText(name, { useInnerText: true })
+    await expect(item).toHaveText('')
+    await expect(item).toHaveAttribute('title', new RegExp(name))
     if (name === '监控') {
       await expect(item).toBeDisabled()
       await expect(item).toHaveAttribute('title', /规划中/)
@@ -139,25 +141,11 @@ test('主模块纵向排列，规划中的模块禁用，紧凑模式刷新后�
     expect(y).toBeGreaterThanOrEqual(bottom)
     bottom = y + height
   }
-  const hide = nav.getByRole('button', { name: '隐藏模块名称' })
-  expect((await box(hide)).y).toBeGreaterThan(Math.max(bottom, rail.y + rail.height / 2))
-  await hide.click()
-  const show = nav.getByRole('button', { name: '显示模块名称' })
-  await expect(show).toBeVisible()
-  expect((await box(nav)).width).toBeLessThan(rail.width)
-  await page.reload()
-  for (const name of names) {
-    await expect(button(name).locator('svg')).toBeVisible()
-    await expect(button(name)).toHaveText('', { useInnerText: true })
-  }
-  await show.click()
-  for (const name of names) await expect(button(name)).toHaveText(name, { useInnerText: true })
 })
 
-test('隐藏模块名称后，概览和标签页都保留展开连接栏的入口', async ({ page }) => {
-  const { nav, connections, workspace, database } = layout(page)
+test('概览和标签页都保留展开连接栏的入口', async ({ page }) => {
+  const { connections, workspace, database } = layout(page)
   const expand = workspace.getByRole('button', { name: '展开连接栏', exact: true })
-  await nav.getByRole('button', { name: '隐藏模块名称' }).click()
   await connections.getByTitle('收起连接栏').click()
   await expect(connections).toBeHidden()
   await expect(expand).toBeInViewport()
@@ -229,6 +217,31 @@ async function drag(panel: Locator, dx: number) {
   await mouse.move(x + width / 2 + dx, y + height / 2, { steps: 5 })
   await mouse.up()
 }
+
+test('DDL 面板单独记住宽度，窄窗口下仍可对照表格查看定义', async ({ page }) => {
+  await openWorkspace(page)
+  const { nav, connections, workspace, right } = layout(page)
+  const libraryWidth = (await box(right)).width
+  const showDdl = async () => {
+    await connections.getByText('records', { exact: true }).click({ button: 'right' })
+    await page.getByText('查看 DDL', { exact: true }).click()
+    await expect(right.getByLabel('DDL 内容')).toContainText('CREATE TABLE records')
+  }
+  await showDdl()
+  // SidePanel starts a drag from offsetWidth, rounded to whole CSS pixels.
+  const ddlWidth = Math.round((await box(right)).width)
+  await drag(right, 40)
+  await page.getByTitle('执行历史 (⌘⇧H)').click()
+  expect((await box(right)).width).toBe(libraryWidth)
+  await showDdl()
+  expect((await box(right)).width).toBe(ddlWidth - 40)
+  await page.setViewportSize({ width: 880, height: 560 })
+  await workspace.getByRole('tab').first().click()
+  await expectGaps(nav, connections, workspace, right)
+  await box(workspace.getByRole('button', { name: '新增行' }))
+  await box(right.getByTitle('关闭侧栏'))
+  await expect(right.getByLabel('DDL 内容')).toBeInViewport()
+})
 
 test('桌面下可拖宽两侧面板，收起重开后保留宽度和间隔', async ({ page }) => {
   const { nav, database, connections, workspace, right } = layout(page)
