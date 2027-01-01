@@ -1,6 +1,7 @@
 import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { message } from './api'
-import { notify, w } from './work'
+import { notify } from './work'
+import { prefs } from './preferences'
 import type { Cell } from './types'
 import type { Result } from './queryResults'
 
@@ -64,7 +65,7 @@ export function useResultWindow(
     if (!el || !batch) return
     const down = el.scrollTop > top.value
     top.value = Math.max(0, el.scrollTop)
-    if (down && w.queryAutoFetch && el.scrollHeight - el.scrollTop - el.clientHeight <= height * 5) {
+    if (down && prefs.queryAutoFetch && el.scrollHeight - el.scrollTop - el.clientHeight <= height * 5) {
       void batch.fetch()
     }
   }

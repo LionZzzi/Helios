@@ -1,10 +1,33 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { ArrowDownToLine, ChevronsDown, Hash, LoaderCircle, Square } from '@lucide/vue'
+import { computed, ref } from 'vue'
+import { ArrowDownToLine, ChevronsDown, Hash, LoaderCircle, Square, Settings2 } from '@lucide/vue'
 import type { Result } from '../queryResults'
-import { batchSizes, w } from '../work'
+import { openSettings, updatePreferences } from '../work'
+import { batchSizes, prefs } from '../preferences'
+import Modal from './Modal.vue'
 
 const props = defineProps<{ batch: NonNullable<Result['batch']>; ms?: number }>()
+const draft = ref<number>()
+const size = computed({
+  get: () => props.batch.batchSize ?? prefs.queryBatchSize,
+  set: (value: number) => {
+    if (props.batch.batchSize !== undefined) props.batch.batchSize = value
+    else updatePreferences({ queryBatchSize: value })
+  },
+})
+const autoFetch = computed({
+  get: () => prefs.queryAutoFetch,
+  set: (value: boolean) => updatePreferences({ queryAutoFetch: value }),
+})
+function applySize(scope: 'once' | 'global' | 'inherit') {
+  if (scope === 'global' && !updatePreferences({ queryBatchSize: draft.value! })) return
+  props.batch.batchSize = scope === 'once' ? draft.value : undefined
+  draft.value = undefined
+}
+function showDefaults() {
+  draft.value = undefined
+  openSettings('queryBatchSize')
+}
 const format = new Intl.NumberFormat('zh-CN')
 const percent = computed(() => {
   const { loaded, total } = props.batch
@@ -46,11 +69,34 @@ const percent = computed(() => {
   </template>
   <span class="grow" />
   <template v-if="!batch.fetching">
-    <select v-model.number="w.queryBatchSize" aria-label="每批行数" title="每批行数，下次获取生效">
+    <select
+      v-model.number="size"
+      aria-label="每批行数"
+      :title="(batch.batchSize ? '仅本次查询' : '所有查询') + ' · 下次获取生效'"
+    >
       <option v-for="n in batchSizes" :key="n" :value="n">{{ n }} / 批</option>
     </select>
-    <label class="auto-fetch" title="滚动接近底部时获取下一批">
-      <input v-model="w.queryAutoFetch" type="checkbox" />
+    <button class="icon" title="查询批次设置" :class="{ blue: batch.batchSize }" @click="draft = size">
+      <Settings2 />
+    </button>
+    <Teleport to="body">
+      <Modal v-if="draft" title="查询批次设置" @close="draft = undefined">
+        <p class="detail">
+          当前 {{ size }} 行 / 批 · 全局默认 {{ prefs.queryBatchSize }} 行 / 批。下次获取时生效。
+        </p>
+        <select v-model.number="draft" aria-label="目标批次大小">
+          <option v-for="n in batchSizes" :key="n" :value="n">{{ n }} 行 / 批</option>
+        </select>
+        <button class="link" @click="showDefaults">修改全局设置</button>
+        <footer>
+          <button v-if="batch.batchSize" class="link" @click="applySize('inherit')">使用全局默认值</button>
+          <button class="btn" @click="applySize('once')">仅本次</button>
+          <button class="btn primary" @click="applySize('global')">设为默认</button>
+        </footer>
+      </Modal>
+    </Teleport>
+    <label class="auto-fetch" title="所有查询 · 滚动接近底部时获取下一批">
+      <input v-model="autoFetch" type="checkbox" />
       自动加载
     </label>
     <template v-if="!batch.complete && !batch.stopped">

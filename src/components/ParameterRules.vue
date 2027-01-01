@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { defaultRules, type ParameterRule } from '../sql/parameters'
+import type { ParameterRule } from '../sql/parameters'
+import { queryRules } from '../preferences'
 import type { Kind } from '../types'
 import Modal from './Modal.vue'
 
@@ -23,7 +24,7 @@ const choices = {
       {{ description }}
     </label>
     <footer>
-      <button class="link" @click="draft = defaultRules()">恢复默认</button>
+      <button class="link" @click="draft = queryRules()">恢复默认</button>
       <span class="grow" />
       <button class="btn" @click="$emit('close')">取消</button>
       <button class="btn primary" @click="$emit('apply', draft)">完成</button>

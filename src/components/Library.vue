@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { X, Search, FileText, Trash2, Clock3, Copy } from '@lucide/vue'
-import { w, ask, copy, newQuery, profileFor, openSnippet } from '../work'
+import { X, Search, FileText, Trash2, Clock3, Copy, Settings2 } from '@lucide/vue'
+import { w, ask, copy, newQuery, profileFor, openSnippet, openSettings, updatePreferences } from '../work'
+import { prefs } from '../preferences'
 const filter = ref('')
 const date = ref('')
 const target = ref('')
@@ -24,6 +25,9 @@ async function remove(key: string) {
     <div class="bar side-head">
       <strong>{{ history ? '执行历史' : 'SQL 库' }}</strong>
       <span class="grow" />
+      <button v-if="history" class="icon" title="历史与恢复设置" @click="openSettings('keepHistory')">
+        <Settings2 />
+      </button>
       <button v-if="history && w.history.length" class="icon" title="清空历史" @click="w.history = []">
         <Trash2 />
       </button>
@@ -41,14 +45,25 @@ async function remove(key: string) {
         </select>
         <input type="date" v-model="date" aria-label="执行日期" />
       </div>
-      <label class="remember" title="本机保留最近 500 次执行记录。关闭后移除本机历史，仅保留本次会话。">
-        <input type="checkbox" v-model="w.keepHistory" />
+      <label
+        class="remember"
+        :title="'本机保留最近 ' + prefs.historyLimit + ' 次执行记录。关闭后移除本机历史，仅保留本次会话。'"
+      >
+        <input
+          type="checkbox"
+          :checked="prefs.keepHistory"
+          @change="updatePreferences({ keepHistory: !prefs.keepHistory })"
+        />
         在本机保留历史
         <span class="grow" />
         {{ logs.length }} 条
       </label>
       <label class="remember" title="仅保存 SQL 和目标信息，关闭后删除本机草稿快照。">
-        <input type="checkbox" v-model="w.keepDrafts" />
+        <input
+          type="checkbox"
+          :checked="prefs.keepDrafts"
+          @change="updatePreferences({ keepDrafts: !prefs.keepDrafts })"
+        />
         重启时恢复标签和 SQL 草稿
       </label>
     </div>

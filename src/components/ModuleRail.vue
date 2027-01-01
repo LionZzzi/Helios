@@ -2,6 +2,8 @@
 import { ref, watch } from 'vue'
 import { Activity, Database, Network, Waypoints } from '@lucide/vue'
 import { w, sidebarOpen, toggleSidebar } from '../work'
+import { prefs, shortcutTitle } from '../preferences'
+import { ariaShortcut } from '../shortcuts'
 
 const database = ref<HTMLButtonElement>()
 function openDatabase() {
@@ -25,13 +27,13 @@ watch(sidebarOpen, (visible) => {
       :aria-current="w.module === 'database' ? 'page' : undefined"
       :aria-expanded="w.module === 'database' && sidebarOpen"
       aria-controls="connections"
-      aria-keyshortcuts="Meta+B Control+B"
+      :aria-keyshortcuts="ariaShortcut(prefs.sidebarKey)"
       :title="
         w.module !== 'database'
           ? '返回数据库连接'
           : sidebarOpen
-            ? '数据库连接 · 收起面板 (⌘B)'
-            : '数据库连接 · 展开面板 (⌘B)'
+            ? shortcutTitle('sidebarKey', '数据库连接 · 收起面板')
+            : shortcutTitle('sidebarKey', '数据库连接 · 展开面板')
       "
       @click="openDatabase"
     >

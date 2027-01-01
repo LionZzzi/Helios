@@ -126,7 +126,7 @@
   overflow: hidden;
 }
 .editor .cm-editor {
-  font: 15px/1.48 var(--mono);
+  font: var(--editor-size, 15px)/1.48 var(--editor-font, var(--mono));
   height: 100%;
   background: var(--surface);
   color: var(--fg);
@@ -507,8 +507,8 @@ table {
 .data .cell-detail:hover {
   color: var(--blue);
 }
-.data:where(:not(.virtual)) tbody tr:nth-child(even),
-.data tbody tr.stripe {
+.data:where(:not(.virtual, .unstriped)) tbody tr:nth-child(even),
+.data:where(:not(.unstriped)) tbody tr.stripe {
   background: var(--stripe);
 }
 .data tbody tr.focus,

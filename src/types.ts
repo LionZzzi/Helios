@@ -145,7 +145,7 @@ export type Tab = {
   id: string
   db: string
   title: string
-  type: 'query' | 'table' | 'structure' | 'access' | 'er'
+  type: 'query' | 'table' | 'structure' | 'access' | 'er' | 'settings'
   erName?: string
   erFocus?: boolean
   table?: Table

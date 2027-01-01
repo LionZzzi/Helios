@@ -13,6 +13,14 @@ import {
   readingResult,
 } from './api'
 import { forgetCatalog } from './catalog'
+import {
+  dark,
+  prefs,
+  savePreferences,
+  forgetTableDefaults,
+  type Preferences,
+  type PreferenceKey,
+} from './preferences'
 import { removeDiagrams } from './er/storage'
 import { groupedPaths } from './connections'
 import {
@@ -47,23 +55,16 @@ type LineageSource =
   | { mode: 'upstream'; sql: string; definitions: boolean }
   | { mode: 'dependencies'; object: Table }
 export type DdlTarget = { profile: Profile; db: string; table: Table }
-export const batchSizes = [100, 200, 500, 1000, 5000]
-const batchSize = stored('queryBatchSize', 500)
 export const w = reactive({
-  queryBatchSize: batchSizes.includes(batchSize) ? batchSize : 500,
-  queryAutoFetch: stored('queryAutoFetch', true),
   profiles: stored<Profile[]>('profiles', []),
   recentIds: stored<string[]>('recentIds', []),
   library: stored<Snippet[]>('library', []),
-  history: stored<Log[]>('history', []),
-  keepHistory: stored('keepHistory', true),
-  keepDrafts: stored('keepDrafts', true),
+  history: prefs.keepHistory ? stored<Log[]>('history', []).slice(0, prefs.historyLimit) : [],
   groups: stored<string[]>('groups', []),
   folded: stored<string[]>('folded', []),
   importing: false,
   servers: {} as Record<string, ServerInfo>,
   lost: new Set<string>(),
-  dark: stored('dark', false),
   lineageFlow: stored<boolean | null>('lineageFlow', null),
   lineageHideCtes: stored('lineageHideCtes', false),
   lineageCatalogOpen: stored('lineageCatalogOpen', false),
@@ -109,11 +110,6 @@ for (const k of [
   'library',
   'groups',
   'folded',
-  'keepHistory',
-  'queryBatchSize',
-  'queryAutoFetch',
-  'keepDrafts',
-  'dark',
   'lineageFlow',
   'lineageHideCtes',
   'lineageCatalogOpen',
@@ -137,7 +133,7 @@ for (const k of [
 const retiredId = 'offline'
 const retired = !w.profiles.some((p) => p.id === retiredId)
 const sessionTabs = stored<{ tabs: Tab[]; current: string }>('workspace', { tabs: [], current: '' })
-if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
+if (prefs.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
   w.tabs = sessionTabs.tabs
     .filter(
       (t) =>
@@ -174,26 +170,31 @@ if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
     w.schema = selected.schema ?? ''
   }
 }
+let previousTab = ''
 function persistSession() {
-  if (!w.keepDrafts) {
+  if (!prefs.keepDrafts) {
     localStorage.removeItem('helios.workspace')
     return true
   }
-  const tabs = w.tabs.map(({ key, id, type, title, db, schema, sql, dirty, file, table, erName }) => ({
-    key,
-    id,
-    type,
-    title,
-    db,
-    schema,
-    sql,
-    dirty,
-    file,
-    table,
-    erName,
-  }))
+  const tabs = w.tabs
+    .filter((t) => t.type !== 'settings')
+    .map(({ key, id, type, title, db, schema, sql, dirty, file, table, erName }) => ({
+      key,
+      id,
+      type,
+      title,
+      db,
+      schema,
+      sql,
+      dirty,
+      file,
+      table,
+      erName,
+    }))
   try {
-    localStorage.setItem('helios.workspace', JSON.stringify({ tabs, current: w.current }))
+    const target = active.value?.type === 'settings' ? previousTab : w.current
+    const current = tabs.some((t) => t.key === target) ? target : tabs.at(-1)?.key
+    localStorage.setItem('helios.workspace', JSON.stringify({ tabs, current }))
     return true
   } catch {
     notify('本机空间不足，查询草稿未能保存，请另存为 SQL 文件', true)
@@ -210,7 +211,7 @@ watch(
   { deep: true },
 )
 watch(
-  () => w.keepDrafts,
+  () => prefs.keepDrafts,
   () => persistSession(),
 )
 window.addEventListener('pagehide', persistSession)
@@ -219,10 +220,16 @@ export function flushDrafts() {
   return persistSession()
 }
 watch(
-  () => [w.keepHistory, w.history],
+  () => prefs.historyLimit,
+  (limit) => {
+    if (w.history.length > limit) w.history.length = limit
+  },
+)
+watch(
+  () => [prefs.keepHistory, w.history],
   () => {
     try {
-      if (w.keepHistory) localStorage.setItem('helios.history', JSON.stringify(w.history))
+      if (prefs.keepHistory) localStorage.setItem('helios.history', JSON.stringify(w.history))
       else localStorage.removeItem('helios.history')
     } catch {
       notify('存储空间不足，历史记录未保存', true)
@@ -241,11 +248,7 @@ if (retired) {
 export const allGroups = computed(() =>
   groupedPaths([...w.groups, ...w.profiles.map((p) => p.group ?? '')]),
 )
-watch(
-  () => w.dark,
-  (dark) => document.documentElement.classList.toggle('dark', dark),
-  { immediate: true },
-)
+watch(dark, (dark) => document.documentElement.classList.toggle('dark', dark), { immediate: true })
 let toastId: number
 export function notify(text: string, error = false) {
   w.toast = text
@@ -317,7 +320,7 @@ export function recordQuery(
     date: now.toLocaleDateString('sv-SE'),
     time: now.toLocaleTimeString('zh-CN', { hour12: false }),
   })
-  if (w.history.length > 500) w.history.length = 500
+  if (w.history.length > prefs.historyLimit) w.history.length = prefs.historyLimit
 }
 export function choose(id: string, db?: string, schema?: string) {
   w.schema = profileFor(id)?.kind === 'postgres' ? (schema ?? '') : ''
@@ -328,8 +331,26 @@ export function choose(id: string, db?: string, schema?: string) {
   }
 }
 export function activate(t: Tab) {
+  if (t.type === 'settings' && w.current !== t.key) previousTab = w.current
   w.current = t.key
-  choose(t.id, t.db, t.table?.schema || t.schema)
+  if (t.type !== 'settings') choose(t.id, t.db, t.table?.schema || t.schema)
+}
+export const settingTarget = shallowRef<PreferenceKey>()
+export function openSettings(target?: PreferenceKey) {
+  settingTarget.value = target
+  w.module = 'database'
+  const match = w.tabs.find((t) => t.type === 'settings')
+  if (match) return activate(match)
+  add({ ...tab('', '', '全局设置'), type: 'settings' })
+}
+export function updatePreferences(patch: Partial<Preferences>) {
+  try {
+    savePreferences(patch)
+    return true
+  } catch {
+    notify('设置未保存，请检查输入和本机存储空间', true)
+    return false
+  }
 }
 function add(t: Tab) {
   w.tabs.push(t)
@@ -441,6 +462,7 @@ export async function closeTabs(tabs: Tab[]) {
   }
   const transactions = targets.filter((t) => t.transaction)
   const warnings = [
+    targets.some((t) => t.dirty && t.type === 'settings') && '尚未应用的设置会被丢弃。',
     targets.some((t) => t.dirty && t.type === 'query') && '尚未保存的 SQL 会被丢弃。',
     targets.some((t) => t.dirty && t.type === 'access') && '尚未应用的权限变更会被丢弃。',
     targets.some((t) => t.dirty && t.type === 'table') && '尚未提交的表格变更会被丢弃。',
@@ -482,7 +504,9 @@ export async function closeTabs(tabs: Tab[]) {
   const current = w.tabs.findIndex((t) => t.key === w.current)
   const remaining = w.tabs.filter((t) => !keys.has(t.key))
   if (keys.has(w.current)) {
-    const next = w.tabs.slice(current + 1).find((t) => !keys.has(t.key)) ?? remaining.at(-1)
+    const back =
+      active.value?.type === 'settings' ? remaining.find((t) => t.key === previousTab) : undefined
+    const next = back ?? w.tabs.slice(current + 1).find((t) => !keys.has(t.key)) ?? remaining.at(-1)
     if (next) activate(next)
     else w.current = ''
   }
@@ -513,6 +537,8 @@ export function defaultDatabase(p?: Profile) {
     ) ?? ''
   )
 }
+// Applying a shorter idle default must not disconnect a running session.
+const sessionIdleDefaults = new Map<string, number>()
 export async function start(p: Profile, password?: string | null) {
   if (w.busy.has(p.id)) return
   if (!p.remember && password === undefined) {
@@ -521,6 +547,7 @@ export async function start(p: Profile, password?: string | null) {
   }
   w.busy.add(p.id)
   try {
+    const idleDefault = prefs.idleDisconnect
     w.servers[p.id] = await connect(p, password ?? null)
     try {
       await reloadDbs(p)
@@ -528,6 +555,7 @@ export async function start(p: Profile, password?: string | null) {
       await disconnect(p.id)
       throw e
     }
+    sessionIdleDefaults.set(p.id, idleDefault)
     w.online.add(p.id)
     retries.delete(p.id)
     w.lost.delete(p.id)
@@ -589,6 +617,7 @@ export async function stop(id: string, keepQueries = false) {
   try {
     w.busy.add(id)
     await disconnect(id)
+    sessionIdleDefaults.delete(id)
     w.tabs = w.tabs.filter((t) => t.id !== id || (keepQueries && t.type === 'query'))
     for (const t of w.tabs)
       if (t.id === id) {
@@ -631,6 +660,7 @@ export async function remove(p: Profile) {
   try {
     await saveSecret(p)
     removeDiagrams(p.id)
+    forgetTableDefaults(p.id)
     w.profiles = w.profiles.filter((i) => i.id !== p.id)
     w.recentIds = w.recentIds.filter((id) => id !== p.id)
   } catch (e) {
@@ -700,7 +730,9 @@ export async function recover(p: Profile, manual = true) {
   if (!w.online.has(id) && !w.lost.has(id)) return open(p)
   w.busy.add(id)
   try {
-    w.servers[id] = await reconnect(id, !manual)
+    const idleDefault = prefs.idleDisconnect
+    w.servers[id] = await reconnect(p, !manual)
+    sessionIdleDefaults.set(id, idleDefault)
     await reloadDbs(p)
     retries.delete(id)
     w.lost.delete(id)
@@ -752,8 +784,10 @@ if (desktop) {
   window.setInterval(() => {
     for (const id of w.online) {
       const p = profileFor(id)
+      const idle = p?.idleDisconnect ?? sessionIdleDefaults.get(id)
       if (
-        !p?.idleDisconnect ||
+        !p ||
+        !idle ||
         w.busy.has(id) ||
         w.transferIds.has(id) ||
         readingResult(id) ||
@@ -761,7 +795,7 @@ if (desktop) {
         w.connection
       )
         continue
-      if (Date.now() - (lastActivity.get(id) ?? Date.now()) < p.idleDisconnect * 1000) continue
+      if (Date.now() - (lastActivity.get(id) ?? Date.now()) < idle * 1000) continue
       if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction || (t.type !== 'query' && t.dirty))))
         continue
       void stop(id, true).then((ok) => {

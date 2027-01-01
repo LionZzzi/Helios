@@ -12,6 +12,7 @@ import {
   LoaderCircle,
 } from '@lucide/vue'
 import { version } from '../../package.json'
+import { shortcutTitle } from '../preferences'
 import { w, newQuery, quickQuery, openSnippet, profileFor } from '../work'
 import type { Snippet } from '../types'
 import { displayName, subtitle } from '../profileDisplay'
@@ -80,15 +81,15 @@ function source(item: Snippet) {
         <section class="box shortcuts">
           <h2>常用操作</h2>
           <div class="actions">
-            <button title="新建连接 (⌘N)" @click="w.connection = {}">
+            <button :title="shortcutTitle('newConnectionKey')" @click="w.connection = {}">
               <Plus />
               新建连接
             </button>
-            <button title="新建查询 (⌘T)" @click="newQuery()">
+            <button :title="shortcutTitle('newQueryKey')" @click="newQuery()">
               <FilePlus2 />
               新建查询
             </button>
-            <button title="执行历史 (⌘⇧H)" @click="w.panel = 'history'">
+            <button :title="shortcutTitle('historyKey')" @click="w.panel = 'history'">
               <History />
               历史
             </button>
@@ -123,7 +124,9 @@ function source(item: Snippet) {
       <div class="about">
         <span>Helios v{{ version }}</span>
         <span>·</span>
-        <button title="打开 SQL 库 (⌘⇧L)" @click="w.panel = 'library'">SQL 库</button>
+        <button :title="shortcutTitle('libraryKey', '打开 SQL 库')" @click="w.panel = 'library'">
+          SQL 库
+        </button>
       </div>
     </div>
   </section>

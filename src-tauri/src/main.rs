@@ -241,17 +241,32 @@ async fn current(sessions: &Sessions, id: &str) -> Output<Arc<Session>> {
         .ok_or_else(|| "已断开，请重新连接".into())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconnectTimeouts {
+    connect_timeout: u64,
+    query_timeout: u64,
+    idle_timeout: u64,
+}
+
 #[tauri::command]
 async fn reconnect(
     sessions: tauri::State<'_, Sessions>,
     id: String,
     passive: bool,
+    timeouts: Option<ReconnectTimeouts>,
 ) -> Output<Value> {
     let old = current(&sessions, &id).await?;
     if old.editor.busy().await {
         return Err("请先结束查询或手动事务".into());
     }
     let mut profile = old.profile.clone();
+    // Only timeouts may follow global preferences. Keep the authenticated target and protections.
+    if let Some(t) = timeouts {
+        profile.settings.connect_timeout = t.connect_timeout.clamp(1, 300);
+        profile.settings.query_timeout = t.query_timeout.clamp(1, 86400);
+        profile.settings.idle_timeout = t.idle_timeout.clamp(1, 86400);
+    }
     profile.passive = passive;
     let (session, info) = Session::create(profile, old.password.clone()).await?;
     let mut map = sessions.lock().await;

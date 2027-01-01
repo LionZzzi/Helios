@@ -1,4 +1,5 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
+import { connectionTimeouts } from './preferences'
 import type { Job, Progress, Route, TransferPlan, TransferTable } from './transfer/model'
 import type { Request, Profile, ServerInfo, Table } from './types'
 
@@ -9,7 +10,11 @@ const requireApp = () => {
 }
 export async function connect(profile: Profile, password: string | null, test = false) {
   requireApp()
-  return invoke<ServerInfo>('connect', { profile, password, test })
+  return invoke<ServerInfo>('connect', {
+    profile: { ...profile, ...connectionTimeouts(profile) },
+    password,
+    test,
+  })
 }
 export async function saveSecret(previous?: Profile, profile?: Profile, password?: string | null) {
   if (!profile?.remember && !previous?.remember) return
@@ -63,8 +68,8 @@ export async function disconnect(id: string) {
 export async function ping(id: string) {
   return invoke<void>('ping', { id })
 }
-export async function reconnect(id: string, passive = false) {
-  return invoke<ServerInfo>('reconnect', { id, passive })
+export async function reconnect(profile: Profile, passive = false) {
+  return invoke<ServerInfo>('reconnect', { id: profile.id, passive, timeouts: connectionTimeouts(profile) })
 }
 export async function cancelQuery(id: string, task: string) {
   return invoke<void>('cancel_query', { id, task })

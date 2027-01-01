@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { dark, prefs, fontFamily, shortcutTitle } from './preferences'
+import { actions, shortcutCode } from './shortcuts'
 import {
   DatabaseZap,
   ArrowRightLeft,
@@ -15,6 +18,7 @@ import {
   BookMarked,
   Sun,
   Moon,
+  Settings,
   CheckCircle2,
   AlertCircle,
 } from '@lucide/vue'
@@ -39,6 +43,8 @@ import {
   sidebarOpen,
   toggleSidebar,
   openEr,
+  openSettings,
+  updatePreferences,
   newQuery,
   closeTabs,
   openScript,
@@ -57,6 +63,7 @@ const transferring = ref(false)
 const transferHidden = ref(false)
 const inDatabase = computed(() => w.module === 'database')
 const tabViews = {
+  settings: defineAsyncComponent(() => import('./components/SettingsPage.vue')),
   query: Query,
   table: DataGrid,
   structure: StructureEditor,
@@ -105,31 +112,64 @@ function key(e: KeyboardEvent) {
     if (active.value?.erFocus) active.value.erFocus = false
     else w.panel = ''
   }
-  if (!(e.metaKey || e.ctrlKey)) return
-  const key = e.key.toLowerCase()
-  if (!inDatabase.value) {
-    if (key === 'w') {
-      w.module = 'database'
-      e.preventDefault()
-      return
-    }
-    if (key === 'n' || key === 't' || (e.shiftKey && ['l', 'h'].includes(key))) w.module = 'database'
-    else return
-  }
-  if (key === 'o') void openScript()
-  else if (key === 'n') w.connection = {}
-  else if (key === 't') newQuery()
-  else if (key === 'b') toggleSidebar()
-  else if (e.shiftKey && key === 'l') toggle('library')
-  else if (e.shiftKey && key === 'h') toggle('history')
-  else if (key === 'w' && active.value) void closeTabs([active.value])
-  else return
+}
+// Resolve workspace bindings before CodeMirror handles its own editing commands.
+function workspaceShortcut(e: KeyboardEvent) {
+  if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || document.querySelector('dialog[open]')) return
+  if (e.target instanceof HTMLElement && e.target.hasAttribute('data-record-shortcut')) return
+  const code = shortcutCode(e)
+  if (!code) return
+  const action = actions.find((k) => prefs[k] === code)
+  if (!action || action === 'executeKey' || action === 'executeAllKey') return
+  if (!inDatabase.value && (action === 'openFileKey' || action === 'sidebarKey')) return
+  if (inDatabase.value && action === 'closeTabKey' && !active.value) return
   e.preventDefault()
+  e.stopPropagation()
+  if (action === 'settingsKey') {
+    openSettings()
+    return
+  }
+  if (!inDatabase.value) {
+    w.module = 'database'
+    if (action === 'closeTabKey') return
+  }
+  if (action === 'openFileKey') void openScript()
+  else if (action === 'newConnectionKey') w.connection = {}
+  else if (action === 'newQueryKey') newQuery()
+  else if (action === 'sidebarKey') toggleSidebar()
+  else if (action === 'libraryKey') toggle('library')
+  else if (action === 'historyKey') toggle('history')
+  else if (action === 'closeTabKey' && active.value) void closeTabs([active.value])
 }
 watch(
-  () => w.dark,
-  (dark) => {
-    void appWindow?.setTheme(dark ? 'dark' : 'light').catch(() => {})
+  () => prefs.theme,
+  (theme) => {
+    void appWindow?.setTheme(theme === 'system' ? null : theme).catch(() => {})
+  },
+  { immediate: true },
+)
+watch(
+  () => [prefs.editorFont, prefs.editorSize],
+  () => {
+    const style = document.documentElement.style
+    style.setProperty('--editor-font', fontFamily(prefs.editorFont))
+    style.setProperty('--editor-size', prefs.editorSize + 'px')
+  },
+  { immediate: true },
+)
+watch(
+  () => prefs.zoom,
+  async (percent, previous) => {
+    if (!previous && percent === 100) return
+    if (!desktop) {
+      document.documentElement.style.zoom = String(percent / 100)
+      return
+    }
+    try {
+      await getCurrentWebview().setZoom(percent / 100)
+    } catch {
+      notify('无法调整窗口缩放', true)
+    }
   },
   { immediate: true },
 )
@@ -145,7 +185,7 @@ async function guard(e: CloseRequestedEvent) {
   if (
     !w.lineageDirty &&
     !w.tabs.some(
-      (t) => (t.dirty && (t.type !== 'query' || !stored || !w.keepDrafts)) || t.busy || t.transaction,
+      (t) => (t.dirty && (t.type !== 'query' || !stored || !prefs.keepDrafts)) || t.busy || t.transaction,
     )
   )
     return
@@ -164,6 +204,7 @@ async function guard(e: CloseRequestedEvent) {
   }
 }
 onMounted(async () => {
+  window.addEventListener('keydown', workspaceShortcut, true)
   window.addEventListener('keydown', key)
   if (!appWindow) return
   unlistenClose = await appWindow.onCloseRequested(guard)
@@ -173,6 +214,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', workspaceShortcut, true)
   window.removeEventListener('keydown', key)
   unlistenClose?.()
   unlistenResize?.()
@@ -188,15 +230,15 @@ onBeforeUnmount(() => {
       data-tauri-drag-region
     />
     <template v-if="inDatabase">
-      <button class="create-action" title="新建连接 (⌘N)" @click="w.connection = {}">
+      <button class="create-action" :title="shortcutTitle('newConnectionKey')" @click="w.connection = {}">
         <DatabaseZap />
         新建连接
       </button>
-      <button class="create-action" title="新建查询 (⌘T)" @click="newQuery()">
+      <button class="create-action" :title="shortcutTitle('newQueryKey')" @click="newQuery()">
         <FilePlus2 />
         新建查询
       </button>
-      <button class="create-action" title="打开 SQL 文件 (⌘O)" @click="openScript">
+      <button class="create-action" :title="shortcutTitle('openFileKey')" @click="openScript">
         <FolderOpen />
         打开 SQL
       </button>
@@ -222,7 +264,7 @@ onBeforeUnmount(() => {
       <div class="grow" data-tauri-drag-region />
       <button
         class="icon"
-        title="SQL 库 (⌘⇧L)"
+        :title="shortcutTitle('libraryKey')"
         :class="{ on: w.panel === 'library' }"
         @click="toggle('library')"
       >
@@ -230,7 +272,7 @@ onBeforeUnmount(() => {
       </button>
       <button
         class="icon"
-        title="执行历史 (⌘⇧H)"
+        :title="shortcutTitle('historyKey')"
         :class="{ on: w.panel === 'history' }"
         @click="toggle('history')"
       >
@@ -259,9 +301,22 @@ onBeforeUnmount(() => {
         从当前查询导入
       </button>
     </template>
-    <button class="icon" :title="w.dark ? '切换到浅色' : '切换到深色'" @click="w.dark = !w.dark">
-      <Moon v-if="w.dark" />
+    <button
+      class="icon"
+      :title="dark ? '切换到浅色' : '切换到深色'"
+      @click="updatePreferences({ theme: dark ? 'light' : 'dark' })"
+    >
+      <Moon v-if="dark" />
       <Sun v-else />
+    </button>
+    <button
+      class="icon"
+      aria-label="全局设置"
+      :title="shortcutTitle('settingsKey')"
+      :class="{ on: inDatabase && active?.type === 'settings' }"
+      @click="openSettings()"
+    >
+      <Settings />
     </button>
   </header>
   <main :class="{ 'both-sides': inDatabase && sidebarOpen && referenceOpen }">

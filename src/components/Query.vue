@@ -10,8 +10,8 @@ import {
   drawSelection,
 } from '@codemirror/view'
 import { EditorState, Compartment, Prec } from '@codemirror/state'
-import { history, historyKeymap, defaultKeymap, indentWithTab } from '@codemirror/commands'
-import { bracketMatching, foldGutter, syntaxHighlighting } from '@codemirror/language'
+import { history, historyKeymap, defaultKeymap, indentWithTab, isolateHistory } from '@codemirror/commands'
+import { bracketMatching, foldGutter, indentUnit, syntaxHighlighting } from '@codemirror/language'
 import {
   closeBrackets,
   closeBracketsKeymap,
@@ -73,7 +73,8 @@ import ExecutionPlan from './ExecutionPlan.vue'
 import AnalyzePlan from './AnalyzePlan.vue'
 import ExportGrid from './ExportGrid.vue'
 import type { QueryGrid, QueryParameter, Tab } from '../types'
-import { defaultRules, parameterPatterns, queryParameters, type ParameterRule } from '../sql/parameters'
+import { parameterPatterns, queryParameters, type ParameterRule } from '../sql/parameters'
+import { prefs, queryRules, shortcutTitle } from '../preferences'
 import QueryParameters from './QueryParameters.vue'
 import ParameterRules from './ParameterRules.vue'
 import { queryResult, copyResult, rowCount, type Result } from '../queryResults'
@@ -98,7 +99,7 @@ const results = ref<Result[]>([]),
   task = ref(''),
   stopping = ref(false)
 const omitted = ref(0)
-const rules = ref(defaultRules())
+const rules = ref(queryRules())
 const settingRules = ref(false)
 function applyRules(updated: ParameterRule) {
   rules.value = updated
@@ -186,19 +187,23 @@ watch(() => t.resultVersion, resetResult)
 const production = computed(() => isProduction(profile.value, t.db))
 function language() {
   const kind = profile.value?.kind ?? 'mysql'
-  const complete = editorCompletion(kind, () => {
-    const { id, db } = t
-    if (!id || !db || !w.online.has(id) || w.module !== 'database') return
-    return {
-      schema: kind === 'mysql' ? db : (t.schema ?? ''),
-      namespaces: kind === 'mysql' ? (w.databases[id] ?? []) : schemas.value,
-      ...completionCatalog(id, db),
-    }
-  })
+  const complete = editorCompletion(
+    kind,
+    () => {
+      const { id, db } = t
+      if (!id || !db || !w.online.has(id) || w.module !== 'database') return
+      return {
+        schema: kind === 'mysql' ? db : (t.schema ?? ''),
+        namespaces: kind === 'mysql' ? (w.databases[id] ?? []) : schemas.value,
+        ...completionCatalog(id, db),
+      }
+    },
+    prefs.autocomplete,
+  )
   return [sql({ dialect: dialect.value }), complete]
 }
 watch(
-  () => [t.id, t.db, t.schema, w.revision, w.online.has(t.id)],
+  () => [t.id, t.db, t.schema, w.revision, w.online.has(t.id), prefs.autocomplete],
   () => {
     if (cm) {
       closeCompletion(cm)
@@ -302,6 +307,7 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
   if (!text) return notify('请先输入 SQL')
   if (!profile.value || !w.online.has(t.id)) return notify('请先连接并选择目标数据库', true)
   const confirmed = explanation ? explanation.analyze : needsConfirmation(text)
+  const previewRead = !explanation && !confirmed && prefs.previewReads
   const transaction = explanation?.analyze ? undefined : t.transaction
   const protectedTarget = hasProduction(profile.value)
   if (
@@ -321,13 +327,15 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
           ? plan.value.parameters
           : undefined
       parameters = await new Promise<QueryParameter[] | undefined>((resolve) => {
-        prompt.value = { text, inputs, previous, next: !explanation && confirmed, resolve }
+        prompt.value = { text, inputs, previous, next: !explanation && (confirmed || previewRead), resolve }
       })
       if (!parameters) return
     }
   } catch (e) {
     return notify(message(e), true)
   }
+  // An optional preview must never promote an ordinary read to a confirmed write.
+  if (previewRead && !(await ask('执行前预览', '目标为 ' + label(id, db, schema), '继续执行', text))) return
   if (
     !explanation &&
     confirmed &&
@@ -354,7 +362,7 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
   try {
     const data = await run<QueryGrid | { sets: QueryGrid[]; omitted?: number }>(t.id, t.db, {
       action: 'query',
-      batchSize: explanation ? undefined : w.queryBatchSize,
+      batchSize: explanation ? undefined : prefs.queryBatchSize,
       sql: text,
       parameters,
       confirmed,
@@ -414,10 +422,14 @@ async function format() {
     const { format } = await import('sql-formatter')
     const formatted = format(t.sql, {
       language: profile.value?.kind === 'postgres' ? 'postgresql' : 'mysql',
-      keywordCase: 'upper',
+      keywordCase: prefs.keywordCase,
+      tabWidth: prefs.indent,
       paramTypes: { custom: parameterPatterns(rules.value) },
     })
-    cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: formatted } })
+    cm.dispatch({
+      changes: { from: 0, to: cm.state.doc.length, insert: formatted },
+      annotations: isolateHistory.of('full'),
+    })
   } catch (e) {
     notify(message(e), true)
   }
@@ -445,6 +457,48 @@ function switchDb(e: Event) {
   error.value = ''
 }
 defineExpose({ execute, save })
+const appearance = new Compartment()
+const commands = new Compartment()
+function queryKeys() {
+  return keymap.of([
+    {
+      key: prefs.executeKey,
+      run: () => {
+        void execute()
+        return true
+      },
+    },
+    {
+      key: prefs.executeAllKey,
+      run: () => {
+        void execute('all')
+        return true
+      },
+    },
+  ])
+}
+watch(
+  () => [prefs.executeKey, prefs.executeAllKey],
+  () => {
+    cm?.dispatch({ effects: commands.reconfigure(queryKeys()) })
+  },
+)
+function displayOptions() {
+  return [
+    prefs.lineNumbers ? lineNumbers() : [],
+    prefs.wrapLines ? EditorView.lineWrapping : [],
+    indentUnit.of(' '.repeat(prefs.indent)),
+    EditorState.tabSize.of(prefs.indent),
+  ]
+}
+watch(
+  () => [prefs.lineNumbers, prefs.wrapLines, prefs.indent, prefs.editorSize, prefs.editorFont],
+  () => {
+    cm?.dispatch({ effects: appearance.reconfigure(displayOptions()) })
+    cm?.requestMeasure()
+  },
+  { flush: 'post' },
+)
 onMounted(() => {
   cm = new EditorView({
     parent: editor.value!,
@@ -452,7 +506,7 @@ onMounted(() => {
       doc: t.sql,
       extensions: [
         EditorView.contentAttributes.of({ 'aria-label': 'SQL 编辑器', spellcheck: 'false' }),
-        lineNumbers(),
+        appearance.of(displayOptions()),
         highlightSpecialChars(),
         history(),
         foldGutter(),
@@ -464,26 +518,13 @@ onMounted(() => {
         highlightSelectionMatches(),
         lang.of(language()),
         syntaxHighlighting(sqlTheme),
+        Prec.highest(commands.of(queryKeys())),
         Prec.highest(
           keymap.of([
             {
               key: 'Mod-Shift-s',
               run: () => {
                 void saveScript()
-                return true
-              },
-            },
-            {
-              key: 'Mod-Shift-Enter',
-              run: () => {
-                void execute('all')
-                return true
-              },
-            },
-            {
-              key: 'Mod-Enter',
-              run: () => {
-                void execute()
                 return true
               },
             },
@@ -542,7 +583,7 @@ onBeforeUnmount(() => {
       </button>
       <button
         v-else
-        title="运行选中内容或当前语句 (⌘↵)"
+        :title="shortcutTitle('executeKey')"
         class="icon play"
         :disabled="t.busy"
         @click="execute()"

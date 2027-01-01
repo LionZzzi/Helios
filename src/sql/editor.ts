@@ -28,9 +28,10 @@ function icon({ type = 'keyword' }: Completion) {
   return el.cloneNode(true) as HTMLElement
 }
 
-export function editorCompletion(kind: Kind, target: () => Target | undefined) {
+export function editorCompletion(kind: Kind, target: () => Target | undefined, activateOnTyping = true) {
   return autocompletion({
     override: [sqlCompletion(kind, target)],
+    activateOnTyping,
     activateOnTypingDelay: 75,
     interactionDelay: 0,
     icons: false,

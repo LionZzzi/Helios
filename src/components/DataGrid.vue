@@ -21,12 +21,26 @@ import {
   RotateCcw,
   Save,
   SquarePen,
+  Settings2,
   Trash2,
   Undo2,
   X,
 } from '@lucide/vue'
-import { w, recover, profileFor, label, notify, copy, copiedRow, ask, resize, openTable } from '../work'
+import {
+  w,
+  recover,
+  profileFor,
+  label,
+  notify,
+  copy,
+  copiedRow,
+  ask,
+  resize,
+  openTable,
+  openSettings,
+} from '../work'
 import { run, message } from '../api'
+import { pageKey, tableDefault, prefs, pageSizes } from '../preferences'
 import type { Cell, Change, Column, Grid, Row, Tab } from '../types'
 import { describeFilter, type Filter } from '../gridFilter'
 import ExportGrid from './ExportGrid.vue'
@@ -53,7 +67,7 @@ const editable = computed(
 const error = ref(''),
   ms = ref(0),
   page = ref(1),
-  size = ref(100),
+  size = ref((table && tableDefault(t)) ?? prefs.tablePageSize),
   sort = ref(''),
   desc = ref(false)
 const filter = ref<Filter | null>(null)
@@ -139,7 +153,21 @@ function filterSelection() {
   })
 }
 const pending = computed(() => Array.from(drafts.entries()))
-const pages = [25, 50, 100, 200, 500, 1000]
+const showPageSettings = ref(false)
+function showDefaults() {
+  showPageSettings.value = false
+  openSettings('tablePageSize')
+}
+function savePageSize(inherit: boolean) {
+  try {
+    if (inherit) localStorage.removeItem(pageKey(t))
+    else localStorage.setItem(pageKey(t), String(size.value))
+    showPageSettings.value = false
+    notify('下次打开此表时，每页显示 ' + (inherit ? prefs.tablePageSize : size.value) + ' 行')
+  } catch {
+    notify('无法保存此表的分页设置', true)
+  }
+}
 let nextId = 0
 function before(r: number): Row {
   return Object.fromEntries(cols.value.map((col, i) => [col.name, grid.value!.rows[r][i]]))
@@ -297,14 +325,28 @@ async function insert() {
   scroller.value?.focus({ preventScroll: true })
   if (scroller.value) scroller.value.scrollTop = 0
 }
-function remove(r: number) {
+async function remove(r: number) {
   if (!editable.value) return
   if (r < 0) {
     added.value = added.value.filter((i) => i !== r)
     record(r)
     selected.value = undefined
   } else if (drafts.get(r)?.kind === 'delete') record(r)
-  else record(r, { kind: 'delete', before: before(r) })
+  else {
+    const original = grid.value
+    if (
+      prefs.confirmDelete &&
+      !(await ask(
+        '标记删除此行？',
+        table!.name + ' · 第 ' + rowNum(r) + ' 行。提交前可以撤销。',
+        '标记删除',
+        undefined,
+        true,
+      ))
+    )
+      return
+    if (editable.value && original === grid.value) record(r, { kind: 'delete', before: before(r) })
+  }
 }
 function rowNum(r: number) {
   return r < 0 ? '+' : (page.value - 1) * size.value + r + 1
@@ -317,7 +359,8 @@ function needsExpandedCell(v: Cell | undefined) {
   return v != null && (v.length > previewLimit || /[\r\n]/.test(v))
 }
 function cellPreview(v: Cell | undefined) {
-  if (v == null) return display(v)
+  if (v === null) return prefs.nullLabel
+  if (v === undefined) return display(v)
   const text =
     v.length > previewLimit ? v.slice(0, previewLimit).replace(/[\uD800-\uDBFF]$/, '') + '...' : v
   if (!/[\r\n]/.test(text)) return text
@@ -617,7 +660,7 @@ watch(
         @keydown="onKey"
         @paste="pasteRow"
       >
-        <table class="data" :class="{ results: !table, virtual: batch }">
+        <table class="data" :class="{ results: !table, virtual: batch, unstriped: !prefs.stripes }">
           <colgroup>
             <col :style="{ width: batch ? '72px' : '48px' }" />
             <col v-for="(col, c) in cols" :key="c" :style="{ width: width(c, col) + 'px' }" />
@@ -747,9 +790,16 @@ watch(
         <span v-else-if="table" class="name" :title="readonly || grid.sql">{{ readonly || grid.sql }}</span>
         <span v-if="!batch" class="grow" />
         <template v-if="table">
-          <select aria-label="每页行数" :value="size" :disabled="t.busy" @change="changeSize">
-            <option v-for="n in pages" :value="n" :key="n">{{ n }} / 页</option>
+          <select
+            aria-label="每页行数"
+            title="仅当前表数据页"
+            :value="size"
+            :disabled="t.busy"
+            @change="changeSize"
+          >
+            <option v-for="n in pageSizes" :value="n" :key="n">{{ n }} / 页</option>
           </select>
+          <button class="icon" title="表格分页设置" @click="showPageSettings = true"><Settings2 /></button>
           <button
             class="icon"
             title="首页"
@@ -834,6 +884,19 @@ watch(
         </button>
       </div>
     </Teleport>
+    <Modal v-if="showPageSettings && table" title="表格分页设置" @close="showPageSettings = false">
+      <p class="detail">
+        {{ table.name }} · 当前每页 {{ size }} 行，重新打开时使用{{
+          tableDefault(t) ? '此表默认值 ' + tableDefault(t) : '全局默认值 ' + prefs.tablePageSize
+        }}
+        行。
+      </p>
+      <button class="link" @click="showDefaults">修改全局设置</button>
+      <footer>
+        <button class="btn" :disabled="!tableDefault(t)" @click="savePageSize(true)">使用全局默认值</button>
+        <button class="btn primary" @click="savePageSize(false)">设为此表的默认值</button>
+      </footer>
+    </Modal>
     <Modal
       v-if="editing?.expanded"
       :title="'编辑单元格 · ' + cols[editing.c].name"

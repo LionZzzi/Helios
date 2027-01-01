@@ -15,6 +15,7 @@ import {
   LockKeyhole,
   RefreshCw,
   SquarePen,
+  Settings,
   Table2,
   TableProperties,
   Users,
@@ -161,6 +162,7 @@ onBeforeUnmount(() => {
       >
         <LoaderCircle v-if="t.busy" class="spin" />
         <CodeXml v-else-if="t.type === 'query'" class="blue" />
+        <Settings v-else-if="t.type === 'settings'" class="blue" />
         <Workflow v-else-if="t.type === 'er'" class="blue" />
         <TableProperties v-else-if="t.type === 'structure'" class="violet" />
         <Users v-else-if="t.type === 'access'" class="blue" />
@@ -212,7 +214,11 @@ onBeforeUnmount(() => {
     >
       <button
         role="menuitem"
-        @click="newQuery('', target.id, target.db, target.table?.schema ?? target.schema ?? '')"
+        @click="
+          target.type === 'settings'
+            ? newQuery()
+            : newQuery('', target.id, target.db, target.table?.schema ?? target.schema ?? '')
+        "
       >
         <FilePlus2 />
         新建查询
@@ -247,7 +253,7 @@ onBeforeUnmount(() => {
           复制表名
         </button>
       </template>
-      <template v-else>
+      <template v-else-if="target.type === 'query'">
         <button role="menuitem" @click="duplicateQuery(target)">
           <CopyPlus />
           复制标签页

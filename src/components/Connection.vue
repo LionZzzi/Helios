@@ -18,7 +18,19 @@ import {
 import Modal from './Modal.vue'
 import Engine from './Engine.vue'
 import { connect, saveSecret, message, pickPath } from '../api'
-import { w, uid, start, stop, notify, choose, newQuery, allGroups, defaultDatabase } from '../work'
+import { prefs, timeouts, valid } from '../preferences'
+import {
+  w,
+  uid,
+  start,
+  stop,
+  notify,
+  choose,
+  newQuery,
+  allGroups,
+  defaultDatabase,
+  updatePreferences,
+} from '../work'
 import { blankProfile, groupPath, normalize, parseUrl, runtimeKey, targetKey } from '../connections'
 import type { Profile, Kind, Jump } from '../types'
 
@@ -31,6 +43,16 @@ if (copy) Object.assign(form, { id: uid(), name: form.name + ' 副本', remember
 if (group) form.group = group
 const ssh = reactive<Jump>(form.ssh ?? { host: '', port: 22, user: '', key: '' })
 const tab = ref('常规')
+type TimeoutDefaults = Pick<Profile, (typeof timeouts)[number][0]>
+const globalDraft = ref<TimeoutDefaults>()
+function editDefaults() {
+  globalDraft.value = Object.fromEntries(timeouts.map(([key]) => [key, prefs[key]]))
+}
+function saveDefaults() {
+  if (!globalDraft.value || !updatePreferences(globalDraft.value)) return
+  globalDraft.value = undefined
+  success.value = ''
+}
 const sections = [
   { label: '常规', icon: Server },
   { label: 'SSH 隧道', icon: ArrowRightLeft },
@@ -57,11 +79,6 @@ const certs = [
   ['ca', 'CA 证书'],
   ['cert', '客户端证书'],
   ['key', '客户端私钥'],
-] as const
-const timeouts = [
-  ['connectTimeout', '连接超时', 300],
-  ['queryTimeout', '查询超时', 86400],
-  ['idleTimeout', '空闲超时', 86400],
 ] as const
 const names = (s: string) => [
   ...new Set(
@@ -146,13 +163,10 @@ async function submit(action: 'test' | 'save' | 'connect') {
   if (form.ssh && (!ssh.host.trim() || !ssh.user.trim() || !portOk(ssh.port)))
     return invalid('SSH 隧道', '请填写 SSH 主机、端口和用户名。')
   if (form.tls && !!form.cert !== !!form.key) return invalid('TLS / SSL', '客户端证书和私钥须成对提供。')
-  for (const [field, label, max] of timeouts) {
-    const v = form[field]!
-    if (!Number.isInteger(v) || v < 1 || v > max)
-      return invalid('高级', label + '须为 1 至 ' + max + ' 秒的整数。')
+  for (const [field, label, min, max] of timeouts) {
+    if (form[field] !== undefined && !valid(field, form[field]))
+      return invalid('高级', label + '须为 ' + min + ' 至 ' + max + ' 秒的整数。')
   }
-  if (!Number.isInteger(form.idleDisconnect) || form.idleDisconnect! < 0 || form.idleDisconnect! > 86400)
-    return invalid('高级', '空闲断开须为 0 到 86400 秒的整数。')
   const profile = {
     ...form,
     group: groupPath(form.group),
@@ -483,26 +497,36 @@ async function submit(action: 'test' | 'save' | 'connect') {
             </p>
           </fieldset>
           <fieldset :disabled="!!busy" v-else>
-            <label v-for="[k, label, max] in timeouts" :key="k">
-              {{ label }}
-              <div class="line">
-                <input type="number" :min="1" :max="max" :aria-label="label" v-model.number="form[k]" />
-                <small>秒</small>
-              </div>
-            </label>
-            <label>
-              空闲断开
+            <div class="line">
+              <small>编辑数值只覆盖当前连接</small>
+              <span class="grow" />
+              <button class="link" type="button" @click="editDefaults">修改全局超时</button>
+            </div>
+            <div v-for="[k, label, min, max] in timeouts" :key="k" class="pair">
+              <label :for="k">{{ label }}</label>
               <div class="line">
                 <input
+                  :id="k"
                   type="number"
-                  min="0"
-                  max="86400"
-                  aria-label="空闲断开"
-                  v-model.number="form.idleDisconnect"
+                  :min="min"
+                  :max="max"
+                  :aria-label="label"
+                  :value="form[k] ?? prefs[k]"
+                  @input="form[k] = ($event.target as HTMLInputElement).valueAsNumber"
                 />
                 <small>秒</small>
+                <small class="timeout-scope" v-if="form[k] === undefined">继承全局</small>
+                <button
+                  v-else
+                  type="button"
+                  class="link timeout-scope"
+                  :title="label + '恢复继承'"
+                  @click="delete form[k]"
+                >
+                  恢复继承 · {{ prefs[k] }}
+                </button>
               </div>
-            </label>
+            </div>
             <label>
               可见数据库
               <input v-model="visibleNames" placeholder="全部可见，多个库名用逗号分隔" />
@@ -548,8 +572,42 @@ async function submit(action: 'test' | 'save' | 'connect') {
       </footer>
     </form>
   </Modal>
+  <Modal v-if="globalDraft" title="全局设置 · 连接" :width="480" @close="globalDraft = undefined">
+    <p class="detail">
+      更改会影响所有继承全局值的连接，下次连接或重连时生效。取消当前连接表单不会撤销已应用的全局值。
+    </p>
+    <form class="global-timeouts" @submit.prevent="saveDefaults">
+      <label v-for="[key, label, min, max] in timeouts" :key="key" class="pair">
+        {{ label }}
+        <span class="line">
+          <input
+            type="number"
+            :aria-label="label"
+            :min="min"
+            :max="max"
+            required
+            v-model.number="globalDraft[key]"
+          />
+          <small>秒</small>
+        </span>
+      </label>
+      <footer>
+        <button class="btn" type="button" @click="globalDraft = undefined">取消</button>
+        <button class="btn primary" type="submit">应用并返回</button>
+      </footer>
+    </form>
+  </Modal>
 </template>
 <style scoped>
+.global-timeouts .pair {
+  margin-top: 12px;
+}
+.timeout-scope {
+  flex: none;
+  width: 116px;
+  text-align: center;
+  font-size: 12px;
+}
 .connection-grid {
   display: grid;
   grid-template-columns: 153px minmax(0, 1fr);

@@ -1,6 +1,7 @@
 import { markRaw, reactive } from 'vue'
 import { cancelQuery, exportResult, message, run } from './api'
-import { copy, notify, uid, w } from './work'
+import { copy, notify, uid } from './work'
+import { prefs } from './preferences'
 import type { Cell, Grid, QueryGrid, Tab } from './types'
 
 export type Result = Grid & { batch?: ReturnType<typeof batchSession> }
@@ -25,6 +26,7 @@ function batchSession(grid: QueryGrid, { id, db }: Tab) {
   let idle: ReturnType<typeof setTimeout> | undefined
   const state = reactive({
     loaded: grid.loadedRows ?? grid.rows.length,
+    batchSize: undefined as number | undefined,
     total: undefined as number | undefined,
     complete: !grid.hasMore,
     canCount: !!grid.canCount,
@@ -75,7 +77,7 @@ function batchSession(grid: QueryGrid, { id, db }: Tab) {
           action: 'fetchNext',
           resultId,
           offset: state.loaded,
-          size: w.queryBatchSize,
+          size: state.batchSize ?? prefs.queryBatchSize,
         })
         if (disposed || state.stopped) return
         if (next.loadedRows <= state.loaded && next.hasMore) throw Error('结果位置未更新')
