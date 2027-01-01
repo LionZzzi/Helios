@@ -313,6 +313,7 @@ for (const [definition, warning] of [
     await page.locator('.tree').getByText('视图', { exact: true }).click()
     const { area, canvas } = await analyzeFromTree(page, 'paid_orders')
     await expect(area).toContainText(warning)
+    if (definition === 'SELECT ( FROM orders') await expect(area).toContainText('SQL 解析失败')
     await expect(area.getByLabel('血缘 SQL')).toHaveText('SELECT * FROM `main`.`paid_orders`')
     await expect(canvas.locator('.wire')).toHaveCount(1)
     await canvas.getByRole('button', { name: '字段 查询结果.id' }).click()
@@ -413,4 +414,47 @@ test('小窗口下宽表自动折叠，增加画布高度后恢复字段并保�
   await page.setViewportSize({ width: 1440, height: 950 })
   await expect.poll(async () => (await scene.boundingBox())!.x).toBeGreaterThan(before.x)
   await expect(compact).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('MySQL v_monthly_sales 的反引号命名窗口保留视图终点和真实取值列', async ({ page }) => {
+  const view = 'v_monthly_sales'
+  const body =
+    "SELECT date_format(`orders`.`placed_at`, '%Y-%m') AS `month`, count(0) AS `orders`,\n" +
+    'sum(total_amount) AS revenue, round(avg(total_amount), 2) AS avg_order_value,\n' +
+    'lag(sum(total_amount)) OVER `w` AS prev_month_revenue,\n' +
+    'round((sum(total_amount)-lag(sum(total_amount)) OVER `w`) / nullif(lag(sum(total_amount)) OVER `w`,0)*100,2) AS mom_growth_pct\n' +
+    "FROM `orders` WHERE status IN ('paid','shipped','completed') GROUP BY date_format(placed_at,'%Y-%m') WINDOW `w` AS (ORDER BY date_format(placed_at,'%Y-%m'))"
+  await connectTestSession(page, (request) => {
+    if (request.action === 'objects') return [[view, 'VIEW']]
+    if (request.action === 'viewDefinition') return body
+    if (request.action !== 'lineageMetadata') throw Error('仅查看目录')
+    const target = request.table.name === view
+    return {
+      kind: target ? 'view' : 'table',
+      columns: (target
+        ? ['month', 'orders', 'revenue', 'avg_order_value', 'prev_month_revenue', 'mom_growth_pct']
+        : ['id', 'customer_id', 'status', 'shipping_city', 'total_amount', 'placed_at']
+      ).map((name) => ({ name, ty: 'int' })),
+      dependencies: target ? [{ name: 'orders', schema: 'main' }] : [],
+    }
+  })
+  await page.locator('.tree').getByText('视图', { exact: true }).click()
+  const { area, canvas } = await analyzeFromTree(page, view)
+  await expect(area.getByRole('button', { name: '仅看静态' })).toBeVisible()
+  await expect(area.getByLabel('血缘 SQL')).toContainText('CREATE VIEW `main`.`v_monthly_sales` AS')
+  await expect(canvas.getByRole('button', { name: '查询结果', exact: true })).toHaveCount(0)
+  await expect(canvas.locator('.wire')).toHaveCount(5)
+  const field = (name: string) =>
+    canvas.getByRole('button', { name: '字段 main.' + view + '.' + name, exact: true })
+  const win = area.getByLabel('血缘详情').getByText(/WINDOW · orders\.placed_at/)
+  await expect(win).toHaveCount(1)
+  await expect(field('orders')).toContainText('行数')
+  await field('mom_growth_pct').click()
+  await expect(canvas.locator('.field-row.linked code')).toHaveText(['total_amount', 'mom_growth_pct'])
+  await expect(area.getByLabel('血缘 SQL').locator('.lineage-mark')).toContainText('OVER `w`')
+  await expect(win).toHaveCount(1)
+  await field('revenue').click()
+  await expect(win).toHaveCount(0)
+  await field('orders').click()
+  await expect(area.getByLabel('血缘详情')).toContainText('统计当前查询处理后的行数')
 })

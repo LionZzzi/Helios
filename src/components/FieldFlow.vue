@@ -10,6 +10,7 @@ const props = defineProps<{
   fields: FieldGraph
   trace: FieldTrace
   active: FieldRow
+  reorderRows: boolean
 }>()
 defineEmits<{ inspect: [row: FieldRow] }>()
 const marker = useId()
@@ -24,7 +25,9 @@ const box = computed(() => {
   if (size.width < 610 && (size.width < 405 || props.trace.rows.size > 2)) return small
   return size.height < 103 ? short : flowSize
 })
-const graph = computed(() => layoutGraph(props.nodes, [], props.fields, props.trace, box.value))
+const graph = computed(() =>
+  layoutGraph(props.nodes, [], props.fields, props.trace, box.value, false, props.reorderRows),
+)
 
 function reveal(row: FieldRow) {
   const card = graph.value.nodes.find((entry) => entry.node.id === row.nodeId)

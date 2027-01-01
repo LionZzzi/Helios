@@ -12,6 +12,12 @@ const joinStarts = new Set(['JOIN', 'INNER', 'LEFT', 'RIGHT', 'CROSS', 'NATURAL'
 // Rewrite only the parser input, never the editor text or its token ranges.
 export function mysqlFallback(sql: string, { tokens, start, end }: Statement) {
   const groups: { open: number; leading: boolean; joined: boolean }[] = []
+  // MySQL quotes window names in catalog definitions, while the parser
+  // accepts only bare names here. Keep quoted columns and literals intact.
+  const windowNames = new Map<string, string>()
+  const windowClauses = new Set<number>()
+  let used: Set<string> | undefined
+  let nextName = 0
   let text: string[] | undefined
   function replace(token: Token, value: string) {
     text ??= sql.slice(start, end).split('')
@@ -20,7 +26,30 @@ export function mysqlFallback(sql: string, { tokens, start, end }: Statement) {
   }
   for (const [i, token] of tokens.entries()) {
     const group = groups.at(-1)
-    const { word } = token
+    const { word, depth } = token
+    if (word === 'WINDOW') windowClauses.add(depth)
+    if (word === ')') windowClauses.delete(depth + 1)
+    if (terminators.has(word) && word !== 'WINDOW') windowClauses.delete(depth)
+    const previous = tokens[i - 1]?.word
+    if (
+      word.startsWith('`') &&
+      word.endsWith('`') &&
+      word.length > 2 &&
+      (previous === 'OVER' ||
+        (windowClauses.has(depth) &&
+          (previous === 'WINDOW' || previous === ',') &&
+          tokens[i + 1]?.word === 'AS' &&
+          tokens[i + 2]?.word === '('))
+    ) {
+      used ??= new Set(tokens.map((t) => t.word))
+      let temporary: string
+      do {
+        temporary = 'HW' + nextName++
+      } while (used.has(temporary))
+      const original = sql.slice(token.from, token.to)
+      windowNames.set(temporary, original)
+      replace(token, temporary + '\n'.repeat(original.split('\n').length - 1))
+    }
     if (word === '(') {
       const leading = tokens[i - 1]?.word === 'FROM' || (group?.open === i - 1 && group.leading)
       groups.push({ open: i, leading, joined: false })
@@ -48,7 +77,7 @@ export function mysqlFallback(sql: string, { tokens, start, end }: Statement) {
   }
   if (!text) return
   const input = text.join('')
-  if (input.length === text.length) return { input }
+  if (input.length === text.length && !windowNames.size) return { input, windowNames }
   // Translate AST offsets back to the original UTF-16 document after insertions.
   const offsets = new Uint32Array(input.length + 1)
   let offset = 0
@@ -57,7 +86,19 @@ export function mysqlFallback(sql: string, { tokens, start, end }: Statement) {
     offset += part.length
   }
   offsets[offset] = text.length
-  return { input, offsets }
+  return { input, offsets, windowNames }
+}
+
+// Restore only window slots in the parsed tree, before formatting expressions.
+export function restoreWindowNames(ast: unknown, names: Map<string, string>) {
+  if (!names.size || !ast || typeof ast !== 'object') return
+  const node = ast as { type?: string; as_window_specification?: unknown; expr?: { name: string }[] }
+  if (node.type === 'window') {
+    const ref = node.as_window_specification
+    if (typeof ref === 'string' && names.has(ref)) node.as_window_specification = names.get(ref)
+    if (Array.isArray(node.expr)) for (const def of node.expr) def.name = names.get(def.name) ?? def.name
+  }
+  for (const child of Object.values(ast)) restoreWindowNames(child, names)
 }
 
 function span(first: Token, last: Token): SqlRange {

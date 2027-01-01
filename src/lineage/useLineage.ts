@@ -4,7 +4,7 @@ import { profiles, w } from '../work'
 import { enrich, type Supplement } from './enrich'
 import type { DiagramEdge, DiagramNode, LineageDialect, LineageResult } from './model'
 
-export function useLineage() {
+export function useLineage(databaseMode = false) {
   const objectMode = ref(false)
   const definitions = ref(false)
   const sql = ref('')
@@ -130,7 +130,9 @@ export function useLineage() {
     if (!names.includes(database.value)) database.value = names[0] ?? ''
   })
   watch(
-    () => w.lineageInput,
+    // The two workspaces are kept alive independently. Only the SQL editor
+    // may consume a query or a single-object request from the tree.
+    () => (databaseMode ? null : w.lineageInput),
     (input) => {
       if (!input) return
       const { source } = input

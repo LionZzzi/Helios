@@ -1,4 +1,5 @@
-import { invoke, isTauri } from '@tauri-apps/api/core'
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
+import type { Job, Progress, Route, TransferPlan, TransferTable } from './transfer/model'
 import type { Request, Profile, ServerInfo, Table } from './types'
 
 export const desktop = isTauri()
@@ -39,9 +40,8 @@ export async function run<T>(id: string, database: string, request: Request): Pr
   lastActivity.set(id, Date.now())
   try {
     const command = invoke<T>('run', { id, database, request })
-    return await (request.action === 'fetchNext' || request.action === 'countRows'
-      ? trackResult(id, command)
-      : command)
+    const reading = ['fetchNext', 'countRows', 'erDiagram'].includes(request.action)
+    return await (reading ? trackResult(id, command) : command)
   } catch (e) {
     if (
       /connection (?:lost|refused|reset|closed|aborted|timed out)|broken pipe|network is unreachable|unexpected eof|server closed|已断开|连接中断|pool timed out|os error (?:5[14]|6[01])\b/i.test(
@@ -68,6 +68,18 @@ export async function reconnect(id: string, passive = false) {
 }
 export async function cancelQuery(id: string, task: string) {
   return invoke<void>('cancel_query', { id, task })
+}
+export async function previewTransfer(route: Route, table: TransferTable) {
+  requireApp()
+  const preview = trackResult(route.from.id, invoke<TransferPlan>('preview_transfer', { route, table }))
+  return route.from.id === route.to.id ? preview : trackResult(route.to.id, preview)
+}
+export async function runTransfer(job: Job, update: (event: Progress) => void) {
+  requireApp()
+  return invoke<Progress[]>('run_transfer', { job, progress: new Channel<Progress>(update) })
+}
+export async function cancelTransfer(id: string) {
+  return invoke<void>('cancel_transfer', { id })
 }
 export async function pickPath() {
   requireApp()

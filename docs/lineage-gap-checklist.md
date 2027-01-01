@@ -1,5 +1,18 @@
 # Helios 血缘分析功能差距清单
 
+## 本轮实现进度
+
+初次核对的基线和复现输入保留在下方。当前用法见 [血缘分析](../README.md#血缘分析)。
+
+- [x] **01–05 的准确性用例**　已按列序匹配写入、切断清空前的旧值、传递跨层行集影响、展开已知投影、区分筛选与连接口径。用例见 [双数据库方言回归](../tests/lineage-accuracy.spec.ts)。缺少完整目录时仍保留待定，旧快照不含可比较的口径。
+- [x] **06 改表预检**　结构编辑页自动扫描可见视图、读写引用、参与条件的字段。支持查看 SQL、筛选和导出。[界面测试](../tests/lineage-preflight.spec.ts)
+- [x] **血缘图谱**　独立选择连接和数据库，直接查看当前扫描结果。扫描仅在本次会话中保留，不合并旧版本、人工补录或本地 SQL。[工作区测试](../tests/database-graph.spec.ts)
+- [x] **全库血缘扫描**　数据库右键和独立图谱均可启动，分页采集视图、PostgreSQL 物化视图、存储过程静态读写和关联表。第 11 项中的触发器、嵌套调用和动态目标仍未展开。[扫描测试](../tests/lineage-scan.spec.ts)
+- [x] **依据与覆盖情况**　提供关系依据、范围统计、待核实原因和 CSV 导出。[诊断测试](../tests/lineage-evidence.spec.ts)
+- [ ] **08、12、13 部分完成**　已支持成功执行历史的本地检查、按运行补齐输入、保留运行标识和数据集级筛选。外部查询日志按时间筛选、按单次运行切换完整图谱和全部转换属性仍待补齐。
+
+## 初次核对记录
+
 核对日期为 2026-12-31，范围是 [Helios](../README.md#血缘分析) 的 `9f11393` 版本及本地未提交改动。优先级按 MySQL 和 PostgreSQL 桌面开发场景排列。对照项目的能力依据各自官方文档或源码，未做跨产品准确率排名。
 
 **建议先做两件事。** 先修复可能把错误来源显示成确定路径、漏掉下游影响的场景。随后把影响分析接入表结构变更预览，让开发者在生成 SQL 前就能看见受影响的读写语句、视图以及尚未检查的范围。
@@ -32,11 +45,11 @@
 - [ ] **14　缺失｜[手工补录表和字段关系](https://docs.open-metadata.org/v2.1.x/how-to-guides/data-lineage/manual)**　对动态 SQL、外部脚本等解析盲区，允许本地补录来源和说明，标明人工依据，支持撤销。刷新后若与自动解析冲突，保留双方依据供核对。
 - [ ] **15　缺失｜[报表和调度任务详情](https://docs.open-metadata.org/v2.1.x/how-to-guides/data-lineage/explore)**　[当前模型](../src/lineage/model.ts#L22)已有作业和数据集。需要追到具体仪表盘时，再支持导入报表、图表、负责人和对应任务链接。可先从本地文件接入。
 
-## 本地复现与验收
+## 修复前的本地复现与验收标准
 
 运行 `npm test -- 'lineage.*\.spec\.ts' --workers=3`，现有 106 项测试全部通过。另对[解析器](../src/lineage/analyze.ts)、[字段图](../src/lineage/fields.ts)、[影响清单](../src/lineage/impact.ts)、[引用匹配](../src/lineage/references.ts)和[快照与事件导入](../src/lineage/exchange.ts)做了以下独立验证。涉及目录时使用模拟列清单，未连接真实数据库，SQL 仅作解析输入。除特别说明外，SQL 样例均在 MySQL 和 PostgreSQL 两种方言复现。
 
-| 对应项 | 验证输入 | 当前结果 | 建议验收标准 |
+| 对应项 | 验证输入 | 修复前结果 | 建议验收标准 |
 | --- | --- | --- | --- |
 | 01 | `src` 和 `dest` 均只有普通整数列 `(a, b)`，分析 `INSERT INTO dest SELECT b, a FROM src; SELECT a FROM dest;` | 有省略列名提示，但最终 `a` 的已确认上游含 `src.a` | 显式或可靠核定的顺序应得 `src.b → dest.a`，未知顺序就标待定 |
 | 02 | `INSERT INTO staging(amount) SELECT amount FROM batch_a; DELETE FROM staging; INSERT INTO staging(amount) SELECT amount FROM batch_b; SELECT amount FROM staging;` | 无告警，最终值仍追到两批。换成 `TRUNCATE TABLE staging` 时提示跳过，旧值也仍在 | 在可确认清空且顺序执行的前提下，最终值只追到 `batch_b`。去掉清空语句后能追到两批 |

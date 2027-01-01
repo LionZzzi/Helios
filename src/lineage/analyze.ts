@@ -1,7 +1,8 @@
 import mysql from 'node-sql-parser/build/mysql.js'
 import postgresql from 'node-sql-parser/build/postgresql.js'
 import type { AST, Create, Select } from 'node-sql-parser/build/mysql.js'
-import { mysqlFallback, positions, statementsOf, type Statement } from './locations'
+import { mysqlFallback, positions, restoreWindowNames, statementsOf, type Statement } from './locations'
+import { resolveWrites } from './projections'
 import type {
   Condition,
   SqlRange,
@@ -67,6 +68,7 @@ function addSource(field: LineageField, nodeId: string, column: string) {
 function merge(field: LineageField, other: LineageField, separator: string) {
   field.direct = false
   field.transformation = '合并'
+  if (other.countsRows) field.countsRows = true
   if (other.ranges) (field.ranges ??= []).push(...other.ranges)
   if (other.conditions) (field.conditions ??= []).push(...other.conditions)
   if (other.expression !== field.expression) field.expression += separator + other.expression
@@ -81,7 +83,12 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     trimQuery: false,
     parseOptions: { includeLocations: true },
   }
-  const statements: { ast: AST; source: Statement; info: StatementInfo; offsets?: Uint32Array }[] = []
+  const statements: {
+    ast: AST | { type: 'truncate'; name: Relation[] }
+    source: Statement
+    info: StatementInfo
+    offsets?: Uint32Array
+  }[] = []
   const diagnostics: StatementInfo[] = []
   let statementIndex = 0
   let position: ReturnType<typeof positions>
@@ -98,10 +105,35 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
       try {
         ast = parser.astify(sql.slice(source.start, source.end), options)
       } catch (error) {
-        const fallback = dialect === 'mysql' && mysqlFallback(sql, source)
-        if (!fallback) throw error
-        offsets = fallback.offsets
-        ast = parser.astify(fallback.input, options)
+        if (dialect === 'mysql') {
+          const fallback = mysqlFallback(sql, source)
+          if (!fallback) throw error
+          offsets = fallback.offsets
+          ast = parser.astify(fallback.input, options)
+          restoreWindowNames(ast, fallback.windowNames)
+        } else {
+          // 5.4 can consume RETURNING as an alias on a bare DELETE target.
+          // Retry only the unfiltered, single-table form. No returned
+          // projection is mapped to the editor or used as a write source.
+          const tokens = source.tokens
+          const i = tokens.findIndex((t) => t.depth === 0 && t.word === 'RETURNING')
+          if (
+            tokens[0].word !== 'DELETE' ||
+            tokens[1]?.word !== 'FROM' ||
+            !(i === 3 || (i === 5 && tokens[3].word === '.'))
+          )
+            throw error
+          try {
+            ast = parser.astify(
+              sql.slice(source.start, tokens[i].from) +
+                ' AS _helios ' +
+                sql.slice(tokens[i].from, source.end),
+              options,
+            )
+          } catch {
+            throw error
+          }
+        }
       }
       const list = Array.isArray(ast) ? ast.flat() : [ast]
       if (list.length !== 1 || !list[0]) throw Error()
@@ -165,8 +197,9 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     if (before) {
       before.version = before.write ? '第 ' + before.statement + ' 句' : '初始'
       item.version = '第 ' + statementIndex + ' 句'
-      if (item.write !== 'CREATE') {
+      if (item.write !== 'CREATE' && !item.clearsRows && !before.clearsRows) {
         predecessors.set(item, before)
+        if (item.positional) item.positional.previous = before.id
         link(before, item)
       }
     }
@@ -223,6 +256,15 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
       const scope = [local, ...outer]
       const aliases = new Set<string>()
       const using = new Set<string>()
+      const windowKey = (name: string) =>
+        dialect === 'mysql'
+          ? name
+              .replace(/^`(.*)`$/s, '$1')
+              .replaceAll('``', '`')
+              .toLowerCase()
+          : name
+      const windows = new Map(stmt.window?.expr?.map((w) => [windowKey(w.name), w.as_window_specification]))
+      const usedWindows = new Set<string>()
 
       function subquery(body: Select, alias?: string) {
         const child = node('subquery', alias || '子查询 ' + ++subqueries)
@@ -244,14 +286,40 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
           return
         }
         if (ref.type !== 'column_ref') {
+          if (ref.type === 'window') {
+            const name = (value as { as_window_specification?: unknown }).as_window_specification
+            if (typeof name === 'string') {
+              const key = windowKey(name)
+              if (usedWindows.has(key)) return
+              usedWindows.add(key)
+              const definition = windows.get(key)
+              if (definition) visit(definition, field, 'WINDOW')
+              else warnings.add('无法确定命名窗口 ' + name + ' 的定义')
+              return
+            }
+          }
+          const aggregate = value as {
+            name?: string
+            args?: { expr?: { type: string }; distinct?: unknown }
+          }
+          if (
+            field &&
+            ref.type === 'aggr_func' &&
+            aggregate.name?.toUpperCase() === 'COUNT' &&
+            !aggregate.args?.distinct &&
+            (aggregate.args?.expr?.type === 'star' || aggregate.args?.expr?.type === 'number')
+          )
+            field.countsRows = true
           for (const [key, child] of Object.entries(value)) {
             if (key === 'loc') continue
             const usage =
-              key === 'over' || ref.type === 'window'
-                ? 'WINDOW'
-                : (ref.type === 'when' && key === 'cond') || (ref.type === 'case' && key === 'expr')
-                  ? 'CASE'
-                  : role
+              key === 'filter' && ref.type === 'aggr_func'
+                ? 'WHERE'
+                : key === 'over' || ref.type === 'window'
+                  ? 'WINDOW'
+                  : (ref.type === 'when' && key === 'cond') || (ref.type === 'case' && key === 'expr')
+                    ? 'CASE'
+                    : role
             visit(child, field, usage)
           }
           return
@@ -315,11 +383,26 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
               [input.schema, input.table].filter(Boolean).join('.'),
               [input.db, input.schema, input.table].filter(Boolean).join('.'),
             ]
+        // MySQL's information_schema.views can emit db.alias.column even when
+        // SHOW CREATE VIEW uses alias.column. Only bind the declared database.
+        if (dialect === 'mysql' && input.db && input.table && input.as)
+          names.push(input.db + '.' + input.as)
         if (source) (target.inputIds ??= []).push(source.id)
         local.push({ names: names.filter((name): name is string => !!name), node: source })
         visit(input.on, undefined, 'JOIN')
+        if (input.join) {
+          const clause = input.on
+            ? ' ON ' + expression(input.on)
+            : input.using
+              ? ' USING (' + input.using.map(identifier).join(', ') + ')'
+              : ''
+          ;(target.criteria ??= []).push(
+            input.join.toUpperCase() + ' ' + (input.as || input.table || source?.name || '') + clause,
+          )
+        }
         for (const key of input.using ?? []) {
           using.add(identifier(key))
+          ;(target.usingColumns ??= []).push(identifier(key))
           if (local.length !== 2) warnings.add('多表 USING 的左侧来源不确定')
           for (const { node } of local.length === 2 ? local : local.slice(-1))
             if (node) {
@@ -336,6 +419,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         if (alias) aliases.add(alias.toLowerCase())
         const field: LineageField = { name: '', expression: '', sources: [] }
         if (projections[i]) field.ranges = [projections[i]]
+        usedWindows.clear()
         visit(expr, field)
         // A single input is not sufficient: SUM(x), CASE and casts change its meaning.
         if (expr.type === 'column_ref' && !('array_index' in expr) && !expr.collate) field.direct = true
@@ -345,7 +429,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
           ? alias && alias !== identifier(expr.column)
             ? '改名'
             : '直传'
-          : /^COUNT\s*\(\s*\*\s*\)/i.test(field.expression)
+          : field.countsRows && expr.type === 'aggr_func' && /^COUNT\s*\(/i.test(field.expression)
             ? '行数统计'
             : expr.type === 'aggr_func'
               ? '聚合'
@@ -353,10 +437,11 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         return field
       })
       visit(stmt.where, undefined, 'WHERE')
-      visit(stmt.window, undefined, 'WINDOW')
       visit(stmt.distinct, undefined, 'DISTINCT')
       visit(stmt.groupby, undefined, 'GROUP BY')
       visit(stmt.having, undefined, 'HAVING')
+      if (stmt.where) (target.criteria ??= []).push('WHERE ' + expression(stmt.where))
+      if (stmt.having) (target.criteria ??= []).push('HAVING ' + expression(stmt.having))
       // UNION 末尾的 ORDER BY 引用合并后的输出列。
       if ((stmt === select && !unions.length) || stmt.parentheses_symbol)
         visit(stmt.orderby, undefined, 'ORDER BY')
@@ -383,7 +468,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
       if (!wildcard && names[i]) field.name = identifier(names[i])
       target.fields.push(field)
     })
-    if (names.length && (wildcard || names.length > fields.length))
+    if (target.write !== 'INSERT' && names.length && (wildcard || names.length > fields.length))
       warnings.add('部分目标字段无法按位置映射')
     if (!recursive) return
     // UNION already merged the anchor and step. Reading the same output from
@@ -417,11 +502,38 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         info.issue = '暂不支持 SELECT INTO 的写入目标'
     } else if (stmt.type === 'insert' && stmt.values?.type === 'select') {
       const target = physical(stmt.table[0], 'INSERT')
+      target.writeColumns = stmt.columns?.map(identifier)
       query(stmt.values, target, stmt.columns ?? [])
+      if (
+        !stmt.columns?.length ||
+        target.fields.some((f) => f.name === '*') ||
+        stmt.columns.length !== target.fields.length
+      ) {
+        // Projection names are not destination names. Keep these expressions
+        // separate from both later reads and values carried over from earlier writes.
+        target.positional = { dialect, columns: stmt.columns?.map(identifier), values: target.fields }
+        target.fields = []
+      }
       publish(target)
-      if (!stmt.columns?.length) warnings.add('INSERT 未指定目标列，字段名称沿用 SELECT 的输出')
       if (stmt.returning || stmt.on_duplicate_update || ('conflict' in stmt && stmt.conflict))
         info.issue = 'INSERT 仅分析 SELECT 部分'
+    } else if (stmt.type === 'insert' && stmt.values?.type === 'values') {
+      const target = physical(stmt.table[0], 'INSERT')
+      target.writeColumns = stmt.columns?.map(identifier)
+      target.fields = (target.writeColumns ?? []).map((name) => ({
+        name,
+        sources: [],
+        expression: 'VALUES',
+      }))
+      publish(target)
+      if (
+        !target.writeColumns?.length ||
+        stmt.returning ||
+        stmt.on_duplicate_update ||
+        ('conflict' in stmt && stmt.conflict) ||
+        source.tokens.some((t) => t.word === 'SELECT')
+      )
+        info.issue = 'VALUES 仅识别写入目标'
     } else if (stmt.type === 'create') {
       const { view, select, table, query_expr, columns } = stmt as CreateAs
       const dest = view ?? (Array.isArray(table) ? table[0] : table)
@@ -431,6 +543,12 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         query(body, target, columns ?? [])
         publish(target)
       } else info.issue = `已跳过不支持的 CREATE ${stmt.keyword.toUpperCase()} 语句`
+    } else if (stmt.type === 'truncate') {
+      for (const ref of stmt.name) {
+        const target = physical(ref, 'TRUNCATE')
+        target.clearsRows = true
+        publish(target)
+      }
     } else if (stmt.type === 'update' || stmt.type === 'delete') {
       const dml = stmt as unknown as {
         table: Input[]
@@ -457,8 +575,21 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         continue
       }
       const target = physical(base, deleting ? 'DELETE' : 'UPDATE')
+      if (
+        deleting &&
+        !dml.where &&
+        !dml.limit &&
+        !dml.with &&
+        !source.tokens.some((t) => t.word === 'PARTITION')
+      ) {
+        if (dml.returning) info.issue = '未展开 RETURNING 的输出'
+        target.clearsRows = true
+        publish(target)
+        continue
+      }
       if (!deleting && (dml.where || dml.from?.length || dml.limit)) partialUpdates.add(target)
       const columns = deleting ? [] : dml.set!.map((c) => ({ expr: c.value, as: identifier(c.column) }))
+      if (!deleting) target.writeColumns = columns.map((c) => c.as)
       query(
         { type: 'select', with: dml.with, from, columns, where: dml.where } as unknown as Select,
         target,
@@ -504,5 +635,13 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         field.references = refs.get(field.name)
     }
   }
-  return { nodes, edges: [...edges.values()], warnings: [...warnings], statements: diagnostics }
+  const resolved = resolveWrites(nodes)
+  for (const node of resolved)
+    if (node.positional)
+      warnings.add(
+        node.positional.columns?.length
+          ? 'INSERT 目标列数或通配符待核对'
+          : 'INSERT 未指定目标列，需按目录列顺序核对',
+      )
+  return { nodes: resolved, edges: [...edges.values()], warnings: [...warnings], statements: diagnostics }
 }

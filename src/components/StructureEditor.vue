@@ -28,6 +28,7 @@ import { closeTabs, copy, newQuery, openTable, profileFor, recover, w } from '..
 import DdlPanel from './DdlPanel.vue'
 import StructureFields from './StructureFields.vue'
 import StructureDetails from './StructureDetails.vue'
+import StructureImpact from './StructureImpact.vue'
 
 const props = defineProps<{ tab: Tab }>()
 const t = props.tab
@@ -279,6 +280,7 @@ function submit() {
           <div class="line preview-tools">
             <strong>SQL 预览</strong>
             <span class="tag">{{ plan.statements.length }}</span>
+            <StructureImpact v-if="w.current === t.key && w.module === 'database'" :target :draft />
             <span class="grow" />
             <button
               :title="collapsed ? '展开 SQL 预览' : '收起 SQL 预览'"

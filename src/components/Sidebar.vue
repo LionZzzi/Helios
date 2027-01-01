@@ -31,6 +31,7 @@ import {
   ListFilter,
   LocateFixed,
   Network,
+  Workflow,
   RefreshCcw,
   FileText,
   ArrowUpToLine,
@@ -63,6 +64,8 @@ import {
   remove,
   openAccess,
   openTable,
+  openEr,
+  closeTabs,
   active,
   reloadDbs,
   defaultDatabase,
@@ -75,6 +78,8 @@ import {
   openSnippet,
 } from '../work'
 import { run, message } from '../api'
+import { dragTable } from '../er/drag'
+import { diagramNamesChanged, namedKey } from '../er/storage'
 import type { Column, Profile } from '../types'
 import { useTreeSearch } from '../treeSearch'
 import { forgetCatalog } from '../catalog'
@@ -99,6 +104,7 @@ import {
   canPin,
   togglePin,
   savedQueries,
+  diagramNodes,
 } from '../objectTree'
 const icons = {
   tables: Table2,
@@ -280,6 +286,14 @@ async function build(p: Profile, previous?: Node[]) {
       await openNode(p, n, prior)
   }
 }
+watch(diagramNamesChanged, () => {
+  for (const p of profiles.value) {
+    for (const db of roots.value[p.id] ?? []) {
+      const folder = db.children?.find((n) => n.kind === 'diagrams')
+      if (folder?.children) folder.children = diagramNodes(p, db.db)
+    }
+  }
+})
 watch(
   () => w.library,
   () => {
@@ -348,6 +362,7 @@ function onRoot(p: Profile) {
   else closed.value.add(p.id)
 }
 function click(p: Profile, n: Node) {
+  if (n.kind === 'diagram') return openEr(p.id, n.db, { name: n.name })
   if (n.kind === 'snippet' && n.snippet) return openSnippet(n.snippet)
   if (n.kind === 'users') return openAccess(p)
   choose(p.id, n.db, n.kind === 'database' && n.db === defaultDatabase(p) ? p.schema : n.schema)
@@ -392,6 +407,10 @@ async function inspect(p: Profile, n: Node) {
 function selected(p: Profile, n: Node) {
   const t = active.value
   if (n.kind === 'users') return t?.type === 'access' && t.id === p.id
+  if (t?.type === 'er' && !t.table && t.id === p.id && t.db === n.db) {
+    if (t.schema) return n.kind === 'schema' && n.schema === t.schema
+    return n.kind === 'diagram' && n.name === t.erName
+  }
   return (
     t?.id === p.id &&
     t.db === n.db &&
@@ -599,6 +618,35 @@ function pathOf(p: Profile, n: Node) {
 function definition(profile: Profile, n: Node) {
   w.panel = { profile, db: n.db, table: { name: n.label, schema: n.schema } }
 }
+function scanDatabase(p: Profile, { db }: Node) {
+  w.lineageScan = { id: p.id, db }
+  w.module = 'graph'
+}
+function showEr(p: Profile, n: Node) {
+  openEr(p.id, n.db, { schema: n.schema, table: n.kind === 'table' ? n.label : undefined })
+}
+async function removeDiagram(p: Profile, n: Node) {
+  if (
+    !n.name ||
+    !(await ask(
+      '删除本机 ER 图？',
+      '将移除「' + n.name + '」的视图、虚拟关系和注释。数据库结构不受影响。',
+      '删除',
+      undefined,
+      true,
+    ))
+  )
+    return
+  try {
+    localStorage.removeItem(namedKey(p, n.db, n.name))
+    diagramNamesChanged.value++
+    await closeTabs(
+      w.tabs.filter((t) => t.type === 'er' && t.id === p.id && t.db === n.db && t.erName === n.name),
+    )
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
 async function template(p: Profile, n: Node, action: keyof typeof tableTemplates) {
   const path = pathOf(p, n)
   if (action === 'SELECT') return queryAt(p, n, 'SELECT * FROM ' + path + ' LIMIT 100;')
@@ -644,7 +692,14 @@ async function locate() {
   closed.value.delete(t.id)
   const p = profiles.value.find((p) => p.id === t.id)
   if (p?.group) unfoldGroup(p.group)
-  if (p && t.table) {
+  if (p && t.type === 'er' && !t.table) {
+    const db = roots.value[p.id]?.find((n) => n.kind === 'database' && n.db === t.db)
+    if (db) {
+      await openNode(p, db)
+      const folder = db.children?.find((n) => n.kind === 'diagrams')
+      if (folder && !t.schema) await openNode(p, folder)
+    }
+  } else if (p && t.table) {
     const db = roots.value[p.id]?.find((n) => n.db === t.db)
     if (db) {
       await openNode(p, db)
@@ -844,6 +899,10 @@ function lineage(p: Profile, n: Node, dependencies = false) {
                   v-else
                   class="tree-row"
                   :data-kind="n.kind"
+                  :draggable="n.kind === 'table' && active?.type === 'er'"
+                  @dragstart="
+                    n.kind === 'table' && dragTable($event, p.id, n.db, { schema: n.schema, name: n.label })
+                  "
                   :aria-expanded="expandable(n) ? !!n.expanded : undefined"
                   :class="{ selected: selected(p, n) }"
                   :style="{ paddingLeft: 5 + depth * 13 + 'px' }"
@@ -860,6 +919,7 @@ function lineage(p: Profile, n: Node, dependencies = false) {
                   />
                   <span v-else class="chev" />
                   <Database v-if="n.kind === 'database'" class="amber" />
+                  <Workflow v-else-if="n.kind === 'diagram' || n.kind === 'diagrams'" class="blue" />
                   <component
                     :is="n.expanded ? FolderOpen : FolderClosed"
                     v-else-if="n.kind === 'schema'"
@@ -928,7 +988,22 @@ function lineage(p: Profile, n: Node, dependencies = false) {
         @contextmenu.prevent
       >
         <template v-if="menu.n">
-          <button v-if="menu.n.kind !== 'users'" @click="queryAt(menu.p, menu.n)">
+          <button v-if="menu.n.kind === 'diagram'" @click="click(menu.p, menu.n)">
+            <Workflow />
+            打开 ER 图
+          </button>
+          <button
+            v-if="menu.n.kind === 'diagram' && menu.n.name"
+            class="danger"
+            @click="removeDiagram(menu.p, menu.n)"
+          >
+            <Trash2 />
+            删除本机 ER 图
+          </button>
+          <button
+            v-if="menu.n.kind !== 'users' && menu.n.kind !== 'diagram'"
+            @click="queryAt(menu.p, menu.n)"
+          >
             <FilePlus2 />
             新建查询
           </button>
@@ -945,6 +1020,17 @@ function lineage(p: Profile, n: Node, dependencies = false) {
           >
             <ListTree />
             {{ menu.n.parent ? '预览结构' : '对象浏览器' }}
+          </button>
+          <button
+            v-if="['database', 'schema', 'table'].includes(menu.n.kind) || menu.n.group === 'tables'"
+            @click="showEr(menu.p, menu.n)"
+          >
+            <Workflow />
+            查看 ER 图
+          </button>
+          <button v-if="menu.n.kind === 'database'" @click="scanDatabase(menu.p, menu.n)">
+            <Network />
+            全库血缘扫描
           </button>
           <button v-if="isRelation(menu.n)" @click="exporting = { p: menu.p, n: menu.n, data: true }">
             <Download />

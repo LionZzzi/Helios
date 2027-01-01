@@ -17,6 +17,7 @@ import {
 import type { FieldGraph, FieldTrace, FieldRow } from '../lineage/fields'
 import type { Target } from '../lineage/enrich'
 import LineageImpact from './LineageImpact.vue'
+import LineageEvidence from './LineageEvidence.vue'
 import FieldFlow from './FieldFlow.vue'
 import Fold from './Fold.vue'
 import Modal from './Modal.vue'
@@ -39,9 +40,12 @@ const props = defineProps<{
   activeRow?: FieldRow
   root?: FieldRow
   fields?: FieldGraph
+  fieldData?: FieldGraph
+  reorderRows: boolean
   trace?: FieldTrace
   related?: Set<FieldRow>
   enhanced: boolean
+  databaseMode: boolean
   scope: string
   reports: string[]
   statements?: StatementInfo[]
@@ -78,8 +82,14 @@ const influences = computed(() => {
         ? source === props.activeRow || targets.includes(props.activeRow)
         : targets.some((r) => r.nodeId === props.node.id)
       // A view predicate can affect every projected column. Keep distinct SQL jump locations.
-      if (!relevant || condition.range) return relevant
-      const key = JSON.stringify([source.nodeId, source.index, condition.role])
+      if (!relevant) return false
+      const key = JSON.stringify([
+        source.nodeId,
+        source.index,
+        condition.role,
+        condition.range?.from,
+        condition.range?.to,
+      ])
       if (seen.has(key)) return false
       seen.add(key)
       return true
@@ -200,8 +210,8 @@ const columns = computed(() => {
 })
 function sqlRow(index: number, row?: FieldRow) {
   const original = props.node.fields[index]
-  const field = row?.expanded
-    ? { ...original, name: row.name, sources: [{ nodeId: original.sources[0].nodeId, column: row.name }] }
+  const field = row?.resolvedSources
+    ? { ...original, name: row.name, sources: row.resolvedSources }
     : original
   return { field, row, highlight: !!row && row === props.activeRow }
 }
@@ -256,8 +266,9 @@ function hints(field: LineageField) {
       <ListTree class="blue" />
       <strong>血缘详情</strong>
       <span class="grow" />
+      <small v-if="databaseMode" class="green">数据库图谱</small>
       <small
-        v-if="
+        v-else-if="
           objectMode || node.origin || (tab === 'source' && catalog) || activeRow?.expanded === 'database'
         "
         class="green"
@@ -345,6 +356,7 @@ function hints(field: LineageField) {
             </div>
           </div>
           <FieldFlow
+            :reorder-rows
             ref="flow"
             :nodes
             :fields
@@ -369,6 +381,7 @@ function hints(field: LineageField) {
         @pick="(id, row) => emit('pick', id, row)"
       />
       <template v-else-if="tab === 'issues'">
+        <LineageEvidence v-if="fieldData" :nodes :edges :graph="fieldData" :reports :statements :scope />
         <div class="note">
           {{ scope }} · {{ reports.length ? '请核对以下提示' : '未发现解析提示，未检查范围外的依赖' }}
         </div>
@@ -383,9 +396,14 @@ function hints(field: LineageField) {
         </button>
       </template>
       <template v-else>
-        <div v-if="node.metadata && (!node.origin || node.fromView)" class="segments data-source">
+        <div
+          v-if="node.metadata && (!node.origin || node.fromView || (databaseMode && !reads))"
+          class="segments data-source"
+        >
           <button :aria-pressed="!catalog" :class="{ on: !catalog }" @click="catalog = false">
-            {{ node.fromView ? '视图定义' : objectMode ? '引用信息' : 'SQL 静态' }}
+            {{
+              node.fromView ? '视图定义' : databaseMode ? '写入来源' : objectMode ? '引用信息' : 'SQL 静态'
+            }}
           </button>
           <button :aria-pressed="catalog" :class="{ on: catalog }" @click="catalog = true">
             数据库字段 · {{ columns.length }}
@@ -450,7 +468,9 @@ function hints(field: LineageField) {
         <div class="note" v-if="node.write">
           第 {{ node.statement }} 句 · {{ node.write }}
           <span v-if="node.write === 'INSERT'">追加写入，脚本开始前的数据来源未知</span>
-          <span v-if="node.write === 'DELETE'">删除会改变保留的行集</span>
+          <span v-if="node.clearsRows">全量清空，旧值不再向后传递</span>
+          <span v-else-if="node.write === 'DELETE'">删除会改变保留的行集</span>
+          <span v-if="node.positional" class="amber">写入列顺序待核实</span>
         </div>
         <div v-if="node.issue" class="note amber">数据库未匹配 · {{ node.issue }}</div>
         <template v-if="catalog && node.metadata">
@@ -503,7 +523,7 @@ function hints(field: LineageField) {
                 <div class="line">
                   {{ reads ? '引用字段' : '输出字段' }} · {{ displayFields.length }}
                   <span class="grow" />
-                  <span v-if="enhanced && !reads" class="green">数据库补充 · 源字段</span>
+                  <span v-if="enhanced && !reads && !databaseMode" class="green">数据库补充 · 源字段</span>
                 </div>
               </th>
             </tr>
@@ -540,7 +560,11 @@ function hints(field: LineageField) {
                     >
                       {{ sourceLabel(from) }}
                     </button>
-                    <div v-for="name in field.unresolved" :key="name" class="amber">
+                    <div
+                      v-for="name in row?.resolvedSources ? [] : field.unresolved"
+                      :key="name"
+                      class="amber"
+                    >
                       {{ name }} · 来源待定
                     </div>
                     <span v-if="!field.sources.length && !field.unresolved?.length" class="sub">

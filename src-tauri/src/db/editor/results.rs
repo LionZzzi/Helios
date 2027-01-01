@@ -123,6 +123,7 @@ pub(super) struct ResultSet {
     name: String,
     schema: Option<String>,
     count: Option<String>,
+    args: Arguments,
     fields: Vec<String>,
     cache: Cache,
     next: mpsc::Sender<Fetch>,
@@ -162,11 +163,37 @@ struct Reader {
 impl Reader {
     // The worker owns both the connection and the borrowing SQLx stream.
     // Waiting for a user never consumes the active query timeout.
-    async fn run(mut self, db: Database, mut client: Client, pid: u64, sql: String) {
-        let sql = sqlx::raw_sql(AssertSqlSafe(sql));
+    async fn run(
+        mut self,
+        db: Database,
+        mut client: Client,
+        pid: u64,
+        sql: String,
+        args: Arguments,
+    ) {
         let complete = match &mut client {
-            Client::My(c) => self.pump(sql.fetch(&mut **c), mysql_cell).await,
-            Client::Pg(c) => self.pump(sql.fetch(&mut **c), pg_cell).await,
+            Client::My(c) => {
+                self.pump(
+                    query_stream!(&mut **c, sql, &args, fetch),
+                    if args.is_empty() {
+                        mysql_cell
+                    } else {
+                        values::mysql_cell
+                    },
+                )
+                .await
+            }
+            Client::Pg(c) => {
+                self.pump(
+                    query_stream!(&mut **c, sql, &args, fetch),
+                    if args.is_empty() {
+                        pg_cell
+                    } else {
+                        values::pg_cell
+                    },
+                )
+                .await
+            }
         };
         if complete {
             return;
@@ -291,11 +318,12 @@ impl Editor {
             cache: cache.clone(),
             duration: p.duration(),
         };
-        tokio::spawn(reader.run(db, client, pid, q.sql.clone()));
+        tokio::spawn(reader.run(db, client, pid, q.sql.clone(), q.args.clone()));
         let mut set = ResultSet {
             name: name.to_owned(),
             schema: q.schema.clone(),
             count: None,
+            args: vec![],
             fields: vec![],
             cache,
             next,
@@ -312,6 +340,9 @@ impl Editor {
         if first.more {
             set.fields = first.columns.iter().map(|c| c.name.clone()).collect();
             set.count = count_sql(&q.sql, p.kind, &set.fields);
+            if set.count.is_some() {
+                set.args = q.args.clone();
+            }
             grid["canCount"] = json!(set.count.is_some());
             grid["resultId"] = json!(q.task);
             let mut results = self.results.lock().await;
@@ -382,6 +413,7 @@ impl Editor {
         let set = self.result(name, id).await?;
         let query = Query {
             sql: set.count.clone().ok_or("当前结果不支持独立统计")?,
+            args: set.args.clone(),
             schema: set.schema.clone(),
             task,
             ..Default::default()

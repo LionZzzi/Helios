@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import { message, run } from './api'
 import { w } from './work'
+import { namedDiagrams } from './er/storage'
 import type { Column, MetadataGroup, Profile, RelationGroup, Snippet } from './types'
 
 export const pageSize = 200
@@ -29,6 +30,8 @@ export type Node = {
   label: string
   kind:
     | 'database'
+    | 'diagrams'
+    | 'diagram'
     | 'schema'
     | 'group'
     | 'table'
@@ -62,8 +65,12 @@ export type MetaRow = [string, string?, string?, string?]
 export const isRelation = (n: Node) =>
   n.kind === 'table' || n.kind === 'view' || n.kind === 'materializedView'
 export const expandable = (n: Node) =>
-  isRelation(n) || n.kind === 'database' || n.kind === 'schema' || n.kind === 'group'
-export const canPin = (n: Node) => !['users', 'field', 'group'].includes(n.kind)
+  isRelation(n) ||
+  n.kind === 'database' ||
+  n.kind === 'schema' ||
+  n.kind === 'group' ||
+  n.kind === 'diagrams'
+export const canPin = (n: Node) => !['users', 'field', 'group', 'diagram', 'diagrams'].includes(n.kind)
 export const nodeId = (n: Node) =>
   JSON.stringify([n.db, n.schema, n.kind, n.group, n.parent, n.label, n.snippet?.key])
 export function pinned(p: Profile, n: Node) {
@@ -200,16 +207,26 @@ export async function listGroup(p: Profile, n: Node, offset = 0): Promise<Node[]
   )
 }
 
+export function diagramNodes(p: Profile, db: string): Node[] {
+  return [
+    { kind: 'diagram', db, schema: '', label: '全库关系图' },
+    ...namedDiagrams(p, db).map((name): Node => ({ kind: 'diagram', db, schema: '', label: name, name })),
+  ]
+}
 async function children(p: Profile, n: Node, offset: number): Promise<Node[]> {
   const pg = p.kind === 'postgres'
+  if (n.kind === 'diagrams') return diagramNodes(p, n.db)
+  const diagrams: Node = { kind: 'diagrams', label: 'ER 图', db: n.db, schema: '' }
   if (n.kind === 'database' && pg) {
     const schemas = await run<string[][]>(p.id, n.db, { action: 'schemas' })
     return [
       ...schemas.map(([label]): Node => ({ kind: 'schema', label, db: n.db, schema: label })),
       ...groups(n, ['extensions', 'eventTriggers', 'queries']),
+      diagrams,
     ]
   }
-  if (n.kind === 'schema' || n.kind === 'database') return groups(n, scopeGroups(pg))
+  if (n.kind === 'database') return [...groups(n, scopeGroups(pg)), diagrams]
+  if (n.kind === 'schema') return groups(n, scopeGroups(pg))
   if (isRelation(n)) {
     return groups(n, tableGroups(n.kind === 'table'))
   }

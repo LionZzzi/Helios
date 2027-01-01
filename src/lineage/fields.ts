@@ -1,4 +1,5 @@
 import type { Column } from '../types'
+import { projectionResolver, resolveWrites } from './projections'
 import {
   objectName,
   type Condition,
@@ -17,6 +18,7 @@ export type FieldRow = {
   column?: Column
   comment?: FieldComment
   sourceComments?: FieldComment[]
+  resolvedSources?: FieldSource[]
   expanded?: 'sql' | 'database'
   pending?: boolean
   issue?: string
@@ -40,6 +42,8 @@ export type Direction = 'up' | 'down'
 
 // Keep row identity separate from names: a SELECT can output two columns with the same alias.
 export function fieldGraph(nodes: DiagramNode[], includeConditions = false) {
+  nodes = resolveWrites(nodes)
+  const projections = projectionResolver(nodes)
   const byId = new Map(nodes.map((node) => [node.id, node]))
   const rows = new Map<string, FieldRow[]>()
   const byName = new Map<string, Map<string, FieldRow | undefined>>()
@@ -73,6 +77,11 @@ export function fieldGraph(nodes: DiagramNode[], includeConditions = false) {
         !!node.metadata.dependencies.length
       if (name !== '*' && node.metadata && !row.column) row.issue = '目录未匹配'
       if (node.issue) row.issue = '对象未核实'
+      if (field?.issue) row.issue = field.issue
+      if (node.positional) {
+        row.issue = '写入列顺序待核实'
+        row.pending = true
+      }
       list.push(row)
       names.set(name, names.has(name) ? undefined : row)
       return row
@@ -81,39 +90,58 @@ export function fieldGraph(nodes: DiagramNode[], includeConditions = false) {
     node.fields.forEach((field, i) => {
       const [source] = field.sources
       if (field.name === '*' && !source && columns.size) return
-      // Only expand a single known projection. A view dependency alone says nothing
-      // about which columns feed which outputs.
       if (
         field.name === '*' &&
-        node.kind !== 'table' &&
-        (node.kind !== 'view' || node.write === 'CREATE') &&
-        field.sources.length === 1 &&
-        source.column === '*' &&
-        !field.unresolved?.length
+        source &&
+        (!['table', 'view'].includes(node.kind) || node.write === 'CREATE')
       ) {
-        const input = byId.get(source.nodeId)
-        const projection = input?.kind === 'cte' || input?.kind === 'subquery'
-        const available = projection ? input.fields : input?.metadata?.columns
-        if (available?.length && available.every((column) => column.name !== '*')) {
-          for (const column of available) {
-            const target = append(column.name, i, projection ? 'sql' : 'database')
-            mappings.push({ target, sources: [{ nodeId: source.nodeId, column: column.name }] })
+        const available = projections.expand(node, field)
+        if (available) {
+          const fromSql = field.sources.every((s) =>
+            ['cte', 'subquery'].includes(byId.get(s.nodeId)?.kind ?? ''),
+          )
+          for (const { name, sources } of available) {
+            const target = append(name, i, fromSql ? 'sql' : 'database')
+            target.resolvedSources = sources
+            mappings.push({ target, sources })
           }
           return
         }
       }
       const target = append(field.name, i)
-      target.pending = !!field.unresolved?.length
+      target.pending ||= !!field.unresolved?.length
       if (field.unresolved?.length) {
+        const originalIssue = target.issue
         target.issue = '来源待定'
         // Only count direct query inputs. Nested or unrelated objects are not candidates.
-        const inputs = node.inputIds?.map((id) => byId.get(id)!)
-        if (inputs?.length && inputs.every((n) => n?.metadata)) {
-          const candidates = inputs.filter((n) =>
-            n.metadata?.columns.some((c) => c.name === field.unresolved![0]),
-          )
-          target.issue =
-            candidates.length === 1 ? '唯一候选' : candidates.length ? '多个候选' : '目录未匹配'
+        const inputs = node.inputIds
+        if (
+          inputs?.length &&
+          inputs.every((id) => projections.names(id)) &&
+          field.transformation !== '合并'
+        ) {
+          const extra: FieldSource[] = []
+          for (const name of field.unresolved) {
+            const candidates = inputs.flatMap((id) =>
+              projections
+                .names(id)!
+                .filter((c) => c === name)
+                .map(() => ({ nodeId: id, column: name })),
+            )
+            if (candidates.length !== 1) {
+              target.issue = candidates.length ? '多个候选' : '目录未匹配'
+              break
+            }
+            extra.push(candidates[0])
+          }
+          if (extra.length === field.unresolved.length) {
+            target.issue = originalIssue
+            target.pending = !!originalIssue
+            target.expanded = inputs.some((id) => byId.get(id)?.metadata) ? 'database' : 'sql'
+            target.resolvedSources = [...field.sources, ...extra]
+            mappings.push({ target, sources: target.resolvedSources })
+            return
+          }
         }
       }
       if (source) mappings.push({ target, sources: field.sources })
@@ -129,16 +157,17 @@ export function fieldGraph(nodes: DiagramNode[], includeConditions = false) {
   const find = (nodeId: string, name: string) => byName.get(nodeId)?.get(name)
   const links: FieldLink[] = []
   for (const { target, sources } of mappings) {
-    for (const { nodeId, column } of sources) {
+    for (const { nodeId, column, evidence, unverified: uncertain } of sources) {
       const source = find(nodeId, column)
       if (!source || column === '*' || nodeId === target.nodeId) {
         target.pending = true
         continue
       }
-      const unverified = !!source.issue || !!target.issue
+      const unverified = !!uncertain || !!source.issue || !!target.issue
       if (unverified && !target.issue) target.pending = true
       links.push({
         unverified,
+        evidence,
         from: nodeId,
         to: target.nodeId,
         source,
@@ -176,7 +205,8 @@ export function fieldGraph(nodes: DiagramNode[], includeConditions = false) {
         source,
         target,
         role: condition.role,
-        unverified: !!source.issue || !!target.issue,
+        evidence: condition.evidence,
+        unverified: !!condition.unverified || !!source.issue || !!target.issue,
       })
     }
   }
@@ -184,6 +214,21 @@ export function fieldGraph(nodes: DiagramNode[], includeConditions = false) {
     const output = rows.get(n.id)!.filter((row) => row.sqlIndex !== undefined)
     for (const condition of n.conditions ?? []) effect(condition, output)
     for (const row of output) for (const condition of row.conditions ?? []) effect(condition, [row])
+    // COUNT(*) consumes rows, not an arbitrary projected value. Follow only
+    // the FROM sources, never sibling CTEs or a different aggregate's FILTER.
+    const counts = output.filter((row) => n.fields[row.sqlIndex!].countsRows)
+    if (counts.length) {
+      const visited = new Set([n.id])
+      const queue = new Set(n.inputIds)
+      for (const id of queue) {
+        const parent = byId.get(id)
+        if (!parent || visited.has(id)) continue
+        visited.add(id)
+        for (const c of parent.conditions ?? [])
+          if (c.role !== 'WINDOW' && c.role !== 'ORDER BY') effect(c, counts)
+        for (const next of parent.inputIds ?? []) queue.add(next)
+      }
+    }
   }
   const up = new Map<FieldRow, FieldRow[]>()
   const down = new Map<FieldRow, FieldRow[]>()

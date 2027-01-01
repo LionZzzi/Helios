@@ -40,23 +40,23 @@ import LineageEditor from './LineageEditor.vue'
 import LineageDetails from './LineageDetails.vue'
 import LineageGraph from './LineageGraph.vue'
 import FieldNavigationBar from './FieldNavigationBar.vue'
+import DatabaseGraphPanel from './DatabaseGraphPanel.vue'
+import { useDatabaseGraph } from '../lineage/useDatabaseGraph'
 import LineageFiles from './LineageFiles.vue'
 import FieldSearch from './FieldSearch.vue'
 
+const { databaseMode } = defineProps<{ databaseMode: boolean }>()
+const analysis = useLineage(databaseMode)
+const scan = databaseMode ? useDatabaseGraph(analysis) : undefined
 const {
   sql,
-  objectMode,
   definitions,
   loadRuns,
   dialect,
-  result,
-  supplement,
-  showSupplement,
   parsing,
   loading,
   error,
   catalogError,
-  selected,
   available,
   connection,
   setConnection,
@@ -64,16 +64,23 @@ const {
   databases,
   database,
   schema,
-  nodes,
-  edges,
-  current,
-  physical,
   matched,
   analyze,
   clearInput,
   supplementFromDatabase,
   resetCatalog,
-} = useLineage()
+  result,
+  supplement,
+  objectMode,
+  showSupplement,
+  physical,
+  nodes,
+  edges,
+  selected,
+  current,
+} = analysis
+const arrange = ref(true)
+const reorderRows = computed(() => databaseMode && arrange.value)
 const editorWidth = ref(334)
 const editorOpen = ref(true)
 const detailsWidth = ref(352)
@@ -111,15 +118,17 @@ async function runImport(data: LineageResult) {
   loadRuns(data)
 }
 const scope = computed(() =>
-  runtime.value
-    ? '本地运行事件 · 按数据集合并'
-    : objectMode.value
-      ? showSupplement.value
-        ? '当前库 · 可见视图'
-        : '对象 · 尚未检查下游'
-      : showSupplement.value
-        ? '当前脚本与可见上游'
-        : '当前脚本',
+  databaseMode
+    ? ['数据库图谱', profile.value?.name, database.value].filter(Boolean).join(' · ')
+    : runtime.value
+      ? '本地运行事件 · 按数据集合并'
+      : objectMode.value
+        ? showSupplement.value
+          ? '当前库 · 可见视图'
+          : '对象 · 尚未检查下游'
+        : showSupplement.value
+          ? '当前脚本与可见上游'
+          : '当前脚本',
 )
 async function appendSql() {
   try {
@@ -316,7 +325,9 @@ const catalogTarget = computed(() =>
 const notes = computed(() => [
   ...(fieldData.value?.clipped ? ['条件连线过多，仅绘制前 4000 条，影响分析仍可查看其余条件'] : []),
   ...mismatches.value.map((row) => '目录未匹配 · ' + fieldData.value!.label(row) + '，仅保留 SQL 引用'),
-  ...(result.value?.warnings ?? []).map((text) => (runtime.value ? '运行事件 · ' : 'SQL 静态 · ') + text),
+  ...(result.value?.warnings ?? scan?.summary?.graph.warnings ?? []).map(
+    (text) => (databaseMode ? '' : runtime.value ? '运行事件 · ' : 'SQL 静态 · ') + text,
+  ),
   ...(showSupplement.value
     ? [
         ...(supplement.value?.warnings ?? []),
@@ -334,17 +345,28 @@ function manageConnections() {
   <section
     class="lineage"
     :class="{ columns: !narrow && current && editorOpen && detailsOpen }"
-    aria-label="血缘工作区"
+    :aria-label="databaseMode ? '数据库血缘图谱' : '血缘工作区'"
   >
     <SidePanel
       :open="editorOpen && !focus"
       :inert="drawerOpen"
       id="lineage-input"
       class="input-side"
-      label="SQL 输入"
+      :label="databaseMode ? '图谱设置' : 'SQL 输入'"
       v-model="editorWidth"
     >
-      <aside aria-label="分析设置">
+      <DatabaseGraphPanel
+        v-if="scan"
+        v-model:arrange="arrange"
+        :scan
+        :field-mode
+        :graph="fieldData"
+        :selected
+        @pick="pick"
+        @collapse="editorOpen = false"
+        @manage="manageConnections"
+      />
+      <aside v-else aria-label="分析设置">
         <div class="bar side-head input-head">
           <FileCode2 class="blue" />
           <strong>
@@ -532,8 +554,13 @@ function manageConnections() {
       </aside>
     </SidePanel>
     <div class="workspace lineage-output" :inert="drawerOpen">
-      <div class="bar graph-head" :class="{ enhanced: showSupplement }">
-        <button v-if="!editorOpen && !focus" class="icon" title="展开 SQL 面板" @click="editorOpen = true">
+      <div class="bar graph-head" :class="{ enhanced: showSupplement || databaseMode }">
+        <button
+          v-if="!editorOpen && !focus"
+          class="icon"
+          :title="databaseMode ? '展开图谱设置' : '展开 SQL 面板'"
+          @click="editorOpen = true"
+        >
           <ChevronsRight />
         </button>
         <div class="segments modes" role="group" aria-label="血缘层级">
@@ -563,7 +590,7 @@ function manageConnections() {
           </template>
         </small>
         <span class="grow" />
-        <template v-if="showSupplement">
+        <template v-if="showSupplement || (databaseMode && result)">
           <div class="segments labels" role="group" aria-label="图谱标签">
             <button
               v-for="(label, mode) in labelModes"
@@ -602,11 +629,22 @@ function manageConnections() {
           <LoaderCircle class="spin" />
           正在补充元数据…
         </div>
-        <div v-else-if="!objectMode && !runtime" class="static-key">
+        <div v-else-if="!objectMode && !runtime && !databaseMode" class="static-key">
           <Unplug />
           无需连接
         </div>
-        <LineageFiles :nodes :edges :graph="fieldData" :field-mode :vertical :scope @runs="runImport" />
+        <LineageFiles
+          v-if="!databaseMode || result"
+          :database-mode
+          :nodes
+          :edges
+          :graph="fieldData"
+          :field-mode
+          :vertical
+          :reorder-rows
+          :scope
+          @runs="runImport"
+        />
         <button
           v-if="result"
           class="icon"
@@ -631,7 +669,11 @@ function manageConnections() {
         </button>
       </div>
       <div v-if="result" class="legend" :class="{ navigating: fields }">
-        <span v-if="!objectMode">
+        <span v-if="databaseMode" class="catalog-key" :title="scope">
+          <i />
+          <span class="name database-label">{{ database }}</span>
+        </span>
+        <span v-else-if="!objectMode">
           <i />
           {{ runtime ? '运行事件' : 'SQL 静态' }}
         </span>
@@ -713,10 +755,12 @@ function manageConnections() {
         v-if="result"
         :nodes
         :edges
+        :current-database="databaseMode && profile?.kind === 'mysql' ? database : undefined"
         :hidden-ctes
         @reveal-ctes="revealCtes"
         :selected
         :field-data
+        :reorder-rows
         :field-mode
         :depth
         :vertical
@@ -733,6 +777,33 @@ function manageConnections() {
         @select="nav.select"
         @jump="nav.jump"
       />
+      <div class="empty" v-else-if="scan" role="status">
+        <template v-if="scan.progress">
+          <LoaderCircle class="spin blue" />
+          <strong>正在扫描 {{ database }}</strong>
+          <span>{{ scan.progress.stage }}</span>
+        </template>
+        <template v-else-if="!available.length">
+          <Database />
+          <strong>连接数据库后查看血缘图谱</strong>
+          <button class="link" @click="manageConnections">前往数据库连接</button>
+        </template>
+        <template v-else-if="scan.error">
+          <CircleAlert class="amber" />
+          <strong>扫描未完成</strong>
+          <span>{{ scan.error }}</span>
+        </template>
+        <template v-else-if="scan.summary">
+          <Network />
+          <strong>未发现可展示的视图或过程依赖</strong>
+          <span>请检查当前库中的对象和目录访问权限</span>
+        </template>
+        <template v-else>
+          <Network />
+          <strong>选择数据库，查看上下游关系</strong>
+          <span>扫描可见视图、存储过程和关联表，结果仅在本次会话中显示。</span>
+        </template>
+      </div>
       <div class="empty" v-else-if="parsing">
         <LoaderCircle class="spin" />
         正在本地解析…
@@ -774,6 +845,8 @@ function manageConnections() {
           objectMode && profile ? { id: connection, db: database, kind: profile.kind, schema } : undefined
         "
         :reports="notes"
+        :reorder-rows
+        :field-data
         :statements="result.statements"
         @pick="pick"
         @locate="locate"
@@ -788,7 +861,8 @@ function manageConnections() {
         :root="nav.root"
         @inspect="nav.inspect"
         :related="nav.isolated ? nav.trace?.rows : undefined"
-        :enhanced="showSupplement"
+        :enhanced="showSupplement || databaseMode"
+        :database-mode
         @select="followSource"
       />
     </SidePanel>
@@ -810,6 +884,9 @@ function manageConnections() {
 }
 .input-head {
   gap: 8px;
+}
+.database-label {
+  max-width: 128px;
 }
 .graph-head {
   height: 43px;

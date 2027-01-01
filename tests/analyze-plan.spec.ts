@@ -256,3 +256,22 @@ test('实测失败不重试或退出已有手动事务，写入及多语句不�
   expect(queries).toHaveLength(1)
   expect(transactions).toEqual(['begin'])
 })
+
+test('从预估计划实测时复用原语句的参数，按新 EXPLAIN 前缀重定位并允许修改', async ({ page }) => {
+  const { queries } = await setup(page, 'postgres', () => pgPlan, 'SELECT :id::int')
+  await page.getByTitle('查看执行计划').click()
+  const params = page.getByRole('dialog', { name: '执行参数' })
+  await params.getByLabel(':id 的值').fill('42')
+  await params.getByRole('button', { name: '执行', exact: true }).click()
+  await page.getByTitle('实测此计划的 SQL').click()
+  await confirm(page)
+  await expect(params.getByLabel(':id 的值')).toHaveValue('42')
+  await params.getByLabel(':id 的值').fill('43')
+  await params.getByRole('button', { name: '执行', exact: true }).click()
+  await expect.poll(() => queries.length).toBe(2)
+  for (const [i, q] of queries.entries()) {
+    expect(q.parameters).toMatchObject([
+      { name: ':id', kind: 'integer', value: i ? '43' : '42', positions: [q.sql.indexOf(':id')] },
+    ])
+  }
+})

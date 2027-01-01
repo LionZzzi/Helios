@@ -1,21 +1,18 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { Activity, Database, Network } from '@lucide/vue'
-import { w } from '../work'
+import { Activity, Database, Network, Waypoints } from '@lucide/vue'
+import { w, sidebarOpen, toggleSidebar } from '../work'
 
 const database = ref<HTMLButtonElement>()
 function openDatabase() {
-  if (w.module === 'database') w.sidebar = !w.sidebar
+  if (w.module === 'database') toggleSidebar()
   else w.module = 'database'
 }
-watch(
-  () => w.sidebar,
-  (visible) => {
-    if (!visible && document.getElementById('connections')?.contains(document.activeElement)) {
-      database.value?.focus()
-    }
-  },
-)
+watch(sidebarOpen, (visible) => {
+  if (!visible && document.getElementById('connections')?.contains(document.activeElement)) {
+    database.value?.focus()
+  }
+})
 </script>
 
 <template>
@@ -26,13 +23,13 @@ watch(
       class="module"
       aria-label="数据库连接"
       :aria-current="w.module === 'database' ? 'page' : undefined"
-      :aria-expanded="w.module === 'database' && w.sidebar"
+      :aria-expanded="w.module === 'database' && sidebarOpen"
       aria-controls="connections"
       aria-keyshortcuts="Meta+B Control+B"
       :title="
         w.module !== 'database'
           ? '返回数据库连接'
-          : w.sidebar
+          : sidebarOpen
             ? '数据库连接 · 收起面板 (⌘B)'
             : '数据库连接 · 展开面板 (⌘B)'
       "
@@ -49,6 +46,16 @@ watch(
       @click="w.module = 'lineage'"
     >
       <Network aria-hidden="true" />
+    </button>
+    <button
+      type="button"
+      class="module"
+      aria-label="血缘图谱"
+      title="血缘图谱"
+      :aria-current="w.module === 'graph' ? 'page' : undefined"
+      @click="w.module = 'graph'"
+    >
+      <Waypoints aria-hidden="true" />
     </button>
     <button type="button" class="module" aria-label="监控" title="监控 · 规划中" disabled>
       <Activity aria-hidden="true" />

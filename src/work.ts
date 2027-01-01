@@ -13,6 +13,7 @@ import {
   readingResult,
 } from './api'
 import { forgetCatalog } from './catalog'
+import { removeDiagrams } from './er/storage'
 import { groupedPaths } from './connections'
 import {
   type Cell,
@@ -66,7 +67,8 @@ export const w = reactive({
   lineageFlow: stored<boolean | null>('lineageFlow', null),
   lineageHideCtes: stored('lineageHideCtes', false),
   lineageCatalogOpen: stored('lineageCatalogOpen', false),
-  module: 'database' as 'database' | 'lineage',
+  module: 'database' as 'database' | 'lineage' | 'graph',
+  lineageScan: null as Pick<Tab, 'id' | 'db'> | null,
   lineageInput: null as null | {
     source: LineageSource
     dialect: Kind
@@ -87,6 +89,7 @@ export const w = reactive({
   schema: '',
   online: new Set<string>(),
   busy: new Set<string>(),
+  transferIds: new Set<string>(),
   databases: {} as Record<string, string[]>,
   revision: 0,
   connection: null as null | {
@@ -142,6 +145,7 @@ if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
         !(retired && t.id === retiredId) &&
         typeof t.sql === 'string' &&
         (t.type === 'query' ||
+          (t.type === 'er' && !!t.db && w.profiles.some((p) => p.id === t.id)) ||
           (t.type === 'access' && w.profiles.some((p) => p.id === t.id && !p.hideUsers)) ||
           ((t.type === 'table' || t.type === 'structure') &&
             t.table &&
@@ -152,6 +156,7 @@ if (w.keepDrafts && Array.isArray(sessionTabs?.tabs)) {
       id: w.profiles.some((p) => p.id === t.id) ? t.id : '',
       type: t.type,
       table: t.table,
+      erName: t.erName,
       db: t.db,
       schema: t.schema,
       title: t.title,
@@ -174,7 +179,7 @@ function persistSession() {
     localStorage.removeItem('helios.workspace')
     return true
   }
-  const tabs = w.tabs.map(({ key, id, type, title, db, schema, sql, dirty, file, table }) => ({
+  const tabs = w.tabs.map(({ key, id, type, title, db, schema, sql, dirty, file, table, erName }) => ({
     key,
     id,
     type,
@@ -185,6 +190,7 @@ function persistSession() {
     dirty,
     file,
     table,
+    erName,
   }))
   try {
     localStorage.setItem('helios.workspace', JSON.stringify({ tabs, current: w.current }))
@@ -266,6 +272,13 @@ export function ask(title: string, detail: string, accept: string, code?: string
 watch(() => [w.revision, ...w.online], forgetCatalog, { flush: 'sync' })
 export const profiles = computed(() => w.profiles)
 export const active = computed(() => w.tabs.find((t) => t.key === w.current))
+export const erFocused = computed(() => active.value?.type === 'er' && !!active.value.erFocus)
+export const sidebarOpen = computed(() => w.sidebar && !erFocused.value)
+export function toggleSidebar() {
+  const open = !sidebarOpen.value
+  if (active.value?.erFocus) active.value.erFocus = false
+  w.sidebar = open
+}
 export const profileFor = (id: string) => profiles.value.find((p) => p.id === id)
 export async function inspectLineage(t: Pick<Tab, 'id' | 'db' | 'schema'>, source: LineageSource) {
   if (source.mode !== 'dependencies' && !source.sql.trim()) return notify('请先输入 SQL')
@@ -363,6 +376,33 @@ export function openTable(id: string, db: string, table: Table, type: 'table' | 
   if (match) return activate(match)
   add({ ...tab(id, db, table.name), table, type })
 }
+export function openEr(
+  id: string,
+  db: string,
+  scope: { schema?: string; table?: string; name?: string } = {},
+) {
+  const p = profileFor(id)
+  if (!p || !w.online.has(id) || !w.databases[id]?.includes(db)) return
+  const schema = p.kind === 'postgres' ? (scope.schema ?? '') : ''
+  const table = scope.table ? { schema: p.kind === 'mysql' ? db : schema, name: scope.table } : undefined
+  const match = w.tabs.find(
+    (t) =>
+      t.type === 'er' &&
+      t.id === id &&
+      t.db === db &&
+      t.schema === schema &&
+      t.table?.name === scope.table &&
+      t.erName === scope.name,
+  )
+  if (match) return activate(match)
+  add({
+    ...tab(id, db, scope.name ?? scope.table ?? 'ER 图'),
+    type: 'er',
+    schema,
+    table,
+    erName: scope.name,
+  })
+}
 export function openAccess(p: Profile) {
   if (p.hideUsers || !w.online.has(p.id)) return
   const match = w.tabs.find((t) => t.type === 'access' && t.id === p.id)
@@ -377,6 +417,11 @@ export function openSnippet(s: Snippet) {
   newQuery(s.sql, s.id, s.db, s.schema ?? '', s.title + '.sql')
 }
 export function tabTitle(t: Tab) {
+  if (t.type === 'er') {
+    const target = [t.db, t.schema].filter(Boolean).join('.')
+    const name = t.erName ?? t.table?.name
+    return 'ER · ' + (name ? name + '@' + target : target)
+  }
   if (t.type === 'access') return [t.title, profileFor(t.id)?.name].filter(Boolean).join('@')
   if (t.table) {
     const name = t.table.name + '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')
@@ -526,6 +571,10 @@ export async function quickQuery(p: Profile) {
   }
 }
 export async function stop(id: string, keepQueries = false) {
+  if (w.transferIds.has(id)) {
+    notify('正在传输数据，请先停止传输', true)
+    return false
+  }
   const related = w.tabs.filter((t) => t.id === id)
   if (related.some((t) => t.busy)) {
     notify('请等待执行完成')
@@ -581,6 +630,7 @@ export async function remove(p: Profile) {
     }
   try {
     await saveSecret(p)
+    removeDiagrams(p.id)
     w.profiles = w.profiles.filter((i) => i.id !== p.id)
     w.recentIds = w.recentIds.filter((id) => id !== p.id)
   } catch (e) {
@@ -622,7 +672,9 @@ export function refreshObjectTabs(id: string, db?: string, sql?: string) {
   const accessChanged = !sql || /\b(grant|revoke|(create|alter|drop|rename)\s+(user|role))\b/i.test(sql)
   for (const t of w.tabs) {
     if (t.id !== id || t.dirty || t.busy) continue
-    if (t.type === 'access' ? accessChanged : t.table && (!db || db === t.db)) t.refresh++
+    if (t.type === 'er') {
+      if (!sql && (!db || db === t.db)) t.refresh++
+    } else if (t.type === 'access' ? accessChanged : t.table && (!db || db === t.db)) t.refresh++
   }
 }
 export async function openScript() {
@@ -640,7 +692,7 @@ const checking = new Set<string>()
 const retries = new Map<string, number>()
 export async function recover(p: Profile, manual = true) {
   const id = p.id
-  if (w.busy.has(id)) return
+  if (w.busy.has(id) || w.transferIds.has(id)) return
   if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction))) {
     if (manual) notify('请先结束当前查询或事务', true)
     return
@@ -667,13 +719,21 @@ export async function recover(p: Profile, manual = true) {
 }
 async function probe(id: string) {
   const p = profileFor(id)
-  if (!p || checking.has(id) || w.busy.has(id) || readingResult(id) || !w.online.has(id)) return
+  if (
+    !p ||
+    checking.has(id) ||
+    w.busy.has(id) ||
+    w.transferIds.has(id) ||
+    readingResult(id) ||
+    !w.online.has(id)
+  )
+    return
   if (w.tabs.some((t) => t.id === id && t.busy)) return
   checking.add(id)
   try {
     await ping(id)
   } catch {
-    if (!w.online.has(id) || w.busy.has(id)) return
+    if (!w.online.has(id) || w.busy.has(id) || w.transferIds.has(id)) return
     if (w.tabs.some((t) => t.id === id && t.transaction)) {
       notify('连接检查失败，手动事务不会自动重连，请先核对事务状态。', true)
       return
@@ -692,7 +752,15 @@ if (desktop) {
   window.setInterval(() => {
     for (const id of w.online) {
       const p = profileFor(id)
-      if (!p?.idleDisconnect || w.busy.has(id) || readingResult(id) || w.confirm || w.connection) continue
+      if (
+        !p?.idleDisconnect ||
+        w.busy.has(id) ||
+        w.transferIds.has(id) ||
+        readingResult(id) ||
+        w.confirm ||
+        w.connection
+      )
+        continue
       if (Date.now() - (lastActivity.get(id) ?? Date.now()) < p.idleDisconnect * 1000) continue
       if (w.tabs.some((t) => t.id === id && (t.busy || t.transaction || (t.type !== 'query' && t.dirty))))
         continue

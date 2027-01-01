@@ -308,7 +308,11 @@ fn main() {
     tunnel::askpass();
     tauri::Builder::default()
         .manage(Sessions::default())
+        .manage(db::transfer::execute::Transfers::default())
         .invoke_handler(tauri::generate_handler![
+            db::transfer::preview_transfer,
+            db::transfer::execute::run_transfer,
+            db::transfer::execute::cancel_transfer,
             connect,
             disconnect,
             run,

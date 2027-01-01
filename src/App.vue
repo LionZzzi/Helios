@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window'
 import {
   DatabaseZap,
+  ArrowRightLeft,
+  LoaderCircle,
   Network,
+  Workflow,
+  Waypoints,
   FileInput,
   FolderOpen,
   FilePlus2,
@@ -16,7 +20,6 @@ import {
 } from '@lucide/vue'
 import Connection from './components/Connection.vue'
 import ModuleRail from './components/ModuleRail.vue'
-import Lineage from './components/Lineage.vue'
 import SidePanel from './components/SidePanel.vue'
 import Sidebar from './components/Sidebar.vue'
 import Library from './components/Library.vue'
@@ -32,6 +35,10 @@ import Welcome from './components/Welcome.vue'
 import {
   w,
   active,
+  erFocused,
+  sidebarOpen,
+  toggleSidebar,
+  openEr,
   newQuery,
   closeTabs,
   openScript,
@@ -42,8 +49,21 @@ import {
 } from './work'
 import { desktop } from './api'
 
+const Lineage = defineAsyncComponent(() => import('./components/Lineage.vue'))
+const ErDiagram = defineAsyncComponent(() => import('./components/ErDiagram.vue'))
+const DataTransfer = defineAsyncComponent(() => import('./components/DataTransfer.vue'))
+const transferOpen = ref(false)
+const transferring = ref(false)
+const transferHidden = ref(false)
 const inDatabase = computed(() => w.module === 'database')
-const tabViews = { query: Query, table: DataGrid, structure: StructureEditor, access: AccessPanel }
+const tabViews = {
+  query: Query,
+  table: DataGrid,
+  structure: StructureEditor,
+  access: AccessPanel,
+  er: ErDiagram,
+}
+const referenceOpen = computed(() => !!w.panel && !erFocused.value)
 const panelWidth = computed(() => (typeof w.panel === 'object' ? 'ddlWidth' : 'rightWidth'))
 const appWindow = desktop ? getCurrentWindow() : undefined
 const macOS = navigator.platform.startsWith('Mac')
@@ -59,20 +79,32 @@ async function syncWindowMode() {
 }
 
 function toggle(name: 'library' | 'history') {
+  if (active.value?.erFocus) {
+    active.value.erFocus = false
+    w.panel = name
+    return
+  }
   w.panel = w.panel === name ? '' : name
+}
+function showTransfer() {
+  transferHidden.value = false
+  transferOpen.value = true
 }
 function key(e: KeyboardEvent) {
   if (e.defaultPrevented || document.querySelector('dialog[open]')) return
   if (
     e.key === 'F5' &&
     inDatabase.value &&
-    (active.value?.type === 'structure' || active.value?.type === 'access')
+    (active.value?.type === 'structure' || active.value?.type === 'access' || active.value?.type === 'er')
   ) {
     e.preventDefault()
     if (!active.value.busy && !active.value.dirty && w.online.has(active.value.id)) active.value.refresh++
     return
   }
-  if (e.key === 'Escape' && inDatabase.value) w.panel = ''
+  if (e.key === 'Escape' && inDatabase.value) {
+    if (active.value?.erFocus) active.value.erFocus = false
+    else w.panel = ''
+  }
   if (!(e.metaKey || e.ctrlKey)) return
   const key = e.key.toLowerCase()
   if (!inDatabase.value) {
@@ -87,7 +119,7 @@ function key(e: KeyboardEvent) {
   if (key === 'o') void openScript()
   else if (key === 'n') w.connection = {}
   else if (key === 't') newQuery()
-  else if (key === 'b') w.sidebar = !w.sidebar
+  else if (key === 'b') toggleSidebar()
   else if (e.shiftKey && key === 'l') toggle('library')
   else if (e.shiftKey && key === 'h') toggle('history')
   else if (key === 'w' && active.value) void closeTabs([active.value])
@@ -105,6 +137,11 @@ let unlistenClose: (() => void) | undefined
 let unlistenResize: (() => void) | undefined
 async function guard(e: CloseRequestedEvent) {
   const stored = flushDrafts()
+  if (transferring.value) {
+    e.preventDefault()
+    transferHidden.value = false
+    return
+  }
   if (
     !w.lineageDirty &&
     !w.tabs.some(
@@ -163,6 +200,25 @@ onBeforeUnmount(() => {
         <FolderOpen />
         打开 SQL
       </button>
+      <button
+        class="create-action"
+        title="数据传输"
+        :class="{ blue: transferHidden }"
+        @click="showTransfer"
+      >
+        <LoaderCircle v-if="transferring" class="spin" />
+        <ArrowRightLeft v-else />
+        {{ transferring ? '数据传输中' : transferHidden ? '查看传输结果' : '数据传输' }}
+      </button>
+      <button
+        class="create-action"
+        :title="w.online.has(w.chosen) && w.db ? '查看 ER 图 · ' + w.db : '连接并选择数据库后查看 ER 图'"
+        :disabled="!w.online.has(w.chosen) || !w.databases[w.chosen]?.includes(w.db)"
+        @click="openEr(w.chosen, w.db)"
+      >
+        <Workflow />
+        ER 图
+      </button>
       <div class="grow" data-tauri-drag-region />
       <button
         class="icon"
@@ -180,6 +236,13 @@ onBeforeUnmount(() => {
       >
         <History />
       </button>
+    </template>
+    <template v-else-if="w.module === 'graph'">
+      <strong class="line lineage-title" data-tauri-drag-region>
+        <Waypoints class="blue" />
+        血缘图谱
+      </strong>
+      <div class="grow" data-tauri-drag-region />
     </template>
     <template v-else>
       <strong class="line lineage-title" data-tauri-drag-region>
@@ -201,9 +264,9 @@ onBeforeUnmount(() => {
       <Sun v-else />
     </button>
   </header>
-  <main :class="{ 'both-sides': inDatabase && w.sidebar && w.panel }">
+  <main :class="{ 'both-sides': inDatabase && sidebarOpen && referenceOpen }">
     <ModuleRail />
-    <SidePanel id="connections" label="连接" v-show="inDatabase" :open="w.sidebar" v-model="w.leftWidth">
+    <SidePanel id="connections" label="连接" v-show="inDatabase" :open="sidebarOpen" v-model="w.leftWidth">
       <Sidebar aria-label="连接" />
     </SidePanel>
     <div class="workspace" role="region" aria-label="工作区" v-show="inDatabase">
@@ -217,7 +280,7 @@ onBeforeUnmount(() => {
       id="reference"
       label="右侧"
       right
-      :open="!!w.panel"
+      :open="referenceOpen"
       v-show="inDatabase"
       v-model="w[panelWidth]"
     >
@@ -231,9 +294,15 @@ onBeforeUnmount(() => {
       </Transition>
     </SidePanel>
     <KeepAlive>
-      <Lineage v-if="!inDatabase" />
+      <Lineage v-if="!inDatabase" :key="w.module" :database-mode="w.module === 'graph'" />
     </KeepAlive>
   </main>
+  <DataTransfer
+    v-if="transferOpen"
+    v-model:hidden="transferHidden"
+    @close="transferOpen = false"
+    @running="transferring = $event"
+  />
   <ImportConnections v-if="w.importing" @close="w.importing = false" />
   <Connection v-if="w.connection" />
   <Modal

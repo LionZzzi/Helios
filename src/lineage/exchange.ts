@@ -45,6 +45,11 @@ export function snapshot(nodes: DiagramNode[], edges: DiagramEdge[], graph: Fiel
     scope,
     time: new Date().toISOString(),
     relations: [...relations].sort(),
+    criteria: nodes
+      .flatMap((n) =>
+        (n.criteria ?? []).map((c, i) => '口径 · ' + objectName(n) + ' · ' + (i + 1) + ' · ' + c),
+      )
+      .sort(),
   }
 }
 export function compare(now: ReturnType<typeof snapshot>, previous: unknown) {
@@ -55,10 +60,12 @@ export function compare(now: ReturnType<typeof snapshot>, previous: unknown) {
     !prior.relations.every((r) => typeof r === 'string')
   )
     throw Error('请选择 Helios 血缘快照')
-  const before = new Set(prior.relations),
-    after = new Set(now.relations)
+  const comparable = Array.isArray(prior.criteria) && prior.criteria.every((r) => typeof r === 'string')
+  const before = new Set([...prior.relations, ...(comparable ? prior.criteria : [])]),
+    after = new Set([...now.relations, ...(comparable ? now.criteria : [])])
   return {
-    added: now.relations.filter((r) => !before.has(r)),
+    comparable,
+    added: [...after].filter((r) => !before.has(r)),
     removed: [...before].filter((r) => !after.has(r)),
     scope: prior.scope,
     time: prior.time,
@@ -79,14 +86,18 @@ export function diagramSvg(
   edges: DiagramEdge[],
   graph?: FieldGraph,
   vertical = false,
+  reorderRows?: boolean,
 ) {
-  const layout = layoutGraph(nodes, edges, graph, undefined, undefined, vertical)
+  const layout = layoutGraph(nodes, edges, graph, undefined, undefined, vertical, reorderRows)
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.max(630, layout.width + 48)}" height="${layout.height + 80}" font-size="12" font-family="sans-serif"><rect width="100%" height="100%" fill="#f7f9fc"/><defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path fill="#42587b" d="M0 0L6 3L0 6Z"/></marker></defs><text x="24" y="25">Helios · ${graph ? '字段' : '表级'}血缘　蓝色为值传递或对象依赖，绿色为目录补充，橙色为条件，红色为未核实</text><g transform="translate(24,52)">`,
   ]
-  for (const { edge, d } of layout.paths) {
+  for (const { edge, d } of layout.paths.sort((a, b) => Number(!!b.edge.role) - Number(!!a.edge.role))) {
     const color = edge.unverified ? '#b53620' : edge.role ? '#996619' : edge.origin ? '#137562' : '#245ebb'
-    svg.push(`<path d="${d}" fill="none" stroke="${color}" stroke-width="1.5" marker-end="url(#tip)"/>`)
+    const pattern = edge.unverified ? '7 4 1 4' : edge.role ? '2 4' : edge.origin ? '5 4' : 'none'
+    svg.push(
+      `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.5" stroke-dasharray="${pattern}" marker-end="url(#tip)"/>`,
+    )
   }
   function title(label: string, y: number) {
     return `<text x="10" y="${y}" fill="#1b3554"><title>${escapeXml(label)}</title>${escapeXml(label.length > 25 ? label.slice(0, 23) + '…' : label)}</text>`
@@ -118,7 +129,9 @@ type MappingInput = Asset & { field: string; transformations?: { type: string; s
 type Asset = {
   namespace: string
   name: string
-  facets?: { columnLineage?: { fields?: Record<string, { inputFields?: MappingInput[] }> } }
+  facets?: {
+    columnLineage?: { fields?: Record<string, { inputFields?: MappingInput[] }>; dataset?: MappingInput[] }
+  }
 }
 type RunEvent = {
   eventTime: string
@@ -162,9 +175,21 @@ export function importRuns(data: unknown): LineageResult {
     return node
   }
   const seen = new Set<string>()
+  // Producers may report inputs at START and outputs at COMPLETE. A start
+  // without a matching completion is never sufficient evidence of a write.
+  const earlier = new Map<string, Asset[]>()
+  const runKey = (e: RunEvent) => 'job:' + assetKey(e.job) + e.run.runId
+  for (const e of events) {
+    if (!['START', 'RUNNING'].includes(e?.eventType) || !e.run?.runId || !e.job) continue
+    const key = runKey(e)
+    const inputs = earlier.get(key) ?? []
+    for (const input of e.inputs ?? []) inputs.push(input)
+    earlier.set(key, inputs)
+  }
   for (const event of events) {
     if (event?.eventType !== 'COMPLETE') {
-      warnings.add('仅导入 COMPLETE 事件，已忽略其他记录')
+      if (!['START', 'RUNNING'].includes(event?.eventType))
+        warnings.add('仅采用已完成的运行，已忽略失败或其他状态')
       continue
     }
     if (
@@ -173,7 +198,7 @@ export function importRuns(data: unknown): LineageResult {
       !Number.isFinite(Date.parse(event.eventTime))
     )
       throw Error('运行事件缺少 ID 或时间')
-    const id = 'job:' + assetKey(event.job) + event.run.runId
+    const id = runKey(event)
     if (seen.has(id)) continue
     seen.add(id)
     const job: LineageNode = {
@@ -186,21 +211,32 @@ export function importRuns(data: unknown): LineageResult {
     }
     nodes.push(job)
     const inputs = new Map<string, LineageNode>()
-    for (const asset of event.inputs ?? []) {
+    const proof =
+      '运行事件 · ' +
+      event.job.namespace +
+      '.' +
+      job.name +
+      ' · ' +
+      event.run.runId +
+      ' · ' +
+      event.eventTime
+    for (const asset of [...(earlier.get(id) ?? []), ...(event.inputs ?? [])]) {
+      if (inputs.has(assetKey(asset))) continue
       const node = dataset(asset)
       inputs.set(assetKey(asset), node)
-      edges.push({ from: node.id, to: job.id })
+      edges.push({ from: node.id, to: job.id, evidence: [proof] })
     }
     for (const asset of event.outputs ?? []) {
       const output = dataset(asset)
-      edges.push({ from: job.id, to: output.id })
+      edges.push({ from: job.id, to: output.id, evidence: [proof] })
+      const datasetConditions = asset.facets?.columnLineage?.dataset ?? []
       for (const [name, mapping] of Object.entries(asset.facets?.columnLineage?.fields ?? {})) {
         let field = output.fields.find((f) => f.name === name)
         if (!field) {
           field = { name, sources: [], expression: '运行事件列映射' }
           output.fields.push(field)
         }
-        for (const ref of mapping.inputFields ?? []) {
+        for (const ref of [...(mapping.inputFields ?? []), ...datasetConditions]) {
           const origin = inputs.get(assetKey(ref))
           if (!origin || typeof ref.field !== 'string') {
             warnings.add('部分字段没有对应的输入数据集')
@@ -214,16 +250,25 @@ export function importRuns(data: unknown): LineageResult {
               item.subtype && Object.hasOwn(indirectRoles, item.subtype)
                 ? indirectRoles[item.subtype]
                 : '间接'
-            if (
-              !field.conditions?.some(
-                (c) => c.nodeId === origin.id && c.column === ref.field && c.role === role,
-              )
+            const known = field.conditions?.find(
+              (c) => c.nodeId === origin.id && c.column === ref.field && c.role === role,
             )
-              (field.conditions ??= []).push({ nodeId: origin.id, column: ref.field, role })
+            if (known) {
+              if (!known.evidence?.includes(proof)) (known.evidence ??= []).push(proof)
+            } else
+              (field.conditions ??= []).push({
+                nodeId: origin.id,
+                column: ref.field,
+                role,
+                evidence: [proof],
+              })
           }
           if (indirect.length && !ref.transformations?.some((t) => t.type === 'DIRECT')) continue
-          if (!field.sources.some((s) => s.nodeId === origin.id && s.column === ref.field))
-            field.sources.push({ nodeId: origin.id, column: ref.field })
+          if (datasetConditions.includes(ref)) continue
+          const known = field.sources.find((s) => s.nodeId === origin.id && s.column === ref.field)
+          if (known) {
+            if (!known.evidence?.includes(proof)) (known.evidence ??= []).push(proof)
+          } else field.sources.push({ nodeId: origin.id, column: ref.field, evidence: [proof] })
         }
       }
     }
@@ -231,6 +276,7 @@ export function importRuns(data: unknown): LineageResult {
       throw Error('请分批导入，每次最多 200 个对象或 500 条关系')
   }
   const jobs = nodes.filter((n) => n.run)
+  if ([...earlier.keys()].some((key) => !seen.has(key))) warnings.add('有运行缺少 COMPLETE，未计入产出')
   for (const job of jobs) {
     if (jobs.some((n) => n !== job && n.name === job.name && n.schema === job.schema))
       job.version = job.run!.time

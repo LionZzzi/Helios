@@ -13,7 +13,9 @@ const props = defineProps<{
   edges: DiagramEdge[]
   graph?: FieldGraph
   fieldMode: boolean
+  databaseMode: boolean
   vertical: boolean
+  reorderRows: boolean
   scope: string
 }>()
 const emit = defineEmits<{ runs: [data: LineageResult] }>()
@@ -54,7 +56,13 @@ async function save(kind: 'json' | 'svg') {
   try {
     const content =
       kind === 'svg'
-        ? diagramSvg(props.nodes, props.edges, props.fieldMode ? props.graph : undefined, props.vertical)
+        ? diagramSvg(
+            props.nodes,
+            props.edges,
+            props.fieldMode ? props.graph : undefined,
+            props.vertical,
+            props.reorderRows,
+          )
         : JSON.stringify(current.value, null, 2)
     if (await saveText('Helios-lineage.' + kind, content))
       notify('已导出血缘' + (kind === 'svg' ? '图' : '快照'))
@@ -86,22 +94,25 @@ async function save(kind: 'json' | 'svg') {
       </div>
       <template v-if="diff">
         <p>对比 {{ diff.scope }} · {{ diff.time }}</p>
+        <p v-if="!diff.comparable" class="amber">旧快照未记录完整口径，本次仅比较关系与列。</p>
         <strong>新增 {{ diff.added.length }} 项，移除 {{ diff.removed.length }} 项</strong>
         <div class="changes">
           <div v-for="item in diff.added" :key="'+' + item" class="green">新增　{{ item }}</div>
           <div v-for="item in diff.removed" :key="'-' + item" class="danger">移除　{{ item }}</div>
         </div>
       </template>
-      <hr />
-      <p>
-        导入本地 OpenLineage 运行事件 JSON，支持单条或数组。展示已完成作业的数据集和明确上报的字段映射。
-      </p>
-      <div class="options">
-        <button @click="pick('run')">
-          <Workflow />
-          导入运行事件
-        </button>
-      </div>
+      <template v-if="!databaseMode">
+        <hr />
+        <p>
+          导入本地 OpenLineage 运行事件 JSON，支持单条或数组。展示已完成作业的数据集和明确上报的字段映射。
+        </p>
+        <div class="options">
+          <button @click="pick('run')">
+            <Workflow />
+            导入运行事件
+          </button>
+        </div>
+      </template>
       <input ref="input" type="file" hidden accept=".json" @change="load" />
       <p v-if="error" class="danger" role="alert">{{ error }}</p>
     </div>

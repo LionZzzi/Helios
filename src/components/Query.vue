@@ -43,6 +43,7 @@ import {
   CircleAlert,
   Network,
   SquareTerminal,
+  Braces,
   Layers,
 } from '@lucide/vue'
 import {
@@ -71,14 +72,17 @@ import { editorCompletion } from '../sql/editor'
 import ExecutionPlan from './ExecutionPlan.vue'
 import AnalyzePlan from './AnalyzePlan.vue'
 import ExportGrid from './ExportGrid.vue'
-import type { QueryGrid, Tab } from '../types'
+import type { QueryGrid, QueryParameter, Tab } from '../types'
+import { defaultRules, parameterPatterns, queryParameters, type ParameterRule } from '../sql/parameters'
+import QueryParameters from './QueryParameters.vue'
+import ParameterRules from './ParameterRules.vue'
 import { queryResult, copyResult, rowCount, type Result } from '../queryResults'
 import DataGrid from './DataGrid.vue'
 import Engine from './Engine.vue'
 import Modal from './Modal.vue'
 
 const props = defineProps<{ tab: Tab }>()
-type PlanRequest = { source: string; sql: string; analyze: boolean }
+type PlanRequest = { source: string; sql: string; analyze: boolean; parameters?: QueryParameter[] }
 const t = props.tab
 const editor = ref<HTMLDivElement>(),
   wrap = ref<HTMLElement>(),
@@ -94,6 +98,27 @@ const results = ref<Result[]>([]),
   task = ref(''),
   stopping = ref(false)
 const omitted = ref(0)
+const rules = ref(defaultRules())
+const settingRules = ref(false)
+function applyRules(updated: ParameterRule) {
+  rules.value = updated
+  settingRules.value = false
+}
+const prompt = ref<{
+  text: string
+  inputs: ReturnType<typeof queryParameters>
+  previous?: QueryParameter[]
+  next: boolean
+  resolve: (values?: QueryParameter[]) => void
+}>()
+function finishParameters(values?: QueryParameter[]) {
+  prompt.value?.resolve(values)
+  prompt.value = undefined
+}
+watch(
+  () => [t.id, t.db, t.schema, t.transaction, w.online.has(t.id)],
+  () => finishParameters(),
+)
 const result = computed(() => results.value[selected.value])
 const fullPlan = computed(() => showPlan.value && resultOpen.value && planExpanded.value && !t.busy)
 const runningTx = computed(() => !!t.transaction)
@@ -270,11 +295,12 @@ function confirmAnalysis(sql: string) {
   if (source) void execute({ source, sql, analyze: true })
 }
 async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
-  if (t.busy) return
+  if (t.busy || prompt.value) return
+  closeCompletion(cm)
   const explanation = typeof mode === 'object' ? mode : undefined
   const text = explanation?.sql ?? (mode === 'all' ? t.sql.trim() : currentSql())
   if (!text) return notify('请先输入 SQL')
-  if (!w.online.has(t.id)) return notify('请先连接并选择目标数据库', true)
+  if (!profile.value || !w.online.has(t.id)) return notify('请先连接并选择目标数据库', true)
   const confirmed = explanation ? explanation.analyze : needsConfirmation(text)
   const transaction = explanation?.analyze ? undefined : t.transaction
   const protectedTarget = hasProduction(profile.value)
@@ -285,6 +311,23 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
     )
   )
     return notify('只读连接禁止写入', true)
+  const { id, db, schema } = t
+  let parameters: QueryParameter[] | undefined
+  try {
+    const inputs = queryParameters(text, profile.value.kind, rules.value)
+    if (inputs.length) {
+      const previous =
+        explanation?.analyze && plan.value?.source === explanation.source
+          ? plan.value.parameters
+          : undefined
+      parameters = await new Promise<QueryParameter[] | undefined>((resolve) => {
+        prompt.value = { text, inputs, previous, next: !explanation && confirmed, resolve }
+      })
+      if (!parameters) return
+    }
+  } catch (e) {
+    return notify(message(e), true)
+  }
   if (
     !explanation &&
     confirmed &&
@@ -301,6 +344,7 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
     ))
   )
     return
+  if (t.busy || t.id !== id || t.db !== db || t.schema !== schema || !w.online.has(id)) return
   resetResult()
   t.busy = true
   error.value = ''
@@ -312,6 +356,7 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
       action: 'query',
       batchSize: explanation ? undefined : w.queryBatchSize,
       sql: text,
+      parameters,
       confirmed,
       analyze: explanation?.analyze,
       schema: t.schema,
@@ -322,7 +367,7 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
     omitted.value = 'sets' in data ? (data.omitted ?? 0) : 0
     const sets = 'sets' in data ? data.sets : [data]
     results.value = sets.map((g) => queryResult(g, t, text))
-    plan.value = explanation
+    plan.value = explanation && { ...explanation, parameters }
     showPlan.value = !!explanation
     planExpanded.value = false
     selected.value = 0
@@ -346,7 +391,8 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
     t.busy = false
     task.value = ''
     ms.value = Math.round(performance.now() - start)
-    recordQuery(t, text, ms.value, error.value)
+    // Database diagnostics may quote the offending parameter value.
+    recordQuery(t, text, ms.value, parameters && error.value ? '带参数的 SQL 执行失败' : error.value)
   }
 }
 function save() {
@@ -369,6 +415,7 @@ async function format() {
     const formatted = format(t.sql, {
       language: profile.value?.kind === 'postgres' ? 'postgresql' : 'mysql',
       keywordCase: 'upper',
+      paramTypes: { custom: parameterPatterns(rules.value) },
     })
     cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: formatted } })
   } catch (e) {
@@ -477,6 +524,7 @@ watch(
   { flush: 'post' },
 )
 onBeforeUnmount(() => {
+  finishParameters()
   resetResult()
   cm?.destroy()
 })
@@ -503,6 +551,9 @@ onBeforeUnmount(() => {
       </button>
       <button title="执行全部 SQL" class="icon green" :disabled="t.busy" @click="execute('all')">
         <PlayCircle />
+      </button>
+      <button title="SQL 参数设置" class="icon blue" :disabled="t.busy" @click="settingRules = true">
+        <Braces />
       </button>
       <button title="查看执行计划" class="icon violet" :disabled="t.busy" @click="requestPlan(false)">
         <Workflow />
@@ -704,6 +755,25 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Transition>
+    <ParameterRules
+      v-if="settingRules"
+      :kind="profile?.kind ?? 'mysql'"
+      :rules="rules"
+      @close="settingRules = false"
+      @apply="applyRules"
+    />
+    <QueryParameters
+      v-if="prompt && profile"
+      :sql="prompt.text"
+      :kind="profile.kind"
+      :target="label(t.id, t.db, t.schema)"
+      :production="hasProduction(profile)"
+      :inputs="prompt.inputs"
+      :previous="prompt.previous"
+      :next="prompt.next"
+      @close="finishParameters()"
+      @confirm="finishParameters"
+    />
     <AnalyzePlan
       v-if="pendingAnalysis && profile"
       :source="pendingAnalysis"

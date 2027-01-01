@@ -164,3 +164,26 @@ test('脚本可跳过不支持的语句，语法错误给出中文提示', () =>
   expect(nodes.find((n) => n.database === 'shop')!.fields[0].name).toBe('Price')
   expect(() => analyze('SELECT * FROM', 'postgres')).toThrow(/解析失败/)
 })
+
+test('命名窗口只影响实际引用它的表达式，重复引用不重复连线，保留 SQL 位置', () => {
+  const sql =
+    "SELECT 1; SELECT `w`, 'OVER `w`' AS note, lag(sum(x)) OVER `w` AS prev, " +
+    'sum(x) OVER `按 地区` AS regional, lag(x) OVER `w` + lead(x) OVER `w` AS both_sides ' +
+    'FROM t WINDOW `w` AS (ORDER BY event_time), `按 地区` AS (PARTITION BY area)'
+  const result = analyze(sql, 'mysql')
+  expect(result.warnings).toEqual([])
+  const out = result.nodes.find((n) => n.name === '查询结果 2')!
+  expect(out.fields[0].sources[0].column).toBe('w')
+  expect(out.fields[1].expression).toBe("'OVER `w`'")
+  expect(out.fields[2].expression).toContain('OVER `w`')
+  expect(out.fields[3].expression).toContain('OVER `按 地区`')
+  expect(out.fields.map((f) => f.conditions?.map((c) => c.column) ?? [])).toEqual([
+    [],
+    [],
+    ['event_time'],
+    ['area'],
+    ['event_time'],
+  ])
+  const at = out.fields[3].conditions![0].range!
+  expect(sql.slice(at.from, at.to).trim()).toBe('area')
+})

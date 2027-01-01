@@ -20,24 +20,46 @@ export function mapView(view: DiagramNode, sources: DiagramNode[], result: Linea
     return { ...node, metadata: matches[0].metadata }
   })
   if (nodes.some((n) => n.kind === 'table' && !physical.has(n.id))) return false
+  const mapped = projectColumns(nodes, physical, output, view.metadata.columns)
+  if (!mapped) return false
+  for (const column of mapped) column.ranges = view.fields.find((f) => f.name === column.name)?.ranges
+  // Retain explicit SQL references missing from the catalog as unresolved.
+  view.fields = [
+    ...mapped,
+    ...view.fields.filter((f) => f.name !== '*' && !mapped.some((m) => m.name === f.name)),
+  ]
+  view.fromView = true
+  view.criteria = result.nodes.flatMap((n) => (n.criteria ?? []).map((c) => n.name + ' · ' + c))
+  return true
+}
+
+// A definition may contain private CTEs and subqueries. Trace them back to
+// catalog columns before attaching the projection to a view or procedure.
+export function projectColumns(
+  nodes: DiagramNode[],
+  physical: Map<string, DiagramNode>,
+  output: DiagramNode,
+  columns?: { name: string }[],
+) {
   const graph = fieldGraph(nodes)
   const rows = graph.rows.get(output.id)!
-  if (rows.length !== view.metadata.columns.length || rows.some((row) => row.pending || row.name === '*'))
-    return false
+  if ((columns && rows.length !== columns.length) || rows.some((row) => row.pending || row.name === '*'))
+    return
   const mapped: DiagramNode['fields'] = []
   for (const [i, row] of rows.entries()) {
     const roots: FieldSource[] = []
     const seen = new Set([row])
     for (const current of seen) {
-      if (current.issue || current.pending) return false
+      if (current.issue || current.pending) return
       const origin = physical.get(current.nodeId)
       if (origin) {
-        if (!current.column) return false
+        if (!current.column) return
         roots.push({ nodeId: origin.id, column: current.name })
       } else for (const parent of graph.up.get(current) ?? []) seen.add(parent)
     }
-    const name = view.metadata.columns[i].name
+    const name = columns?.[i].name ?? row.name
     const field = output.fields[row.sqlIndex!]
+    if (!field) return
     const direct =
       field.direct &&
       [...seen].every(
@@ -61,14 +83,7 @@ export function mapView(view: DiagramNode, sources: DiagramNode[], result: Linea
       direct,
       expression: row.expanded ? row.name : field.expression,
       transformation: field.transformation,
-      ranges: view.fields.find((f) => f.name === name)?.ranges,
     })
   }
-  // Retain explicit SQL references missing from the catalog as unresolved.
-  view.fields = [
-    ...mapped,
-    ...view.fields.filter((f) => f.name !== '*' && !mapped.some((m) => m.name === f.name)),
-  ]
-  view.fromView = true
-  return true
+  return mapped
 }

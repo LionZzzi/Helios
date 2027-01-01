@@ -6,7 +6,10 @@ use sqlparser::{
 };
 use std::{collections::HashMap, sync::Arc};
 mod cache;
+mod parameters;
 mod results;
+mod values;
+use parameters::{query_stream, Arguments, Parameter};
 use results::{batch_query, row_size, ResultSet};
 use tokio::sync::{oneshot, Mutex};
 use tokio::time::timeout;
@@ -18,6 +21,9 @@ pub struct Query {
     #[serde(rename = "batchSize")]
     pub batch_size: usize,
     pub sql: String,
+    pub parameters: Vec<Parameter>,
+    #[serde(skip)]
+    pub args: Arguments,
     pub confirmed: bool,
     pub analyze: bool,
     pub production: bool,
@@ -85,7 +91,7 @@ fn validate(q: &Query, p: &Profile) -> Output<()> {
         return Err("请确认生产环境操作".into());
     }
     let manual = q.transaction.is_some();
-    if !manual && !p.read_only && q.confirmed && !q.analyze {
+    if q.args.is_empty() && !manual && !p.read_only && q.confirmed && !q.analyze {
         return Ok(());
     }
     if q.sql.contains("/*!") || q.sql.contains("/*M!") {
@@ -96,6 +102,9 @@ fn validate(q: &Query, p: &Profile) -> Output<()> {
         Parser::parse_sql(dialect, &q.sql).map_err(|e| format!("无法安全识别 SQL：{e}"))?;
     if statements.is_empty() {
         return Err("未找到可执行语句".into());
+    }
+    if !q.args.is_empty() && statements.len() != 1 {
+        return Err("带参数的查询一次只能执行一条语句".into());
     }
     if q.analyze {
         if !q.confirmed {
@@ -180,7 +189,7 @@ impl Client {
                 .map_err(err),
         }
     }
-    async fn execute(&mut self, sql: &str) -> Output<Value> {
+    async fn execute(&mut self, sql: &str, args: &Arguments) -> Output<Value> {
         let mut sets = vec![];
         let mut grid = Grid::default();
         let mut bytes = 0;
@@ -191,7 +200,12 @@ impl Client {
         const MAX_BYTES: usize = 32 * 1024 * 1024;
         macro_rules! stream {
             ($c:expr, $cell:ident) => {{
-                let mut rows = sqlx::raw_sql(AssertSqlSafe(sql)).fetch_many(&mut **$c);
+                let mut rows = query_stream!(&mut **$c, sql, args, fetch_many);
+                let cell = if args.is_empty() {
+                    $cell
+                } else {
+                    values::$cell
+                };
                 while let Some(item) = rows.try_next().await.map_err(err)? {
                     match item {
                         Either::Left(_) if sets.len() >= MAX_SETS => omitted += 1,
@@ -211,7 +225,7 @@ impl Client {
                                 continue;
                             }
                             let values = (0..row.len())
-                                .map(|i| $cell(&row, i))
+                                .map(|i| cell(&row, i))
                                 .collect::<Output<Vec<_>>>()?;
                             bytes += values.iter().flatten().map(String::len).sum::<usize>();
                             if bytes > MAX_BYTES {
@@ -335,10 +349,13 @@ impl Editor {
         database: impl std::future::Future<Output = Output<Database>>,
         name: &str,
         p: &Profile,
-        q: Query,
+        mut q: Query,
     ) -> Output<Value> {
         if q.analyze && q.transaction.is_some() {
             return Err("实测执行计划需要独立只读事务".into());
+        }
+        if !q.parameters.is_empty() {
+            q.args = parameters::prepare(&mut q.sql, p.kind, std::mem::take(&mut q.parameters))?;
         }
         let (signal, mut cancelled) = oneshot::channel();
         {
@@ -398,7 +415,7 @@ impl Editor {
                 tx.client.control("START TRANSACTION READ ONLY").await?;
             }
             pid = Some(tx.client.server_id().await?);
-            tx.client.execute(&q.sql).await
+            tx.client.execute(&q.sql, &q.args).await
         };
         let reason = tokio::select! {
             _=cancelled=>"查询已停止",

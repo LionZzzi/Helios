@@ -38,7 +38,7 @@ export function impact(
         link.source,
         link.target,
         link.target.transformation ?? '值来源',
-        runtime ? '运行事件' : link.origin ? '目录' : 'SQL',
+        link.evidence?.join('、') || (runtime ? '运行事件' : link.origin ? '目录' : 'SQL'),
       )
     }
   } else
@@ -47,7 +47,7 @@ export function impact(
         edge.from,
         edge.to,
         edge.origin ? '视图依赖' : '对象依赖',
-        runtime ? '运行事件' : edge.origin ? '目录' : 'SQL',
+        edge.evidence?.join('、') || (runtime ? '运行事件' : edge.origin ? '目录' : 'SQL'),
       )
   const name = (p: Point) => (typeof p === 'string' ? objectName(byId.get(p)!) : fields!.label(p))
   const root: Point = active ?? selected
@@ -58,7 +58,7 @@ export function impact(
     const next = adjacency.get(current) ?? []
     if (active && fields) {
       for (const { source, targets, condition } of fields.influences) {
-        if (source.issue) continue
+        if (source.issue || condition.unverified) continue
         const values = reverse
           ? targets.includes(current as FieldRow)
             ? [source]
@@ -71,7 +71,9 @@ export function impact(
             next.push({
               point,
               reason: condition.role + ' 间接影响',
-              origin: runtime ? '运行事件' : byId.get(targets[0]?.nodeId)?.fromView ? '目录' : 'SQL',
+              origin:
+                condition.evidence?.join('、') ||
+                (runtime ? '运行事件' : byId.get(targets[0]?.nodeId)?.fromView ? '目录' : 'SQL'),
             })
       }
     }
@@ -85,15 +87,18 @@ export function impact(
         id,
         field: typeof point === 'string' ? undefined : point,
         name: name(point),
-        type: {
-          table: '表',
-          view: '视图',
-          cte: 'CTE',
-          subquery: '子查询',
-          result: '查询结果',
-          job: '作业',
-          dataset: '数据集',
-        }[type],
+        type: node.materialized
+          ? '物化视图'
+          : {
+              table: '表',
+              view: '视图',
+              procedure: '存储过程',
+              cte: 'CTE',
+              subquery: '子查询',
+              result: '查询结果',
+              job: '作业',
+              dataset: '数据集',
+            }[type],
         depth: depth + 1,
         reason,
         via: name(current),

@@ -17,6 +17,7 @@ mod editor;
 mod export;
 mod filter;
 mod lineage;
+pub(crate) mod transfer;
 mod tree;
 pub use editor::{Editor, Query};
 use filter::Filter;
@@ -125,6 +126,7 @@ pub enum Request {
     JoinKeys {
         schema: String,
     },
+    ErDiagram,
     Ddl {
         table: Table,
     },
@@ -142,12 +144,14 @@ pub struct Table {
     pub name: String,
 }
 
-#[derive(Serialize, Default)]
+#[derive(Serialize, Default, Hash)]
 pub struct Column {
     pub name: String,
     pub ty: String,
     pub pk: bool,
     pub generated: bool,
+    #[serde(skip)]
+    pub auto: bool,
     pub nullable: bool,
     pub default: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,6 +164,7 @@ struct ObjectColumns {
     reason: String,
     is_view: bool,
     readable: bool,
+    writable: bool,
 }
 
 #[derive(Serialize)]
@@ -356,7 +361,8 @@ impl Database {
                 "SELECT c.column_name,c.column_type,c.column_key='PRI',
                  c.extra LIKE '%auto_increment%' OR c.extra LIKE '%VIRTUAL GENERATED%' OR c.extra LIKE '%STORED GENERATED%',
                  c.is_nullable='YES',c.column_default,t.table_type='BASE TABLE' AND t.engine='InnoDB',
-                 t.table_type IN ('VIEW','SYSTEM VIEW'), FIND_IN_SET('select',c.privileges)>0{comments}
+                 t.table_type IN ('VIEW','SYSTEM VIEW'), FIND_IN_SET('select',c.privileges)>0,
+                 c.extra LIKE '%auto_increment%'{comments}
                  FROM information_schema.columns c JOIN information_schema.tables t
                  ON BINARY t.table_schema=BINARY c.table_schema AND BINARY t.table_name=BINARY c.table_name
                  WHERE BINARY c.table_schema=BINARY {schema} AND BINARY c.table_name=BINARY {name} ORDER BY c.ordinal_position"),
@@ -366,7 +372,7 @@ impl Database {
                  a.attidentity <> '' OR a.attgenerated <> '', NOT a.attnotnull,
                  pg_catalog.pg_get_expr(d.adbin,d.adrelid), t.relkind IN ('r','p'), t.relkind IN ('v','m'),
                  t.relkind IN ('r','p','f','v','m') AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
-                 AND pg_catalog.has_column_privilege(t.oid,a.attnum,'SELECT'){comments}
+                 AND pg_catalog.has_column_privilege(t.oid,a.attnum,'SELECT'), a.attidentity <> ''{comments}
                  FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class t ON t.oid=a.attrelid
                  JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
                  LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid=t.oid AND d.adnum=a.attnum
@@ -376,7 +382,7 @@ impl Database {
         let comment = result
             .rows
             .first()
-            .and_then(|row| read_comment(row.get(10)));
+            .and_then(|row| read_comment(row.get(11)));
         let mut cols = vec![];
         let mut writable = true;
         let mut is_view = false;
@@ -393,7 +399,8 @@ impl Database {
                 generated: yes(3),
                 nullable: yes(4),
                 default: row[5].clone(),
-                comment: read_comment(row.get(9)),
+                auto: yes(9),
+                comment: read_comment(row.get(10)),
             });
         }
         if cols.is_empty() {
@@ -434,6 +441,7 @@ impl Database {
             reason: reason.to_owned(),
             is_view,
             readable,
+            writable,
         })
     }
 
@@ -565,6 +573,7 @@ impl Database {
             | Request::CloseResult { .. } => return Err("请使用查询会话".into()),
             Request::Catalog { schema } => return self.catalog(&schema).await,
             Request::JoinKeys { schema } => return self.join_keys(&schema).await,
+            Request::ErDiagram => return self.er_diagram().await,
             Request::Ddl { table } => return self.ddl(&table).await,
             Request::Page {
                 table,

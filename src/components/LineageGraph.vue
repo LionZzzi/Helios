@@ -21,6 +21,7 @@ import {
 import { objectName, type DiagramNode, type DiagramEdge, type LabelMode } from '../lineage/model'
 import type { Direction, FieldGraph, FieldRow, FieldTrace } from '../lineage/fields'
 import { collapseCtes, objectPathKey } from '../lineage/cte'
+import { evidenceFor } from '../lineage/evidence'
 import {
   neighborhood,
   layoutGraph,
@@ -37,10 +38,12 @@ import LineageMap from './LineageMap.vue'
 const props = defineProps<{
   nodes: DiagramNode[]
   edges: DiagramEdge[]
+  currentDatabase?: string
   hiddenCtes: Set<string>
   selected: string
   fieldData?: FieldGraph
   fieldMode: boolean
+  reorderRows: boolean
   labelMode: LabelMode
   activeRow?: FieldRow
   trace?: FieldTrace
@@ -59,10 +62,12 @@ const emit = defineEmits<{
   jump: [row: FieldRow, direction: Direction]
   revealCtes: [ids: string[]]
 }>()
+const evidenceIndex = computed(() => new Map(props.nodes.map((n) => [n.id, n])))
 const kinds = {
   source: { icon: Table2, label: '数据源' },
   table: { icon: Table2, label: '表' },
   view: { icon: Eye, label: '视图' },
+  procedure: { icon: CodeXml, label: '存储过程' },
   cte: { icon: Braces, label: 'CTE' },
   subquery: { icon: CodeXml, label: '子查询' },
   result: { icon: FileOutput, label: '结果集' },
@@ -122,6 +127,7 @@ const detailed = computed(() =>
     props.isolated ? drawnTrace.value : undefined,
     undefined,
     props.vertical,
+    props.reorderRows,
   ),
 )
 const collapseMode = ref<'auto' | 'manual'>()
@@ -155,6 +161,20 @@ const nextOnPath = computed(() => {
   path.slice(1).forEach((row, i) => next.set(path[i], row))
   return next
 })
+// Paint a selected route last, above crossings. Keep the original index
+// as the Vue key so selecting a branch never restarts every animation.
+const paintedPaths = computed(() =>
+  graph.value.paths
+    .map(({ edge, d }, i) => {
+      const adjacent = related(edge)
+      const route = !!edge.source && nextOnPath.value.get(edge.source) === edge.target
+      const order = (route ? 6 : adjacent ? 3 : 0) + (edge.role ? 0 : edge.unverified ? 1 : 2)
+      return { edge, d, i, order, adjacent, route }
+    })
+    .sort((a, b) => a.order - b.order),
+)
+const dense = computed(() => props.vertical || graph.value.paths.length > 16)
+const inspecting = computed(() => !!props.preview && !props.trace && !compact.value && !!fields.value)
 const directions = {
   up: { label: '上游', icon: ChevronLeft },
   down: { label: '下游', icon: ChevronRight },
@@ -219,13 +239,20 @@ const cards = computed(() =>
       rows,
       position: { left: x + 'px', top: y + 'px', width: nodeWidth + 'px', height: height + 'px' },
       ...kinds[kind],
-      label: node.write
-        ? props.edges.some((e) => e.from === node.id)
-          ? '中间表'
-          : '写入目标'
-        : kinds[kind].label,
+      label:
+        node.write && kind !== 'view'
+          ? props.edges.some((e) => e.from === node.id)
+            ? '中间表'
+            : '写入目标'
+          : node.materialized
+            ? '物化视图'
+            : kinds[kind].label,
       name,
-      qualifier: [node.database, node.schema].filter(Boolean).join('.'),
+      // The database panel already identifies this MySQL database.
+      // Preserve cross-database qualifiers and PostgreSQL schemas.
+      qualifier: [node.database, node.schema]
+        .filter((part) => part && part !== props.currentDatabase)
+        .join('.'),
       subject: node.name + (node.version ? ' · ' + node.version : ''),
       comment,
       title: [
@@ -334,7 +361,10 @@ function expand(scale = 1, x?: number, y?: number) {
   const card = graph.value.nodes.find((item) => item.node.id === id)
   if (!card) return
   const row = props.activeRow
-  const offset = row && row.nodeId === id ? fieldHeader + (row.index + 0.5) * fieldHeight : fieldHeader / 2
+  const offset =
+    row && row.nodeId === id
+      ? fieldHeader + ((graph.value.positions.get(row) ?? row.index) + 0.5) * fieldHeight
+      : fieldHeader / 2
   if (anchor) {
     view.x =
       Math.max(0, Math.min(size.width - nodeWidth * scale, x! - (nodeWidth * scale) / 2)) - card.x * scale
@@ -393,6 +423,12 @@ watch(
   () => {
     if (display.value.hidden || props.depth > 0) refit()
     else if (!props.activeRow) locate()
+  },
+)
+watch(
+  () => props.reorderRows,
+  () => {
+    if (props.activeRow) locate(props.activeRow)
   },
 )
 // Opening a side panel narrows a manually zoomed view. Keep the selected card
@@ -457,12 +493,14 @@ watch(
       }"
     >
       <svg
-        v-memo="[graph, trace, selected, nextOnPath, flowing]"
+        v-memo="[paintedPaths, trace, flowing, preview, inspecting, dense]"
         class="wires"
         aria-hidden="true"
         :class="{
           focused: trace || (!fields && selected),
           tracing: trace,
+          dense,
+          inspecting,
           routed: !compact && nextOnPath.size,
         }"
       >
@@ -483,18 +521,19 @@ watch(
           </marker>
         </defs>
         <g
-          v-for="({ edge, d }, i) in graph.paths"
+          v-for="{ edge, d, i, adjacent, route } in paintedPaths"
           :key="i"
           class="wire"
           :class="[
             edge.origin,
             { uncertain: edge.unverified, conditional: edge.role },
-            { adjacent: related(edge) },
-            { route: edge.source && nextOnPath.get(edge.source) === edge.target },
+            { adjacent, route },
+            { touching: inspecting && (edge.source === preview || edge.target === preview) },
           ]"
         >
           <path class="wire-hit" :d @pointerdown.stop @click.stop="emit('edge', edge.to, edge.target)">
             <title>
+              {{ evidenceFor(evidenceIndex, edge) }} ·
               {{
                 edge.unverified
                   ? '目录未核实'
@@ -502,13 +541,14 @@ watch(
               }}
             </title>
           </path>
+          <path v-if="!edge.role && (dense || route)" class="clearance" :d />
           <path
             class="edge"
             :d
             :marker-end="`url(#${marker}${edge.unverified ? 'uncertain' : edge.role ? 'conditional' : edge.origin || 'sql'})`"
           />
           <g
-            v-if="flowing && !edge.unverified && (!trace || related(edge))"
+            v-if="flowing && !edge.unverified && (!trace || adjacent) && !(edge.role && dense)"
             class="flow"
             :style="{ animationDelay: `${-i * 0.47}s` }"
           >
@@ -621,6 +661,13 @@ watch(
               <small v-if="row.issue" class="amber">{{ row.issue }}</small>
               <small v-else-if="row.name === '*' || row.pending" class="amber">
                 {{ row.name === '*' ? '未展开' : '待定' }}
+              </small>
+              <small
+                v-else-if="row.transformation === '行数统计'"
+                class="sub"
+                title="对当前行集计数，不从某个字段直接取值"
+              >
+                行数统计
               </small>
               <span v-else-if="row.column" class="type-space">
                 <small class="name type">{{ row.column.ty }}</small>
@@ -891,6 +938,25 @@ marker {
   stroke-width: 1.7;
   opacity: 0.72;
 }
+.clearance {
+  stroke: var(--chrome);
+  stroke-width: 5.5;
+  pointer-events: none;
+}
+.inspecting .wire:not(.touching) {
+  opacity: 0.14;
+}
+.inspecting .touching .edge {
+  opacity: 1;
+  stroke-width: 2.6;
+}
+.dense .wire.conditional:not(.adjacent) .edge {
+  stroke-width: 1.3;
+  opacity: 0.48;
+}
+.dense.tracing .wire.conditional:not(.adjacent) .edge {
+  opacity: 0.12;
+}
 .database .edge {
   stroke-dasharray: 5 4;
 }
@@ -913,6 +979,14 @@ marker {
 .flow .halo {
   stroke-width: calc(2 * var(--diameter));
   stroke-opacity: 0.2;
+}
+.dense .flow {
+  --diameter: 4px;
+  --spacing: 176px;
+  animation-duration: 3.4s;
+}
+.dense .flow .halo {
+  stroke-opacity: 0.11;
 }
 .focused .wire:not(.adjacent) .flow {
   opacity: 0.5;

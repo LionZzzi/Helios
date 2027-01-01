@@ -1,6 +1,12 @@
 import type { Filter } from './gridFilter'
 
 export type Kind = 'mysql' | 'postgres'
+export type QueryParameter = {
+  name: string
+  positions: number[]
+  kind: 'text' | 'integer' | 'decimal' | 'boolean' | 'date' | 'timestamp'
+  value: string | null
+}
 export type Jump = { host: string; port: number; user: string; key: string }
 export type ServerInfo = { version: string; database: string | null }
 export type Catalog = [string, string, string, string | null, string | null, string?][]
@@ -114,6 +120,7 @@ export type Request =
   | { action: 'lineageMetadata'; table: Table }
   | { action: 'catalog'; schema: string }
   | { action: 'joinKeys'; schema: string }
+  | { action: 'erDiagram' }
   | { action: 'ddl'; table: Table }
   | { action: 'fetchNext' | 'readRows'; resultId: string; offset: number; size: number }
   | { action: 'countRows'; resultId: string; task: string }
@@ -123,6 +130,7 @@ export type Request =
   | {
       action: 'query'
       batchSize?: number
+      parameters?: QueryParameter[]
       sql: string
       confirmed: boolean
       analyze?: boolean
@@ -137,7 +145,9 @@ export type Tab = {
   id: string
   db: string
   title: string
-  type: 'query' | 'table' | 'structure' | 'access'
+  type: 'query' | 'table' | 'structure' | 'access' | 'er'
+  erName?: string
+  erFocus?: boolean
   table?: Table
   schema?: string
   sql: string

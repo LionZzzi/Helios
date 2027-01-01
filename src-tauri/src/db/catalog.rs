@@ -34,20 +34,42 @@ impl Database {
         Ok(json!(rows.rows))
     }
 
-    // Keep pairs in constraint order. Parsing the tree's human-readable
-    // definitions would break on quoted names and composite keys.
-    pub(super) async fn join_keys(&self, schema: &str) -> Output<Value> {
-        let s = self.kind().literal(schema);
+    // Keep pairs in constraint order. Completion needs just the current schema.
+    // The ER view also needs incoming references from other PostgreSQL schemas.
+    async fn foreign_keys(&self, schema: Option<&str>) -> Output<Grid> {
+        let scope = schema.map(|s| self.kind().literal(s));
         let sql = match self {
-            Self::My(_) => format!(
-                "SELECT table_schema,table_name,constraint_name,column_name,
-                        referenced_table_schema,referenced_table_name,referenced_column_name
-                 FROM information_schema.key_column_usage
-                 WHERE table_schema={s} AND referenced_table_name IS NOT NULL
-                 ORDER BY table_name,constraint_name,ordinal_position LIMIT 10001"
-            ),
-            Self::Pg(_) => format!(
-                "SELECT n.nspname,t.relname,f.conname,a.attname,m.nspname,u.relname,b.attname
+            Self::My(_) => {
+                let (extras, join) = if scope.is_none() {
+                    (",r.update_rule,r.delete_rule,r.match_option,r.unique_constraint_name", "LEFT JOIN information_schema.referential_constraints r
+                       ON r.constraint_schema=f.constraint_schema AND BINARY r.table_name=BINARY f.table_name
+                       AND r.constraint_name=f.constraint_name")
+                } else {
+                    ("", "")
+                };
+                let db = scope.as_deref().unwrap_or("DATABASE()");
+                format!(
+                    "SELECT f.table_schema,f.table_name,f.constraint_name,f.column_name,
+                        f.referenced_table_schema,f.referenced_table_name,f.referenced_column_name{extras}
+                     FROM information_schema.key_column_usage f {join}
+                     WHERE f.table_schema={db} AND f.referenced_table_name IS NOT NULL
+                     ORDER BY BINARY f.table_name,f.constraint_name,f.ordinal_position LIMIT 10001"
+                )
+            }
+            Self::Pg(_) => {
+                let (filter, extras) = if let Some(s) = scope {
+                    (
+                        format!("n.nspname=COALESCE(NULLIF({s},''),current_schema())"),
+                        "",
+                    )
+                } else {
+                    (
+                        "n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'".to_owned(),
+                        ",f.confupdtype,f.confdeltype,f.confmatchtype",
+                    )
+                };
+                format!(
+                "SELECT n.nspname,t.relname,f.conname,a.attname,m.nspname,u.relname,b.attname{extras}
                  FROM pg_catalog.pg_constraint f
                  JOIN pg_catalog.pg_class t ON t.oid=f.conrelid
                  JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
@@ -56,20 +78,83 @@ impl Database {
                  CROSS JOIN LATERAL pg_catalog.generate_subscripts(f.conkey,1) AS pos(i)
                  JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=f.conkey[pos.i]
                  JOIN pg_catalog.pg_attribute b ON b.attrelid=u.oid AND b.attnum=f.confkey[pos.i]
-                 WHERE f.contype='f' AND n.nspname=COALESCE(NULLIF({s},''),current_schema())
+                 WHERE f.contype='f' AND {filter}
                  AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
                  AND pg_catalog.has_schema_privilege(m.oid,'USAGE')
                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_subscripts(f.conkey,1) AS k(j)
                     WHERE NOT pg_catalog.has_column_privilege(t.oid,f.conkey[k.j],'SELECT')
                        OR NOT pg_catalog.has_column_privilege(u.oid,f.confkey[k.j],'SELECT'))
-                 ORDER BY t.relname,f.conname,pos.i LIMIT 10001"
-            ),
+                 ORDER BY n.nspname,t.relname,f.conname,pos.i LIMIT 10001"
+                )
+            }
         };
-        let rows = self.read(sql, 10_000).await?;
+        self.read(sql, 10_000).await
+    }
+
+    pub(super) async fn join_keys(&self, schema: &str) -> Output<Value> {
+        let rows = self.foreign_keys(Some(schema)).await?;
         if rows.truncated {
             return Err("外键目录过大，已跳过关联条件补全".into());
         }
         Ok(json!(rows.rows))
+    }
+
+    // Three bounded catalog reads independent of table count. An incomplete
+    // unique index or foreign key would change the cardinality of the diagram.
+    pub(super) async fn er_diagram(&self) -> Output<Value> {
+        let (fields, indexes) = match self {
+            Self::My(_) => (
+                "SELECT c.table_schema,c.table_name,c.column_name,c.column_type,c.is_nullable,
+                    c.column_comment,CASE WHEN c.ordinal_position=1 THEN t.table_comment END
+                 FROM information_schema.columns c JOIN information_schema.tables t
+                   ON t.table_schema=c.table_schema AND BINARY t.table_name=BINARY c.table_name
+                 WHERE c.table_schema=DATABASE() AND t.table_type='BASE TABLE'
+                   AND FIND_IN_SET('select',c.privileges)>0
+                 ORDER BY BINARY c.table_name,c.ordinal_position LIMIT 50001",
+                "SELECT table_schema,table_name,index_name,column_name,
+                    CASE WHEN index_name='PRIMARY' THEN 'PK' ELSE 'UK' END
+                 FROM information_schema.statistics
+                 WHERE table_schema=DATABASE() AND non_unique=0
+                 ORDER BY BINARY table_name,index_name,seq_in_index LIMIT 50001",
+            ),
+            Self::Pg(_) => (
+                "SELECT n.nspname,t.relname,a.attname,pg_catalog.format_type(a.atttypid,a.atttypmod),
+                    CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END,
+                    pg_catalog.col_description(t.oid,a.attnum),
+                    CASE WHEN row_number() OVER (PARTITION BY t.oid ORDER BY a.attnum)=1
+                         THEN pg_catalog.obj_description(t.oid,'pg_class') END
+                 FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+                 WHERE t.relkind IN ('r','p','f') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                   AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+                   AND pg_catalog.has_column_privilege(t.oid,a.attnum,'SELECT')
+                 ORDER BY n.nspname,t.relname,a.attnum LIMIT 50001",
+                "SELECT n.nspname,t.relname,k.relname,a.attname,
+                    CASE WHEN i.indisprimary THEN 'PK' ELSE 'UK' END
+                 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid=i.indrelid
+                 JOIN pg_catalog.pg_class k ON k.oid=i.indexrelid
+                 JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+                 CROSS JOIN LATERAL pg_catalog.unnest(i.indkey) WITH ORDINALITY AS col(num,ord)
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=col.num
+                 WHERE i.indisunique AND i.indisvalid AND i.indpred IS NULL AND i.indexprs IS NULL
+                   AND col.ord<=i.indnkeyatts AND t.relkind IN ('r','p','f')
+                   AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                   AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS c(num,ord)
+                       WHERE c.ord<=i.indnkeyatts AND NOT pg_catalog.has_column_privilege(t.oid,c.num,'SELECT'))
+                 ORDER BY n.nspname,t.relname,k.relname,col.ord LIMIT 50001",
+            ),
+        };
+        let columns = self.read(fields.into(), 50_000).await?;
+        let keys = self.read(indexes.into(), 50_000).await?;
+        let links = self.foreign_keys(None).await?;
+        if columns.truncated || keys.truncated || links.truncated {
+            return Err(
+                "ER 图目录过大，最多读取 50000 个字段、50000 个唯一索引列和 10000 对外键列。"
+                    .into(),
+            );
+        }
+        Ok(json!({"columns":columns.rows, "keys":keys.rows, "foreignKeys":links.rows}))
     }
 
     pub(super) async fn mysql_ddl(&self, path: &str) -> Output<String> {

@@ -1,5 +1,6 @@
 import { parseBatch } from './batch'
 import { fieldGraph } from './fields'
+import { resolveWrites } from './projections'
 import { mapView } from './views'
 import { message, run } from '../api'
 import { quoted } from '../connections'
@@ -74,7 +75,12 @@ export async function enrich(
   result: LineageResult,
   target: Target,
   signal: AbortSignal,
-  options: { definitions?: boolean; downstream?: string; treeView?: DiagramNode } = {},
+  options: {
+    definitions?: boolean
+    downstream?: string
+    treeView?: DiagramNode
+    onDefinition?: (node: DiagramNode, sql: string) => void
+  } = {},
 ): Promise<Supplement & { input?: ViewInput }> {
   const warnings: string[] = []
   async function read(table: Table, withDefinition: boolean) {
@@ -176,7 +182,10 @@ export async function enrich(
     for (const node of refs) {
       node.metadata = metadata
       node.catalogSchema = table.schema
-      if (definition && !node.write) definitions.set(node, definition)
+      if (definition && !node.write) {
+        definitions.set(node, definition)
+        options.onDefinition?.(node, definition)
+      }
       if (scan.has(node.id)) {
         try {
           const consumers = await run<Table[]>(target.id, target.db, { action: 'viewConsumers', table })
@@ -220,8 +229,10 @@ export async function enrich(
           .filter((e) => e.to === node.id)
           .map((e) => nodes.find((n) => n.id === e.from)!)
         const parsed = results[i]?.result
-        if (!parsed || !mapView(node, sources, parsed))
-          warnings.push(node.name + ' · 无法核对视图列，仅表级')
+        if (!parsed || !mapView(node, sources, parsed)) {
+          const detail = results[i]?.error ?? parsed?.warnings[0]
+          warnings.push([node.name, detail, '无法核对视图列，仅表级'].filter(Boolean).join(' · '))
+        }
       }
     } catch {
       warnings.push('视图定义解析失败，仅展示表级依赖')
@@ -233,5 +244,5 @@ export async function enrich(
       if (input) input.incompleteDownstream = true
     }
   }
-  return { nodes, edges, warnings: [...new Set(warnings)], input }
+  return { nodes: resolveWrites(nodes), edges, warnings: [...new Set(warnings)], input }
 }

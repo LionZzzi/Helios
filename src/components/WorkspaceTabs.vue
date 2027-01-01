@@ -18,11 +18,23 @@ import {
   Table2,
   TableProperties,
   Users,
+  Workflow,
   X,
 } from '@lucide/vue'
 import { isProduction } from '../connections'
 import type { Tab } from '../types'
-import { activate, closeTabs, copy, duplicateQuery, newQuery, profileFor, tabTitle, w } from '../work'
+import {
+  activate,
+  closeTabs,
+  copy,
+  duplicateQuery,
+  newQuery,
+  profileFor,
+  sidebarOpen,
+  tabTitle,
+  toggleSidebar,
+  w,
+} from '../work'
 import Modal from './Modal.vue'
 
 const strip = ref<HTMLElement>()
@@ -111,11 +123,11 @@ onBeforeUnmount(() => {
 <template>
   <div class="tabs">
     <button
-      v-if="!w.sidebar"
+      v-if="!sidebarOpen"
       class="expand-connections"
       aria-label="展开连接栏"
       aria-controls="connections"
-      @click="w.sidebar = true"
+      @click="toggleSidebar"
     >
       <ChevronsRight aria-hidden="true" />
     </button>
@@ -149,6 +161,7 @@ onBeforeUnmount(() => {
       >
         <LoaderCircle v-if="t.busy" class="spin" />
         <CodeXml v-else-if="t.type === 'query'" class="blue" />
+        <Workflow v-else-if="t.type === 'er'" class="blue" />
         <TableProperties v-else-if="t.type === 'structure'" class="violet" />
         <Users v-else-if="t.type === 'access'" class="blue" />
         <Table2 v-else class="green" />
@@ -204,7 +217,13 @@ onBeforeUnmount(() => {
         <FilePlus2 />
         新建查询
       </button>
-      <template v-if="target.type === 'access'">
+      <template v-if="target.type === 'er'">
+        <button role="menuitem" :disabled="!w.online.has(target.id)" @click="target.refresh++">
+          <RefreshCw />
+          刷新 ER 图
+        </button>
+      </template>
+      <template v-else-if="target.type === 'access'">
         <button
           role="menuitem"
           :disabled="target.dirty || !w.online.has(target.id)"

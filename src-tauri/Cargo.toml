@@ -11,6 +11,11 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9.1", default-features = false, features = ["mysql", "mysql-rsa", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
+# Enable binary codecs on just these drivers. The umbrella time/uuid features
+# also resolve sqlx-sqlite, whose sqlite3 linkage conflicts with rusqlite.
+sqlx-mysql = { version = "0.9.1", default-features = false, features = ["time", "bigdecimal"] }
+sqlx-postgres = { version = "0.9.1", default-features = false, features = ["time", "bigdecimal", "uuid"] }
+time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 rfd = "0.17"

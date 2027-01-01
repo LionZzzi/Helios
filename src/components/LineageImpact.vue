@@ -5,7 +5,8 @@ import { impact, impactCsv, type ImpactRow } from '../lineage/impact'
 import type { Direction, FieldGraph, FieldRow } from '../lineage/fields'
 import { objectName, type DiagramNode, type DiagramEdge } from '../lineage/model'
 import { message, saveText } from '../api'
-import { notify, w } from '../work'
+import { notify } from '../work'
+import { workspaceQueries } from '../lineage/local'
 import { findReferences, type LocalQuery, type Reference } from '../lineage/references'
 import type { Target } from '../lineage/enrich'
 import Modal from './Modal.vue'
@@ -78,21 +79,7 @@ async function scan(sources: LocalQuery[]) {
   }
 }
 function checkWorkspace() {
-  const target = props.target!
-  const matches = (item: { id: string; db: string }) => item.id === target.id && item.db === target.db
-  const queries: LocalQuery[] = [
-    ...w.tabs.filter((t) => matches(t) && t.type === 'query').map((t) => ({ ...t, origin: '打开的查询' })),
-    ...w.library.filter(matches).map((t) => ({ ...t, origin: 'SQL 库' })),
-    ...w.history
-      .filter((t) => matches(t) && !t.error)
-      .map((t) => ({ ...t, origin: '执行历史 ' + (t.date ?? '') + ' ' + t.time })),
-  ]
-  scan(
-    queries.map((q) => ({
-      ...q,
-      schema: target.kind === 'postgres' ? q.schema || 'public' : props.node.schema,
-    })),
-  )
+  if (props.target) void scan(workspaceQueries(props.target))
 }
 async function checkFiles() {
   const list = Array.from(files.value?.files ?? [])

@@ -1,6 +1,8 @@
 import type { DiagramEdge, DiagramNode } from './model'
 import type { FieldGraph, FieldRow, FieldTrace } from './fields'
 import { objectPathKey } from './cte'
+import { alignLayers, orderLayers } from './ordering'
+import { verticalRoutes, conditionRails, rounded, detourLanes } from './routes'
 
 export const nodeWidth = 192
 export const nodeHeight = 86
@@ -12,7 +14,8 @@ export const flowSize = { width: 168, gutter: 52, gap: 12, header: 22, row: 24 }
 
 type Wire = DiagramEdge & { source?: FieldRow; target?: FieldRow; unverified?: boolean; role?: string }
 
-type Vertex = {
+export type LayoutLink = { edge: Wire; from: Vertex; to: Vertex }
+export type Vertex = {
   node: DiagramNode
   inputs: Vertex[]
   outputs: Vertex[]
@@ -31,6 +34,7 @@ export function layoutGraph(
   only?: FieldTrace,
   size = standard,
   vertical = false,
+  reorderRows = false,
 ) {
   const { width: nodeWidth, gap, header, row: rowHeight } = size
   const columnStep = nodeWidth + size.gutter
@@ -71,7 +75,7 @@ export function layoutGraph(
     const from = vertices.get(edge.from)
     const to = vertices.get(edge.to)
     if (!from || !to) return []
-    from.targets.push({ to, offset: edge.target ? center(edge.target) : to.height / 2 })
+    if (!edge.role) from.targets.push({ to, offset: edge.target ? center(edge.target) : to.height / 2 })
     return [{ edge, from, to }]
   })
 
@@ -102,19 +106,26 @@ export function layoutGraph(
   const marked = new Set(labels.values())
   const gutters = layers.map((): typeof links => [])
   for (const link of marked) {
-    if (vertical || link.from.level === link.to.level + 1) gutters[link.to.level].push(link)
+    if (link.from.level === link.to.level + 1) gutters[link.to.level].push(link)
   }
   const heights = layers.map((layer) => layer.reduce((h, v) => h + v.height + gap, -gap))
   const detours = links.filter(({ from, to }) => from.level !== to.level + 1)
-  const top = detours.length ? 20 + detours.reduce((h, link) => h + (marked.has(link) ? 30 : 10), 0) : 0
   const side = detours.some(({ from, to }) => from.level <= to.level) ? 32 : 0
-  const steps = gutters.map((list) => (list.length ? nodeWidth + 134 : columnStep))
-  let width = 2 * side + steps.slice(0, -1).reduce((sum, step) => sum + step, nodeWidth)
-  let height =
-    top + (heights.length ? Math.max(...heights, ...gutters.map((list) => list.length * 30)) : nodeHeight)
+  const density = layers.map(() => 0)
+  for (const link of links)
+    if (link.from.level === link.to.level + 1 && !link.edge.role) density[link.to.level]++
+  const steps = gutters.map((list, i) =>
+    list.length
+      ? nodeWidth + 134
+      : columnStep + (size === standard ? Math.min(36, Math.max(0, density[i] - 1) * 6) : 0),
+  )
+  const width = 2 * side + steps.slice(0, -1).reduce((sum, step) => sum + step, nodeWidth)
+  const height = heights.length
+    ? Math.max(...heights, ...gutters.map((list) => list.length * 30))
+    : nodeHeight
   let left = width - side - nodeWidth
 
-  // Order sources by the destination ports, without reordering SQL output columns.
+  // Start at the sinks, then improve adjacent layers in both directions.
   layers.forEach((layer, level) => {
     for (const v of layer) {
       const next = v.targets.filter(({ to }) => to.level < level)
@@ -123,7 +134,7 @@ export function layoutGraph(
         : height
     }
     layer.sort((a, b) => a.y - b.y)
-    let y = top + (height - top - heights[level]) / 2
+    let y = (height - heights[level]) / 2
     for (const v of layer) {
       v.x = left
       v.y = y
@@ -131,6 +142,16 @@ export function layoutGraph(
     }
     left -= steps[level]
   })
+
+  orderLayers(layers, links, positions, reorderRows)
+  if (vertical) {
+    const routed = verticalRoutes(layers, links, marked, nodeWidth, size.gutter, center)
+    return { ...routed, nodes: layers.reverse().flat(), positions }
+  }
+  alignLayers(layers, links, height, gap, center)
+  const { lanes, top, bottom } = detourLanes(detours, marked, height, center)
+  const rails = conditionRails(links)
+  for (const v of vertices.values()) v.y += top
 
   for (const v of vertices.values()) {
     v.inputs.sort((a, b) => a.y - b.y)
@@ -146,54 +167,20 @@ export function layoutGraph(
     const target = to.y + (edge.target ? center(edge.target) : port(to.inputs, from))
     return { y, target, middle: (y + target) / 2 }
   }
-  if (vertical) {
-    width = Math.max(...layers.map((layer) => layer.length)) * columnStep - size.gutter + 60
-    height = 0
-    for (const layer of [...layers].reverse()) {
-      const list = gutters[layer[0].level]
-      const space = Math.max(64, list.length * 30 + 12)
-      if (height) height += space
-      list.forEach(({ edge }, i) => labelY.set(edge, height - space / 2 + (i - (list.length - 1) / 2) * 30))
-      const start = (width - layer.length * columnStep + size.gutter) / 2
-      layer.forEach((v, i) => {
-        v.x = start + i * columnStep
-        v.y = height
-      })
-      height += Math.max(...layer.map((v) => v.height))
-    }
-  } else {
-    for (const list of gutters) {
-      list.sort((a, b) => ports(a).middle - ports(b).middle)
-      let next = top + 15
-      list.forEach((link, i) => {
-        const last = height - (list.length - 1 - i) * 30 - 15
-        const y = Math.min(last, Math.max(next, ports(link).middle))
-        labelY.set(link.edge, y)
-        next = y + 30
-      })
-    }
+  for (const list of gutters) {
+    list.sort((a, b) => ports(a).middle - ports(b).middle)
+    let next = top + 15
+    list.forEach((link, i) => {
+      const last = top + height - (list.length - 1 - i) * 30 - 15
+      const y = Math.min(last, Math.max(next, ports(link).middle))
+      labelY.set(link.edge, y)
+      next = y + 30
+    })
   }
-  let lane = 4
   const badges: { edge: DiagramEdge; x: number; y: number }[] = []
   const paths = links.map((link) => {
     const { edge, from, to } = link
     const label = labelY.get(edge)
-    if (vertical) {
-      const x = from.x + nodeWidth / 2,
-        end = to.x + nodeWidth / 2
-      const y = from.y + from.height,
-        target = to.y - 4
-      const mid = label ?? (y + target) / 2
-      const cx = (x + end) / 2
-      if (label !== undefined) badges.push({ edge, x: cx, y: mid })
-      const d =
-        edge.source && edge.target
-          ? `M${from.x + nodeWidth} ${from.y + center(edge.source)} h16 V${mid} H${to.x - 16} V${to.y + center(edge.target)} h13`
-          : label !== undefined
-            ? `M${x} ${y} C${x} ${mid} ${x} ${mid} ${cx} ${mid} S${end} ${mid} ${end} ${target}`
-            : `M${x} ${y} C${x} ${mid} ${end} ${mid} ${end} ${target}`
-      return { edge, d }
-    }
     const x = from.x + nodeWidth
     const end = to.x - 3
     const { y, target } = ports(link)
@@ -203,20 +190,40 @@ export function layoutGraph(
       badges.push({ edge, x: mid, y: label })
       d = `M${x} ${y} C${x + 26} ${y} ${x + 26} ${label} ${mid} ${label} S${end - 26} ${target} ${end} ${target}`
     }
-    // Keep long links and feedback loops in the gutters and above the cards.
-    if (from.level !== to.level + 1) {
-      if (marked.has(link)) {
-        lane += 10
-        badges.push({ edge, x: mid, y: lane })
-      }
-      const bend = x < end ? 48 : 0
-      d = `M${x} ${y} C${x + 34} ${y} ${x + 34} ${lane} ${x + bend} ${lane}
-           H${end - bend} C${end - 34} ${lane} ${end - 34} ${target} ${end} ${target}`
-      lane += marked.has(link) ? 20 : 10
+    const rail = rails.get(link)
+    if (rail !== undefined) {
+      const trunk = x + (end - x) * rail.fraction
+      const offset = rowHeight / 4
+      d = rounded(
+        [
+          [x, y + offset],
+          [trunk, y + offset],
+          [trunk, target + offset],
+          [end, target + offset],
+        ],
+        6,
+      )
+    }
+    // Never cross a card to reach a non-adjacent layer.
+    if (lanes.has(link)) {
+      const lane = top + lanes.get(link)!
+      if (marked.has(link)) badges.push({ edge, x: mid, y: lane })
+      const bend = Math.min(24, size.gutter / 3)
+      d = rounded(
+        [
+          [x, y],
+          [x + bend, y],
+          [x + bend, lane],
+          [end - bend, lane],
+          [end - bend, target],
+          [end, target],
+        ],
+        10,
+      )
     }
     return { edge, d }
   })
-  return { width, height, nodes: layers.reverse().flat(), paths, positions, badges }
+  return { width, height: height + top + bottom, nodes: layers.reverse().flat(), paths, positions, badges }
 }
 
 // Limit only the rendered neighborhood. Search, navigation, analysis and

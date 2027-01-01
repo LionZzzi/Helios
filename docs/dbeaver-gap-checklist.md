@@ -2,7 +2,7 @@
 
 本清单对照 [Helios](../README.md) 的 `111eb93` 和 [DBeaver Community 26.3.1 桌面版](https://dbeaver.io/2026/12/20/dbeaver-26-3-1/)，核对日期为 2026-12-31。优先级按 MySQL 和 PostgreSQL 用户的日常开发需求排列，优先解决浏览数据、导入导出和修改表结构时需要切换工具的问题。
 
-共列出 **15 项缺失、25 项部分支持**。另有 2 项既定设计取舍和 6 组商业版或扩展能力，单独列在文末。
+核对时共列出 **15 项缺失、25 项部分支持**。另有 2 项既定设计取舍和 6 组商业版或扩展能力，单独列在文末。
 
 **核对方法**　检查 Helios 的界面代码、桌面命令、数据库实现、测试用例和设计记录，对照各项链接的官方说明。未连接真实数据库做双端实测。「缺失」指未找到用户可用的对应入口或流程。「部分」指已有基础能力，仍缺少列出的操作。能手写 SQL 完成的操作，只评估客户端能否辅助完成。每个勾选项按一个用户场景计。
 
@@ -40,7 +40,7 @@
 
 ### 结构设计与管理
 
-- [ ] **16　缺失｜[表关系图 ERD](https://dbeaver.com/docs/dbeaver/ER-Diagrams/)**　按表或模式展示主外键、关联列和基数，支持[自选表、虚拟关系和注释](https://dbeaver.com/docs/dbeaver/Custom-Diagrams/)。现有血缘图回答「字段从哪来」，ERD 回答「表靠哪些键关联」。
+- [x] **16　已补齐｜[表关系图 ERD](https://dbeaver.com/docs/dbeaver/ER-Diagrams/)**　按表或模式展示主外键、关联列和基数，支持[自选表、虚拟关系和注释](https://dbeaver.com/docs/dbeaver/Custom-Diagrams/)。2027-01-01 已实现[同一数据库范围内的 ER 图](../README.md#er-图)，详见[调研与验证](er-diagram-research.md)。
 - [ ] **17　缺失｜[简单结构对比](https://dbeaver.com/docs/dbeaver/Simple-Structure-Compare/)**　选同一数据库类型下的两个表或模式，比较列、约束和定义，输出差异报告。现有血缘快照比较的是数据来源和表达式。
 - [ ] **18　部分｜[新建和删除数据库对象](https://dbeaver.com/docs/dbeaver/Basic-operations/)**　补对象树中新建数据库、模式、视图和删除表等入口，执行前展示目标、依赖和变更 SQL。
 - [ ] **19　部分｜[函数、触发器和存储过程管理](https://dbeaver.com/docs/dbeaver/Incorporating-Triggers/)**　现有对象树能打开定义或属性，普通视图可修改。补例程和触发器的创建、编辑、删除流程。

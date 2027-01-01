@@ -32,6 +32,170 @@ fn query_contract() {
 }
 
 #[test]
+#[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
+fn query_parameters() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        for mysql in [true, false] {
+            let session = tree_session(mysql).await?;
+            let run = |request: Value| tree_run(&session, request);
+            let rows = run(json!({
+                "action":"query", "task":"bound", "sql":"SELECT :n, :s, :n, :nil, :empty",
+                "parameters":[
+                    {"name":":n", "kind":"integer", "value":"42", "positions":[7,15]},
+                    {"name":":s", "kind":"text", "value":"O'Reilly; -- ? :n", "positions":[11]},
+                    {"name":":nil", "kind":"integer", "value":null, "positions":[19]},
+                    {"name":":empty", "kind":"text", "value":"", "positions":[25]}
+                ]
+            }))
+            .await?;
+            assert_eq!(
+                rows["sets"][0]["rows"],
+                json!([["42", "O'Reilly; -- ? :n", "42", null, ""]])
+            );
+            let rows = run(json!({
+                "action":"query", "task":"types", "batchSize":1,
+                "sql":"SELECT '😀', :n, :d, :ts, :b, :m",
+                "parameters":[
+                    {"name":":n","kind":"integer","value":"9007199254740993","positions":[13]},
+                    {"name":":d","kind":"date","value":"2024-02-29","positions":[17]},
+                    {"name":":ts","kind":"timestamp","value":"2026-12-31 03:04:05","positions":[21]},
+                    {"name":":b","kind":"boolean","value":"true","positions":[26]},
+                    {"name":":m","kind":"decimal","value":"12345678901234567890.123400","positions":[30]}
+                ]
+            })).await?;
+            let boolean = if mysql { "1" } else { "t" };
+            assert_eq!(
+                rows["sets"][0]["rows"],
+                json!([[
+                    "😀",
+                    "9007199254740993",
+                    "2024-02-29",
+                    "2026-12-31 03:04:05",
+                    boolean,
+                    "12345678901234567890.123400"
+                ]])
+            );
+            let native = if mysql {
+                json!({"action":"query","sql":"SELECT 'ignored ?' AS txt, ? AS a, ? AS b", "task":"native",
+                  "parameters":[{"name":"?1","kind":"integer","value":"2","positions":[27]},
+                                {"name":"?2","kind":"integer","value":"1","positions":[35]}]})
+            } else {
+                json!({"action":"query","sql":"SELECT $2::int AS a, $1::int AS b", "task":"native",
+                  "parameters":[{"name":"$1","kind":"integer","value":"1","positions":[21]},
+                                {"name":"$2","kind":"integer","value":"2","positions":[7]}]})
+            };
+            let row = run(native).await?;
+            let row = row["sets"][0]["rows"][0].as_array().unwrap();
+            assert_eq!(&row[row.len() - 2..], &["2", "1"]);
+            let batch = run(json!({"action":"query","task":"stream","batchSize":1,
+                "sql":"SELECT :n AS v UNION ALL SELECT :n + 1 UNION ALL SELECT :n + 2;",
+                "parameters":[{"name":":n","kind":"integer","value":"101","positions":[7,32,56]}]
+            }))
+            .await?;
+            assert_eq!(batch["sets"][0]["rows"], json!([["101"]]));
+            assert_eq!(
+                run(json!({"action":"countRows","resultId":"stream","task":"total"})).await?,
+                3
+            );
+            run(json!({"action":"fetchNext","resultId":"stream","offset":1,"size":5})).await?;
+            assert_eq!(
+                run(json!({"action":"readRows","resultId":"stream","offset":1,"size":2})).await?,
+                json!([["102"], ["103"]])
+            );
+            run(json!({"action":"closeResult","resultId":"stream"})).await?;
+            let optional = run(json!({
+                "action":"query","task":"named","sql":"SELECT ${city} AS city, [$day] AS day",
+                "parameters":[{"name":"${city}","kind":"text","value":"杭州","positions":[7]},
+                              {"name":"[$day]","kind":"text","value":"001","positions":[24]}]
+            }))
+            .await?;
+            assert_eq!(optional["sets"][0]["rows"], json!([["杭州", "001"]]));
+            let projection = if mysql {
+                "SELECT :n, CAST(18446744073709551615 AS UNSIGNED), JSON_OBJECT('x', 1), UNHEX('00ff')"
+            } else {
+                "SELECT :n, 18446744073709551615::numeric, '{\"x\": 1}'::jsonb, decode('00ff','hex')"
+            };
+            let grid = run(
+                json!({"action":"query","task":"projection","sql":projection,
+                    "parameters":[{"name":":n","kind":"text","value":"42","positions":[7]}]
+                }),
+            )
+            .await?;
+            let binary = if mysql { "0x00ff" } else { "\\x00ff" };
+            assert_eq!(
+                grid["sets"][0]["rows"],
+                json!([["42", "18446744073709551615", "{\"x\": 1}", binary]])
+            );
+            for (sql, positions) in [
+                ("SELECT :n; SELECT :n", vec![7, 18]),
+                ("SELECT :n", vec![8]),
+                ("SELECT :n, $1", vec![7]),
+                ("SELECT :n /* :n */", vec![7, 13]),
+            ] {
+                let response = run(json!({"action":"query","task":"invalid","confirmed":true,"sql":sql,
+                    "parameters":[{"name":":n","kind":"integer","value":"1","positions":positions}]
+                })).await;
+                assert!(response.is_err(), "{sql}");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
+fn bound_transactions_and_plans() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        for mysql in [true, false] {
+            let s = tree_session(mysql).await?;
+            let run = |request: Value| tree_run(&s, request);
+            let table = format!("bound_{}", std::process::id());
+            tree_sql(
+                &s,
+                &format!("CREATE TABLE {table} (id INT PRIMARY KEY, name VARCHAR(60))"),
+            )
+            .await?;
+            let insert = format!("INSERT INTO {table} VALUES (:id, :name)");
+            let id =
+                |pos: usize| json!({"name":":id","kind":"integer","value":"42","positions":[pos]});
+            let mut write = json!({"action":"query","task":"write","sql":insert,"parameters":[id(insert.find(":id").unwrap()),
+                {"name":":name","kind":"text","value":"x'; -- ","positions":[insert.find(":name").unwrap()]}]});
+            assert!(run(write.clone()).await.unwrap_err().contains("请先确认"));
+            run(json!({"action":"transaction","op":"begin","token":"tx"})).await?;
+            write["confirmed"] = json!(true);
+            write["transaction"] = json!("tx");
+            assert_eq!(run(write).await?["sets"][0]["affected"], 1);
+            let select = format!("SELECT name FROM {table} WHERE id = :id");
+            let mut read = json!({"action":"query","task":"read","sql":select,"transaction":"tx",
+                "parameters":[id(select.find(":id").unwrap())]});
+            assert_eq!(
+                run(read.clone()).await?["sets"][0]["rows"],
+                json!([["x'; -- "]])
+            );
+            run(json!({"action":"transaction","op":"rollback","token":"tx"})).await?;
+            read["transaction"] = Value::Null;
+            assert_eq!(run(read).await?["sets"][0]["rows"], json!([]));
+            for analyze in [false, true] {
+                let prefix = match (mysql, analyze) {
+                    (true, false) => "EXPLAIN FORMAT=JSON ",
+                    (true, true) => "EXPLAIN ANALYZE FORMAT=TREE ",
+                    (false, false) => "EXPLAIN (FORMAT JSON) ",
+                    (false, true) => "EXPLAIN (ANALYZE, BUFFERS TRUE, TIMING TRUE, FORMAT JSON) ",
+                };
+                let sql = format!("{prefix}{select}");
+                let plan=run(json!({"action":"query","task":"plan","sql":sql,"analyze":analyze,"confirmed":analyze,
+                    "parameters":[id(sql.find(":id").unwrap())]})).await?;
+                assert!(plan["sets"][0]["rows"][0][0]
+                    .as_str()
+                    .is_some_and(|plan| !plan.is_empty()));
+            }
+            tree_sql(&s, &format!("DROP TABLE {table}")).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires an isolated disposable MySQL instance with helios_check"]
 fn mysql_sessions() -> Output<()> {
     tauri::async_runtime::block_on(exercise(true))
@@ -1295,6 +1459,87 @@ fn million_row_result() -> Output<()> {
                 assert_eq!(row[0][0], (offset + 1).to_string());
             }
             s.editor.clear().await;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable MySQL and PostgreSQL instances with helios_check"]
+fn er_diagram_catalog() -> Output<()> {
+    tauri::async_runtime::block_on(async {
+        for mysql in [true, false] {
+            let s = tree_session(mysql).await?;
+            let schema = if mysql { "helios_check" } else { "public" };
+            let other = format!("er_schema_{}", std::process::id());
+            let parent = format!("er_parent_{}", std::process::id());
+            let child = format!("er_child_{}", std::process::id());
+            let (setup, target, cleanup) = if mysql {
+                (String::new(), schema, String::new())
+            } else {
+                (
+                    format!("CREATE SCHEMA {other};"),
+                    other.as_str(),
+                    format!("DROP SCHEMA {other};"),
+                )
+            };
+            tree_sql(&s, &format!("{setup}
+                CREATE TABLE {target}.{parent}(tenant INT, id INT, PRIMARY KEY (tenant,id));
+                CREATE TABLE {child}(id INT PRIMARY KEY, buyer INT, org INT NOT NULL,
+                  CONSTRAINT er_uq UNIQUE (buyer,org),
+                  CONSTRAINT er_fk FOREIGN KEY (org,buyer) REFERENCES {target}.{parent}(tenant,id) ON DELETE CASCADE);
+                CREATE VIEW {child}_v AS SELECT id FROM {child}")).await?;
+            if !mysql {
+                tree_sql(
+                    &s,
+                    &format!(
+                        "CREATE UNIQUE INDEX er_partial ON {child}(buyer) WHERE org=1;
+                    CREATE UNIQUE INDEX er_incl ON {child}(org) INCLUDE(buyer)"
+                    ),
+                )
+                .await?;
+            }
+            let diagram = tree_run(&s, json!({"action":"erDiagram"})).await;
+            tree_sql(&s, &format!("DROP VIEW {child}_v; DROP TABLE {child}; DROP TABLE {target}.{parent}; {cleanup}")).await?;
+            let diagram = diagram?;
+            let columns = diagram["columns"].as_array().unwrap();
+            assert!(columns
+                .iter()
+                .any(|c| c[0] == schema && c[1] == child && c[2] == "buyer" && c[4] == "YES"));
+            assert!(columns
+                .iter()
+                .any(|c| c[1] == child && c[2] == "org" && c[4] == "NO"));
+            assert!(!columns.iter().any(|c| c[1] == format!("{child}_v")));
+            let keys = diagram["keys"].as_array().unwrap();
+            assert_eq!(
+                keys.iter()
+                    .filter(|k| k[1] == parent && k[4] == "PK")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                keys.iter()
+                    .filter(|k| k[1] == child && k[4] == "UK")
+                    .count(),
+                if mysql { 2 } else { 3 }
+            );
+            let pairs: Vec<_> = diagram["foreignKeys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f[1] == child)
+                .collect();
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(pairs[0][2], "er_fk");
+            assert_eq!(pairs[0][3], "org");
+            assert_eq!(pairs[0][4], target);
+            assert_eq!(pairs[0][6], "tenant");
+            assert_eq!(pairs[1][3], "buyer");
+            assert_eq!(pairs[1][6], "id");
+            assert_eq!(pairs[1][8], if mysql { "CASCADE" } else { "c" });
+            if mysql {
+                assert_eq!(pairs[0][10], "PRIMARY");
+            }
         }
         Ok(())
     })
