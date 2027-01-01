@@ -9,9 +9,7 @@ import {
   ArrowRightLeft,
   LoaderCircle,
   Network,
-  Workflow,
   FileInput,
-  FolderOpen,
   FilePlus2,
   History,
   BookMarked,
@@ -41,7 +39,6 @@ import {
   erFocused,
   sidebarOpen,
   toggleSidebar,
-  openEr,
   openSettings,
   updatePreferences,
   newQuery,
@@ -237,10 +234,6 @@ onBeforeUnmount(() => {
         <FilePlus2 />
         新建查询
       </button>
-      <button class="create-action" :title="shortcutTitle('openFileKey')" @click="openScript">
-        <FolderOpen />
-        打开 SQL
-      </button>
       <button
         class="create-action"
         title="数据传输"
@@ -250,15 +243,6 @@ onBeforeUnmount(() => {
         <LoaderCircle v-if="transferring" class="spin" />
         <ArrowRightLeft v-else />
         {{ transferring ? '数据传输中' : transferHidden ? '查看传输结果' : '数据传输' }}
-      </button>
-      <button
-        class="create-action"
-        :title="w.online.has(w.chosen) && w.db ? '查看 ER 图 · ' + w.db : '连接并选择数据库后查看 ER 图'"
-        :disabled="!w.online.has(w.chosen) || !w.databases[w.chosen]?.includes(w.db)"
-        @click="openEr(w.chosen, w.db)"
-      >
-        <Workflow />
-        ER 图
       </button>
       <div class="grow" data-tauri-drag-region />
       <button
@@ -319,12 +303,24 @@ onBeforeUnmount(() => {
     <SidePanel id="connections" label="连接" v-show="inDatabase" :open="sidebarOpen" v-model="w.leftWidth">
       <Sidebar aria-label="连接" />
     </SidePanel>
-    <div class="workspace" role="region" aria-label="工作区" v-show="inDatabase">
+    <div
+      class="workspace"
+      :class="{ tabbed: inDatabase && w.tabs.length }"
+      role="region"
+      aria-label="工作区"
+      v-show="inDatabase"
+    >
       <WorkspaceTabs v-if="w.tabs.length || !w.sidebar" />
       <Welcome v-if="!w.tabs.length" />
-      <template v-for="t in w.tabs" :key="t.key">
-        <component :is="tabViews[t.type]" v-show="t.key === w.current" :tab="t" />
-      </template>
+      <div v-else class="workspace-panel">
+        <component
+          v-for="t in w.tabs"
+          :key="t.key"
+          :is="tabViews[t.type]"
+          v-show="t.key === w.current"
+          :tab="t"
+        />
+      </div>
     </div>
     <SidePanel
       id="reference"

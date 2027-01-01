@@ -99,6 +99,14 @@ body,
   user-select: none;
   -webkit-user-select: none;
 }
+/* Increase the contrast between the tab strip and the open workspace. */
+#app:has(> main > .workspace.tabbed) {
+  --window: #eef0f4;
+}
+.dark #app:has(> main > .workspace.tabbed) {
+  --window: #111216;
+  --surface: #1e2025;
+}
 button,
 input,
 select,
@@ -293,7 +301,8 @@ strong {
   gap: 4px;
 }
 .toolbar,
-.module-rail {
+.module-rail,
+.tabs {
   --hover: color-mix(in srgb, var(--fg) 6%, var(--window));
   --active: color-mix(in srgb, var(--fg) 12%, var(--window));
 }
@@ -346,6 +355,7 @@ strong {
 }
 main,
 .workspace,
+.workspace-panel,
 .side,
 aside,
 .query,
@@ -363,6 +373,7 @@ main {
   overflow: hidden;
 }
 .workspace,
+.workspace-panel,
 aside,
 .query,
 .grid-view {
@@ -371,15 +382,24 @@ aside,
   flex-direction: column;
   overflow: hidden;
 }
-.workspace,
+.workspace:not(.tabbed),
 .side > aside {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 8px;
   box-shadow: 0 1px 2px #10131e08;
 }
-.workspace {
+.workspace,
+.workspace-panel {
   position: relative;
+}
+.workspace.tabbed {
+  overflow: visible;
+}
+.workspace-panel {
+  background: var(--surface);
+  border-radius: 11px;
+  box-shadow: 0 2px 4px #15182906;
 }
 /* Clip the reserved column, keeping the panel and its resize handle at full width. */
 .panel-slot {

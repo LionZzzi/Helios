@@ -438,18 +438,25 @@ export function openSnippet(s: Snippet) {
   s.lastOpened = Date.now()
   newQuery(s.sql, s.id, s.db, s.schema ?? '', s.title + '.sql')
 }
-export function tabTitle(t: Tab) {
+export function tabTitleParts(t: Tab): [name: string, context?: string] {
   if (t.type === 'er') {
     const target = [t.db, t.schema].filter(Boolean).join('.')
     const name = t.erName ?? t.table?.name
-    return 'ER · ' + (name ? name + '@' + target : target)
+    return name ? ['ER · ' + name, '@' + target] : ['ER · ' + target]
   }
-  if (t.type === 'access') return [t.title, profileFor(t.id)?.name].filter(Boolean).join('@')
+  if (t.type === 'access') {
+    const connection = profileFor(t.id)?.name
+    return connection ? [t.title, '@' + connection] : [t.title]
+  }
   if (t.table) {
-    const name = t.table.name + '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')
-    return t.type === 'structure' ? '结构 · ' + name : name
+    const name = (t.type === 'structure' ? '结构 · ' : '') + t.table.name
+    return [name, '@' + t.db + (t.table.schema !== t.db ? '.' + t.table.schema : '')]
   }
-  return t.title + (t.db ? '@' + t.db : '') + (t.schema ? '.' + t.schema : '')
+  const context = (t.db ? '@' + t.db : '') + (t.schema ? '.' + t.schema : '')
+  return context ? [t.title, context] : [t.title]
+}
+export function tabTitle(t: Tab) {
+  return tabTitleParts(t).join('')
 }
 export async function closeTabs(tabs: Tab[]) {
   const keys = new Set(tabs.map((t) => t.key))

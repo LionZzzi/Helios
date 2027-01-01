@@ -33,6 +33,7 @@ import {
   profileFor,
   sidebarOpen,
   tabTitle,
+  tabTitleParts,
   toggleSidebar,
   w,
 } from '../work'
@@ -101,13 +102,26 @@ function saveName() {
   rename.value.tab.title = rename.value.name.trim()
   rename.value = undefined
 }
-function reveal() {
-  strip.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-}
-watch(() => w.current, reveal, { flush: 'post' })
+// Resizing the strip or renaming a tab up to the selection can move its close button out of view.
+watch(
+  [strip, () => w.current, () => w.tabs.length],
+  ([bar], _, cleanup) => {
+    const selected = bar?.querySelector('.active')
+    if (!bar || !selected) return
+    const observer = new ResizeObserver(() =>
+      selected.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
+    )
+    observer.observe(bar)
+    for (const tab of bar.children) {
+      observer.observe(tab)
+      if (tab === selected) break
+    }
+    cleanup(() => observer.disconnect())
+  },
+  { flush: 'post' },
+)
 watch([() => w.module, () => w.current, () => w.tabs.length], dismiss)
 onMounted(() => {
-  reveal()
   window.addEventListener('pointerdown', outside, true)
   window.addEventListener('keydown', escape, true)
   window.addEventListener('blur', dismiss)
@@ -169,10 +183,16 @@ onBeforeUnmount(() => {
         <Table2 v-else class="green" />
         <span class="env-tag" v-if="isProduction(profileFor(t.id), t.db)">生产</span>
         <LockKeyhole v-if="profileFor(t.id)?.readOnly" class="amber" />
-        <span class="name">{{ tabTitle(t) }}</span>
+        <span class="name">
+          <span v-for="(part, i) in tabTitleParts(t)" :key="i" :class="{ 'tab-context': i === 1 }">
+            {{ part }}
+          </span>
+        </span>
         <span class="tx-label" v-if="t.transaction">事务</span>
         <i v-if="t.dirty" class="dirty" />
-        <button class="icon" title="关闭标签" @click.stop="closeTabs([t])"><X /></button>
+        <button v-if="w.current === t.key" class="icon" title="关闭标签" @click.stop="closeTabs([t])">
+          <X />
+        </button>
       </div>
     </div>
     <button

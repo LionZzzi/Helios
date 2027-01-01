@@ -41,6 +41,13 @@ async function expectGaps(...panels: Locator[]) {
   }
 }
 
+test('数据库顶栏只保留三个文字操作，查询页仍可打开 SQL 文件', async ({ page }) => {
+  const toolbar = page.getByRole('banner')
+  await expect(toolbar.locator('.create-action')).toHaveText(['新建连接', '新建查询', '数据传输'])
+  await toolbar.getByRole('button', { name: '新建查询' }).click()
+  await expect(page.locator('.query').getByTitle('打开 SQL 文件')).toBeVisible()
+})
+
 test('顶栏与模块栏之间没有分割线，连接面板和工作区等距排列', async ({ page }) => {
   const { nav, connections, workspace } = layout(page)
   const toolbar = page.getByRole('banner')

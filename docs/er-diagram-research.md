@@ -42,7 +42,7 @@
 
 ## Helios 的设计取舍与验收示例
 
-[Helios 的 ER 图](../src/components/ErDiagram.vue)通过[对象树](../src/components/Sidebar.vue)或顶栏在数据库工作区中打开[独立标签页](../src/components/WorkspaceTabs.vue)，与 SQL 查询、表数据和表结构共用连接树。它与血缘分析共用[平移、指针缩放和键盘操作](../src/lineage/viewport.ts)及[小地图](../src/components/OverviewMap.vue)。[画布](../src/components/ErCanvas.vue)用 HTML 按钮呈现表和字段，在底层 SVG 绘制有透明点击区的折线。表卡移动时按当前坐标重新计算端点。未新增第三方图形依赖。
+从[对象树](../src/components/Sidebar.vue)打开[Helios 的 ER 图](../src/components/ErDiagram.vue)时，图会显示在数据库工作区的[独立标签页](../src/components/WorkspaceTabs.vue)，与 SQL 查询、表数据和表结构共用连接树。它与血缘分析共用[平移、指针缩放和键盘操作](../src/lineage/viewport.ts)及[小地图](../src/components/OverviewMap.vue)。[画布](../src/components/ErCanvas.vue)用 HTML 按钮呈现表和字段，在底层 SVG 绘制有透明点击区的折线。表卡移动时按当前坐标重新计算端点。未新增第三方图形依赖。
 
 ![Helios 示例，选择订单与客户的关联](screenshots/helios-er.png)
 

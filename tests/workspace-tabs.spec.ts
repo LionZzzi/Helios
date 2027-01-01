@@ -24,6 +24,66 @@ test.beforeEach(async ({ page }) => {
 })
 test.afterEach(async ({ page }) => expect(await page.pageErrors()).toEqual([]))
 
+test('活动页签和工作区连成同一块底色，切换后只有当前页有关闭按钮', async ({ page }) => {
+  await page.goto('/')
+  const { create, items } = tabs(page)
+  for (let i = 0; i < 3; i++) await create.click()
+  const panel = page.locator('.workspace-panel')
+  const current = page.getByRole('tab', { selected: true })
+  const close = page.getByTitle('关闭标签', { exact: true })
+  for (const index of [1, 0]) {
+    await items.nth(index).press('Enter')
+    await expect(current).toHaveText('查询 ' + (index + 1))
+    await expect(close).toHaveCount(1)
+    await expect(current.getByTitle('关闭标签')).toBeVisible()
+    const color = await panel.evaluate((el) => getComputedStyle(el).backgroundColor)
+    await expect(current).toHaveCSS('background-color', color)
+    await expect(current).toHaveCSS('box-shadow', 'none')
+    await expect(page.getByRole('tablist')).toHaveCSS('border-bottom-width', '0px')
+    const tab = (await current.boundingBox())!
+    expect(tab.y + tab.height).toBe((await panel.boundingBox())!.y)
+    if (index === 1) await page.getByTitle('切换到深色').click()
+  }
+  await close.click()
+  await expect(items).toHaveText(['查询 2', '查询 3'])
+})
+
+test('缩窄工作区或改成长标题时，选中页签两侧的圆角和关闭按钮仍可见', async ({ page }) => {
+  await page.goto('/')
+  const { create, items, open, action } = tabs(page)
+  for (let i = 0; i < 7; i++) await create.click()
+  const current = page.getByRole('tab', { selected: true })
+  const visible = async () => {
+    await expect
+      .poll(() =>
+        current.evaluate((el) => {
+          const strip = el.parentElement!.getBoundingClientRect()
+          const tab = el.getBoundingClientRect()
+          const side = parseFloat(getComputedStyle(el, '::before').width)
+          return Math.min(tab.left - strip.left, strip.right - tab.right) >= side - 1
+        }),
+      )
+      .toBe(true)
+    await expect(current.getByTitle('关闭标签')).toBeInViewport({ ratio: 1 })
+  }
+  await page.setViewportSize({ width: 880, height: 560 })
+  await page.getByTitle('SQL 库 (⌘⇧L)').click()
+  await visible()
+  for (const index of [5, 6]) {
+    await open(index)
+    await action('重命名标签页').click()
+    const name = page.getByLabel('标签页名称')
+    await name.fill('销售数据汇总与订单分布明细查询'.repeat(3) + index)
+    await name.press('Enter')
+    await expect(items.last()).toHaveAttribute('aria-selected', 'true')
+    await visible()
+  }
+  await page.getByTitle('打开的标签页').click()
+  await page.locator('.tabs-menu button').first().click()
+  await expect(items.first()).toHaveAttribute('aria-selected', 'true')
+  await visible()
+})
+
 test('以右键点击的标签为准关闭左侧、右侧、其他和全部，保留仍然打开的活动页', async ({ page }) => {
   await page.goto('/')
   const { create, items, open, action } = tabs(page)
@@ -74,9 +134,10 @@ test('后台查询可改名、复制 SQL 和标签页，新查询使用右键目
   const name = page.getByLabel('标签页名称')
   await name.fill('  ')
   await expect(page.getByRole('button', { name: '确定' })).toBeDisabled()
-  await name.fill('  销售汇总  ')
+  await name.fill('  销售@汇总  ')
   await name.press('Enter')
-  await expect(items.first()).toContainText('销售汇总@main.sales')
+  await expect(items.first()).toContainText('销售@汇总@main.sales')
+  await expect(items.first().locator('.tab-context')).toHaveText('@main.sales')
   await expect(items.last()).toHaveAttribute('aria-selected', 'true')
   await open(0)
   await action('复制 SQL').click()
@@ -87,14 +148,14 @@ test('后台查询可改名、复制 SQL 和标签页，新查询使用右键目
   await expect(editor).toHaveText('')
   await open(0)
   await action('复制标签页').click()
-  await expect(items.last()).toContainText('销售汇总 副本@main.sales')
+  await expect(items.last()).toContainText('销售@汇总 副本@main.sales')
   await expect(editor).toHaveText('SELECT 42')
   await page.keyboard.press('Meta+a')
   await page.keyboard.insertText('SELECT 43')
   await items.first().click()
   await expect(editor).toHaveText('SELECT 42')
   await page.reload()
-  await expect(items.first()).toContainText('销售汇总@main.sales')
+  await expect(items.first()).toContainText('销售@汇总@main.sales')
   await items.last().click()
   await expect(editor).toHaveText('SELECT 43')
 })
