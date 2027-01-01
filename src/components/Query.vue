@@ -69,6 +69,7 @@ import { message, run, cancelQuery, saveText } from '../api'
 import { hasProduction, isProduction } from '../connections'
 import { completionCatalog } from '../catalog'
 import { editorCompletion } from '../sql/editor'
+import { inspectionEditor } from '../sql/inspectionEditor'
 import ExecutionPlan from './ExecutionPlan.vue'
 import AnalyzePlan from './AnalyzePlan.vue'
 import ExportGrid from './ExportGrid.vue'
@@ -185,25 +186,58 @@ function resetResult() {
 }
 watch(() => t.resultVersion, resetResult)
 const production = computed(() => isProduction(profile.value, t.db))
+const problemCount = ref(0)
+let inspection: ReturnType<typeof inspectionEditor> | undefined
 function language() {
   const kind = profile.value?.kind ?? 'mysql'
-  const complete = editorCompletion(
-    kind,
-    () => {
-      const { id, db } = t
-      if (!id || !db || !w.online.has(id) || w.module !== 'database') return
-      return {
-        schema: kind === 'mysql' ? db : (t.schema ?? ''),
-        namespaces: kind === 'mysql' ? (w.databases[id] ?? []) : schemas.value,
-        ...completionCatalog(id, db),
-      }
-    },
-    prefs.autocomplete,
-  )
-  return [sql({ dialect: dialect.value }), complete]
+  function target() {
+    const { id, db } = t
+    if (!id || !db || !w.online.has(id) || w.module !== 'database') return
+    return {
+      schema: kind === 'mysql' ? db : (t.schema ?? ''),
+      namespaces: kind === 'mysql' ? (w.databases[id] ?? []) : schemas.value,
+      ...completionCatalog(id, db),
+    }
+  }
+  problemCount.value = 0
+  inspection =
+    active.value === t && w.module === 'database'
+      ? inspectionEditor({
+          kind,
+          target,
+          diagnostics: prefs.sqlDiagnostics,
+          hover: prefs.sqlHover,
+          update: (count) => {
+            problemCount.value = count
+          },
+          missing: () => notify('未找到可跳转的定义，请检查名称或刷新目录'),
+          open({ table, column }) {
+            if (!profile.value || !target()) return
+            w.panel = { profile: profile.value, db: kind === 'mysql' ? table.schema : t.db, table, column }
+          },
+        })
+      : undefined
+  return [
+    sql({ dialect: dialect.value }),
+    editorCompletion(kind, target, prefs.autocomplete),
+    inspection?.extension ?? [],
+  ]
 }
 watch(
-  () => [t.id, t.db, t.schema, w.revision, w.online.has(t.id), prefs.autocomplete],
+  () => [
+    t.id,
+    t.db,
+    t.schema,
+    w.revision,
+    w.online.has(t.id),
+    prefs.autocomplete,
+    prefs.sqlDiagnostics,
+    prefs.sqlHover,
+    active.value === t,
+    w.module,
+    schemas.value,
+    w.databases[t.id],
+  ],
   () => {
     if (cm) {
       closeCompletion(cm)
@@ -736,6 +770,15 @@ onBeforeUnmount(() => {
         摘要
       </button>
       <span class="grow" />
+      <button
+        v-if="problemCount"
+        class="sql-issues"
+        title="定位下一个 SQL 问题 (F2)"
+        @click="inspection?.next(cm)"
+      >
+        <CircleAlert />
+        {{ problemCount }} 个问题
+      </button>
       <ExportGrid v-if="result?.columns.length" :grid="result" :name="t.title" />
       <button v-if="result?.rows.length" title="复制结果" @click="copyResult(result)">
         <Copy />

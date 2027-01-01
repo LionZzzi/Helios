@@ -187,6 +187,27 @@
 .editor .cm-tooltip {
   box-shadow: var(--shadow);
 }
+.editor .cm-tooltip-hover {
+  border-radius: 8px;
+  overflow: hidden;
+}
+.editor .cm-sql-error,
+.editor .cm-sql-warning {
+  text-decoration: underline wavy var(--red);
+  text-underline-offset: 3px;
+  text-decoration-skip-ink: none;
+}
+.editor .cm-sql-warning {
+  text-decoration-color: var(--amber);
+}
+.editor .cm-sql-ref:hover {
+  text-decoration: underline dotted var(--blue);
+  text-underline-offset: 3px;
+}
+.query .result-bar .sql-issues {
+  color: color-mix(in srgb, var(--amber) 74%, var(--fg));
+  background: color-mix(in srgb, var(--amber) 10%, var(--surface));
+}
 .editor .cm-tooltip-autocomplete {
   border-radius: 7px;
   overflow: hidden;

@@ -32,7 +32,7 @@ function definitions(items: Part[], alter: boolean) {
     }
     const token = entry[i]
     if (token?.name && !constraint.has(token.word)) {
-      fields.push({ name: token.name, ty: entry[i + 1]?.name })
+      fields.push({ name: token.name, ty: entry[i + 1]?.name, definition: token })
     }
   }
   return fields
@@ -40,7 +40,7 @@ function definitions(items: Part[], alter: boolean) {
 
 // This is a per-request overlay. No DDL is submitted and no shared catalog
 // entry is changed, even when two tabs point at the same schema.
-export function addLocalTables(c: Cursor, meta: Metadata) {
+export function addLocalTables(c: Pick<Cursor, 'sql' | 'kind' | 'statements'>, meta: Metadata) {
   const copied = new Set<string>()
   for (const statement of c.statements) {
     const first = statement.tokens[0].word
@@ -58,7 +58,8 @@ export function addLocalTables(c: Cursor, meta: Metadata) {
       schema = parts[i].name!
       i += 2
     }
-    const name = parts[i++]?.name
+    const definition = parts[i++]
+    const name = definition?.name
     if (!name) continue
     const ns = key(schema, c.kind)
     const tables = meta.tables.get(ns)
@@ -79,7 +80,10 @@ export function addLocalTables(c: Cursor, meta: Metadata) {
       fields = definitions(parts[i].items!, false)
     } else if (parts[i]?.word === 'AS') {
       const body = parts[i + 1]?.items ?? parts.slice(i + 1)
-      fields = scopeAt({ ...c, tokens: body, block: body, clause: undefined, from: -1 }, meta).output
+      fields = scopeAt(
+        { kind: c.kind, tokens: body, block: body, clause: undefined, from: -1, table: false },
+        meta,
+      ).output
     } else continue
     if (!copied.has(ns)) {
       meta.tables.set(ns, new Map(meta.tables.get(ns)))
@@ -89,6 +93,7 @@ export function addLocalTables(c: Cursor, meta: Metadata) {
       name: existing?.name ?? name,
       fields,
       local: !alter || !existing || existing.local,
+      definition: alter ? existing?.definition : definition,
       note: '当前脚本',
     })
   }

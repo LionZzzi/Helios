@@ -1,8 +1,14 @@
-import { tableTerms, type Cursor } from './context'
+import { tableTerms, type Cursor, type Part } from './context'
 import type { Catalog, JoinKey, Kind } from '../types'
 
-export type Field = { name: string; ty?: string; note?: string }
-export type Relation = { name: string; local?: boolean; note?: string; fields: Field[] }
+export type Field = { name: string; ty?: string; note?: string; definition?: Part }
+export type Relation = {
+  name: string
+  local?: boolean
+  note?: string
+  fields: Field[]
+  definition?: Part
+}
 export type Relations = Map<string, Relation>
 export type Target = {
   schema: string
@@ -13,6 +19,21 @@ export type Target = {
 
 export function key(name: string, kind: Kind) {
   return kind === 'mysql' ? name.toLowerCase() : name
+}
+
+// Each catalog relation is immutable. ALTER and local definitions create new
+// relations, so indexes shared by inspection and projection are never stale.
+const fieldIndexes = {
+  postgres: new WeakMap<Relation, Map<string, Field>>(),
+  mysql: new WeakMap<Relation, Map<string, Field>>(),
+}
+export function findField(table: Relation, name: string, kind: Kind) {
+  let fields = fieldIndexes[kind].get(table)
+  if (!fields) {
+    fields = new Map(table.fields.map((f) => [key(f.name, kind), f]))
+    fieldIndexes[kind].set(table, fields)
+  }
+  return fields.get(key(name, kind))
 }
 
 // Index a server response once. Local statements always get their own maps.
@@ -61,15 +82,22 @@ export type Metadata = {
   schema: string
   namespaces: readonly string[]
   tables: Map<string, Relations>
+  // A script overlay can supply names without a complete server-side catalog.
+  checked: Set<string>
 }
 
 // Fetch only namespaces explicitly qualified in this statement. The names
 // have to be visible on this connection, even for a pasted script.
-export async function loadMetadata(c: Cursor, target?: Target): Promise<Metadata> {
+export async function loadMetadata(
+  c: Pick<Cursor, 'kind' | 'tokens' | 'block' | 'from' | 'qualifiers' | 'table'>,
+  target?: Target,
+  statements = [c.tokens],
+): Promise<Metadata> {
   const meta: Metadata = {
     schema: target?.schema ?? '',
     namespaces: target?.namespaces ?? [],
     tables: new Map(),
+    checked: new Set(),
   }
   if (!target) return meta
   const wanted = new Set<string>()
@@ -83,11 +111,12 @@ export async function loadMetadata(c: Cursor, target?: Target): Promise<Metadata
   if (c.table || c.qualifiers.length) wanted.add(meta.schema)
   const qualifier = c.qualifiers[0]
   let alias = false
-  const groups = [c.tokens]
+  const groups = [...statements]
   while (groups.length) {
     const tokens = groups.pop()!
     for (const part of tokens) if (part.items) groups.push(part.items)
-    if (tokens !== c.tokens && !['SELECT', 'WITH'].includes(tokens[0]?.word)) continue
+    if (tokens !== c.tokens && !['SELECT', 'WITH', 'INSERT', 'UPDATE', 'DELETE'].includes(tokens[0]?.word))
+      continue
     for (const term of tableTerms(tokens, c.from)) {
       wanted.add(meta.schema)
       include(term.namespace)
@@ -110,6 +139,8 @@ export async function loadMetadata(c: Cursor, target?: Target): Promise<Metadata
         const actual = name || rows[0]?.[5] || ''
         if (!name) meta.schema = actual
         meta.tables.set(key(actual, c.kind), relations(rows))
+        // The desktop command returns at most 50,000 rows without a truncation flag.
+        if (rows.length < 50_000) meta.checked.add(key(actual, c.kind))
       } catch {
         // A failed request must not hide other schemas or script definitions.
       }

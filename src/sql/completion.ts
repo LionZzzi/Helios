@@ -17,7 +17,7 @@ const reserved = new Set(
   ),
 )
 
-function escapeName(name: string, c: Cursor, forceQuote = c.quoted) {
+export function escapeName(name: string, c: Pick<Cursor, 'kind' | 'quoted'>, forceQuote = c.quoted) {
   if (
     !forceQuote &&
     /^[\p{L}_][\p{L}\p{N}_$]*$/u.test(name) &&
@@ -30,8 +30,8 @@ function escapeName(name: string, c: Cursor, forceQuote = c.quoted) {
 
 // Reuse CodeMirror's incremental statement boundaries on large scripts.
 // Never start scanning at an arbitrary offset inside a literal or comment.
-const scanLimit = 128_000
-function inputFor({ state, pos }: CompletionContext) {
+export const scanLimit = 128_000
+export function inputFor({ state, pos }: Pick<CompletionContext, 'state' | 'pos'>) {
   if (state.doc.length <= scanLimit) return { sql: state.doc.toString(), offset: 0 }
   const tree = ensureSyntaxTree(state, Math.min(state.doc.length, pos + 8192), 8) ?? syntaxTree(state)
   const node = tree.topNode.childBefore(pos)

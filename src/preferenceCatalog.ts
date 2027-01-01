@@ -94,6 +94,18 @@ export const categories: Category[] = [
             hint: '输入时显示候选项。关闭后仍可用 Ctrl + 空格调用。',
             keywords: '提示 completion',
           },
+          {
+            key: 'sqlDiagnostics',
+            title: 'SQL 实时纠错',
+            hint: '标出常见语法问题、未找到的名称和歧义字段。按 F2 定位下一处。',
+            keywords: '诊断 检查 语义 错误 lint',
+          },
+          {
+            key: 'sqlHover',
+            title: '悬停显示字段与表信息',
+            hint: '显示类型、备注与定义入口。关闭后仍可按 F12 跳转定义。',
+            keywords: '提示 跳转定义 hover',
+          },
         ],
       },
       {

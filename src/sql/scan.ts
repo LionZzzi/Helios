@@ -2,12 +2,14 @@ import type { Kind } from '../types'
 
 export type Token = { from: number; to: number; line: number; word: string; depth: number }
 export type Statement = { tokens: Token[]; start: number; end: number; line: number }
+export type SqlRange = { from: number; to: number }
 
 // Keep offsets in the original document (UTF-16, like CodeMirror). Separators
 // inside comments, quoted identifiers and PostgreSQL dollar strings are data.
 export function scanSql(sql: string, dialect: Kind, cursor = -1) {
   let current: Token[] = []
   let suppressed = false
+  let unclosed: (SqlRange & { message: string }) | undefined
   let start = 0
   // Completion also runs at the end of unfinished strings and comments.
   function literal(from: number, to: number, closed: boolean) {
@@ -64,6 +66,7 @@ export function scanSql(sql: string, dialect: Kind, cursor = -1) {
         } else if (sql[i++] === '\n') line++
       }
       literal(from, i, count === 0)
+      if (count) unclosed = { from, to: from + 2, message: '块注释未闭合，缺少 */' }
       if (count && cursor < 0) throw Error('SQL 解析失败，注释未闭合（第 ' + startLine + ' 行）')
       continue
     }
@@ -74,6 +77,7 @@ export function scanSql(sql: string, dialect: Kind, cursor = -1) {
       const end = sql.indexOf(tag, from + tag.length)
       i = end < 0 ? sql.length : end + tag.length
       literal(from, i, end >= 0)
+      if (end < 0) unclosed = { from, to: from + tag.length, message: '美元引号未闭合，缺少 ' + tag }
     } else if (c === "'" || c === '"' || c === '\u0060') {
       let closed = false
       const escapes = !pg || (c === "'" && /[eE]/.test(sql[from - 1] ?? ''))
@@ -89,6 +93,7 @@ export function scanSql(sql: string, dialect: Kind, cursor = -1) {
         }
       }
       if (c === "'" || (!pg && c === '"')) literal(from, i, closed)
+      if (!closed) unclosed = { from, to: from + 1, message: '引号未闭合，缺少 ' + c }
     } else if (identifier.test(sql)) i = identifier.lastIndex
     const value = sql.slice(from, i)
     line += value.split('\n').length - 1
@@ -97,5 +102,5 @@ export function scanSql(sql: string, dialect: Kind, cursor = -1) {
     if (c === '(') depth++
   }
   finish(sql.length)
-  return { statements: result, current, suppressed }
+  return { statements: result, current, suppressed, unclosed }
 }

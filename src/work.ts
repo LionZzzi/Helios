@@ -54,7 +54,7 @@ type LineageSource =
   | { mode: 'sql'; sql: string }
   | { mode: 'upstream'; sql: string; definitions: boolean }
   | { mode: 'dependencies'; object: Table }
-export type DdlTarget = { profile: Profile; db: string; table: Table }
+export type DdlTarget = { profile: Profile; db: string; table: Table; column?: string }
 export const w = reactive({
   profiles: stored<Profile[]>('profiles', []),
   recentIds: stored<string[]>('recentIds', []),

@@ -27,6 +27,8 @@ export const defaults = {
   lineNumbers: true,
   wrapLines: false,
   autocomplete: true,
+  sqlDiagnostics: true,
+  sqlHover: true,
   indent: 2,
   keywordCase: 'upper' as 'upper' | 'lower' | 'preserve',
   ...defaultRules(),

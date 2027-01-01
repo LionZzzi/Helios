@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch, watchPostEffect } from 'vue'
 import { EditorState } from '@codemirror/state'
-import { EditorView, lineNumbers } from '@codemirror/view'
+import { Decoration, EditorView, lineNumbers } from '@codemirror/view'
 import { syntaxHighlighting } from '@codemirror/language'
 import { MySQL, PostgreSQL, sql } from '@codemirror/lang-sql'
 import { Copy, LoaderCircle, X } from '@lucide/vue'
 import { message, run } from '../api'
 import { formatDdl } from '../sql/format'
+import { ddlField } from '../sql/inspection'
 import { sqlTheme } from '../sqlTheme'
 import { copy, w, type DdlTarget } from '../work'
 import Engine from './Engine.vue'
@@ -18,6 +19,10 @@ const location = computed(() => {
 })
 const editor = ref<HTMLDivElement>()
 const text = ref('')
+const fieldLocation = computed(() => {
+  const { profile, column } = props.target
+  return column && text.value ? ddlField(text.value, profile.kind, column) : undefined
+})
 const formatFailed = ref(false)
 const error = ref('')
 const retry = ref(0)
@@ -48,6 +53,7 @@ watch(
 
 watchPostEffect((onCleanup) => {
   if (!editor.value || !text.value) return
+  const field = fieldLocation.value
   const view = new EditorView({
     parent: editor.value,
     doc: text.value,
@@ -57,10 +63,16 @@ watchPostEffect((onCleanup) => {
       EditorView.contentAttributes.of({ 'aria-label': 'DDL 内容', tabindex: '0' }),
       EditorView.lineWrapping,
       lineNumbers(),
+      field
+        ? EditorView.decorations.of(
+            Decoration.set([Decoration.mark({ class: 'ddl-field' }).range(field.from, field.to)]),
+          )
+        : [],
       sql({ dialect: props.target.profile.kind === 'postgres' ? PostgreSQL : MySQL }),
       syntaxHighlighting(sqlTheme),
     ],
   })
+  if (field) view.dispatch({ effects: EditorView.scrollIntoView(field.from, { y: 'center' }) })
   onCleanup(() => view.destroy())
 })
 </script>
@@ -74,7 +86,9 @@ watchPostEffect((onCleanup) => {
       <button v-if="!embedded" class="icon" title="关闭侧栏" @click="w.panel = ''"><X /></button>
     </div>
     <div v-if="!embedded" class="target">
-      <strong class="name" :title="target.table.name">{{ target.table.name }}</strong>
+      <strong class="name" :title="target.table.name">
+        {{ target.table.name }}{{ target.column ? '.' + target.column : '' }}
+      </strong>
       <small class="line">
         <Engine :kind="target.profile.kind" />
         <span class="name" :title="location">{{ location }}</span>
@@ -90,6 +104,7 @@ watchPostEffect((onCleanup) => {
     </div>
     <template v-else>
       <small v-if="formatFailed" role="status">无法格式化，已显示原文</small>
+      <small v-if="target.column && !fieldLocation" role="status">未定位到字段声明，已显示对象定义</small>
       <div ref="editor" class="editor" />
     </template>
   </aside>
@@ -118,6 +133,11 @@ watchPostEffect((onCleanup) => {
 }
 .editor :deep(.cm-editor) {
   font-size: 12px;
+}
+.editor :deep(.ddl-field) {
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--amber) 27%, transparent);
+  outline: 1px solid var(--amber);
 }
 .editor :deep(.cm-scroller) {
   line-height: 1.65;
