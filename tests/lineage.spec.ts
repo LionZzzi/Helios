@@ -224,7 +224,7 @@ test('数据库补充默认收起，手动展开后记住选择，收起仍可�
   await openLineage(page, traceSql, true)
   const { area, button } = lineage(page)
   const toggle = button('数据库补充')
-  const config = area.getByLabel('补充数据库')
+  const config = area.getByLabel('解析视图定义')
   const editor = area.locator('.lineage-editor')
   const height = (await editor.boundingBox())!.height
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
@@ -290,11 +290,11 @@ test('收起时可停止补充，全部失败自动展开，重试成功恢复�
 
 test('连接后按需补充视图上游，切换显示可恢复，修改 SQL 后清除补充', async ({ page }) => {
   await openLineage(page, traceSql, true)
-  const { area, button, editor, details } = lineage(page)
+  const { button, editor, details } = lineage(page)
   const orders = button(/^(?:main\.)?orders$/)
   await expect(button('paid_orders')).toBeVisible()
-  await expect(area.getByLabel('补充连接')).toHaveValue('test-mysql')
-  await expect(area.getByLabel('补充数据库')).toHaveValue('main')
+  await expect(page.getByLabel('图谱连接')).toHaveValue('test-mysql')
+  await expect(page.getByLabel('图谱数据库')).toHaveValue('main')
   await expect(button('补充元数据')).toBeEnabled()
   await expect(orders).toHaveCount(0)
   await button('补充元数据').click()
@@ -319,6 +319,9 @@ test('连接后按需补充视图上游，切换显示可恢复，修改 SQL 后
 
 test('从查询分析选区，返回时保留原标签和未执行的完整 SQL', async ({ page }) => {
   await page.goto('/')
+  await moduleButton(page, '血缘分析').click()
+  await expect(page.getByRole('tablist', { name: '血缘分析方式' })).toHaveCount(0)
+  await moduleButton(page, '数据库连接').click()
   await page.locator('.toolbar').getByText('新建查询').click()
   const query = page.getByLabel('SQL 编辑器')
   const selected = 'SELECT sku FROM stock_items'
@@ -329,6 +332,7 @@ test('从查询分析选区，返回时保留原标签和未执行的完整 SQL'
   await query.press('Meta+Shift+ArrowLeft')
   const title = await page.locator('.tab.active .name').innerText()
   await page.getByRole('button', { name: '分析血缘' }).click()
+  await expect(page.getByLabel('SQL 来源')).toBeVisible()
   const { editor, button } = lineage(page)
   await expect(editor).toHaveText(selected)
   await expect(button('stock_items')).toBeVisible()
@@ -397,10 +401,10 @@ test('复用在线 PostgreSQL 连接，仅请求元数据，读取失败仍保�
   const { area, button, details } = lineage(page)
   await expect(button('daily_sales')).toBeVisible()
   await button('数据库补充').click()
-  const connection = area.getByLabel('补充连接')
+  const connection = page.getByLabel('图谱连接')
   await expect(connection).toHaveValue('pg')
   await expect(connection.locator('option[value="other"]')).toHaveCount(0)
-  await expect(area.getByLabel('补充数据库')).toHaveValue('shop')
+  await expect(page.getByLabel('图谱数据库')).toHaveValue('shop')
   await expect(area.getByLabel('默认模式')).toHaveValue('reports')
   expect(actions).toHaveLength(before)
   await button('数据库补充').click()
@@ -517,7 +521,7 @@ test('切换目标库后迟到的 MySQL 元数据不能覆盖现有血缘图', a
   await button('补充元数据').click()
   await expect.poll(() => requests.length).toBe(1)
   await button('数据库补充').click()
-  await area.getByLabel('补充数据库').selectOption('archive')
+  await page.getByLabel('图谱数据库').selectOption('archive')
   await button('补充元数据').click()
   await expect(details).toContainText('archive_only')
   await expect(details).toContainText('archive 备注')

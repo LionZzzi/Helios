@@ -120,11 +120,11 @@ test('桌面顶栏全屏时靠左，退出全屏后为窗口按钮留出空间',
   await expect.poll(() => left(toolbar.getByText('血缘分析'))).toBe(normal)
 })
 
-test('主模块栏单独显示血缘图谱入口，保留提示并禁用监控', async ({ page }) => {
+test('主模块栏只有一个血缘分析入口，保留提示并禁用监控', async ({ page }) => {
   const { nav, connections, workspace } = layout(page)
   await expectGaps(nav, connections, workspace)
   const rail = await box(nav)
-  const names = ['数据库连接', '血缘分析', '血缘图谱', '监控']
+  const names = ['数据库连接', '血缘分析', '监控']
   expect(rail.width).toBe(42)
   await expect(nav.getByRole('button')).toHaveCount(names.length)
   let bottom = rail.y

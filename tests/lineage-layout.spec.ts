@@ -154,7 +154,8 @@ test('切换数据库图谱字段顺序保留选中项、作用域和连线，�
     }
   })
   const button = (name: string) => page.getByRole('button', { name, exact: true })
-  await button('血缘图谱').click()
+  await button('血缘分析').click()
+  await button('扫描').click()
   await button('全库血缘扫描').click()
   await button('main.settlement').click()
   await button('字段血缘').click()

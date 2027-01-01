@@ -1,285 +1,319 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { ChevronDown, ChevronsLeft, Database, RefreshCw, ScanSearch, Search, Square } from '@lucide/vue'
+import { computed, ref, shallowRef, watch } from 'vue'
+import { ChevronDown, Copy, FilePenLine, LoaderCircle, RefreshCw } from '@lucide/vue'
+import { message, run } from '../api'
+import { copy } from '../work'
+import { readView } from '../lineage/scan'
 import type { useDatabaseGraph } from '../lineage/useDatabaseGraph'
-import type { FieldGraph, FieldRow } from '../lineage/fields'
-import { objectName } from '../lineage/model'
+import type { FieldRow } from '../lineage/fields'
+import { objectName, type DiagramNode } from '../lineage/model'
+import { atPosition, tableDefinition, type Definition } from '../lineage/source'
+import LineageEditor from './LineageEditor.vue'
 
-const props = defineProps<{
+const { scan, node, row, fieldMode } = defineProps<{
   scan: ReturnType<typeof useDatabaseGraph>
-  graph?: FieldGraph
-  selected: string
+  node?: DiagramNode
+  row?: FieldRow
   fieldMode: boolean
 }>()
 const arrange = defineModel<boolean>('arrange', { required: true })
-const emit = defineEmits<{ pick: [id: string, row?: FieldRow]; collapse: []; manage: [] }>()
-const query = ref('')
-const limit = ref(80)
-const summary = computed(() => props.scan.summary)
-watch(summary, () => {
-  query.value = ''
-  limit.value = 80
-})
-const results = computed(() => {
-  const q = query.value.trim().toLowerCase()
-  const out: { id: string; name: string; type: string; row?: FieldRow }[] = []
-  for (const n of summary.value?.graph.nodes ?? []) {
-    const name = objectName(n)
-    const type = n.materialized
-      ? '物化视图'
-      : n.kind === 'view'
-        ? '视图'
-        : n.kind === 'procedure'
-          ? '过程'
-          : '表'
-    if (!q || (name + ' ' + (n.metadata?.comment ?? '')).toLowerCase().includes(q))
-      out.push({ id: n.id, name, type })
-    if (!q || !props.graph) continue
-    for (const row of props.graph.rows.get(n.id) ?? []) {
-      const label = props.graph.label(row)
-      if ((label + ' ' + (row.comment?.text ?? '')).toLowerCase().includes(q))
-        out.push({ id: n.id, name: label, type: '字段', row })
-    }
+const emit = defineEmits<{
+  pick: [target: { id: string; column?: string }]
+  edit: [text: string, title: string]
+}>()
+const summary = computed(() => scan.summary)
+const dialect = computed(() => (scan.postgres ? 'postgres' : 'mysql'))
+const related = computed(() => {
+  const graph = summary.value?.graph
+  if (!graph || !node) return []
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]))
+  const writers: DiagramNode[] = [],
+    consumers: DiagramNode[] = []
+  for (const e of graph.edges) {
+    const source = byId.get(e.from),
+      target = byId.get(e.to)
+    if (e.to === node.id && source?.kind === 'procedure') writers.push(source)
+    if (e.from === node.id && (target?.kind === 'view' || target?.kind === 'procedure'))
+      consumers.push(target)
   }
-  return out
+  return [
+    { label: '写入来源', items: writers, prefix: 'w:' },
+    { label: '下游引用', items: consumers, prefix: 'r:' },
+  ].filter((group) => group.items.length)
 })
+const reference = ref<{ owner: string; id: string; column?: string; write?: boolean }>()
+const owner = computed(
+  () => summary.value?.graph.nodes.find((n) => n.id === reference.value?.owner) ?? node,
+)
+function reset() {
+  reference.value = undefined
+}
+watch([() => node, () => row, summary], reset, { flush: 'sync' })
+const sourceKey = computed(() =>
+  !reference.value || owner.value === node
+    ? ''
+    : (reference.value.write ? 'w:' : 'r:') + reference.value.owner,
+)
+function relatedSource(key: string) {
+  if (!node || !key) return reset()
+  const id = key.slice(2)
+  const write = key.startsWith('w:')
+  const projected = write
+    ? node.fields.find((f) => f.name === row?.name)?.sources.find((s) => s.nodeId === id)
+    : undefined
+  reference.value = projected
+    ? { owner: id, id, column: projected.column, write }
+    : { owner: id, id: node.id, column: write ? undefined : row?.name, write }
+}
+function edge(from: string, source?: string, target?: string) {
+  if (!node) return
+  const write = summary.value?.graph.nodes.find((n) => n.id === from)?.kind === 'procedure'
+  reference.value = write
+    ? { owner: from, id: source ? from : node.id, column: source, write: true }
+    : { owner: node.id, id: target ? node.id : from, column: target }
+}
+defineExpose({ reset, edge })
+const definition = shallowRef<Definition>()
+const failure = ref('')
+const loading = ref(false)
+const retry = ref(0)
+watch(
+  [summary, owner, retry],
+  async ([snapshot, object], _, cleanup) => {
+    definition.value = undefined
+    failure.value = ''
+    loading.value = false
+    if (!snapshot || !object) return
+    const cached = snapshot.definitions.get(object.id)
+    if (cached) {
+      definition.value = cached
+      return
+    }
+    if (cached === null) {
+      failure.value = '视图定义不可见或过长，请检查目录权限'
+      return
+    }
+    if (!object.metadata || !object.schema || object.kind === 'procedure') {
+      failure.value = object.issue || '未取得可读的对象定义'
+      return
+    }
+    const table = { schema: object.schema, name: object.name }
+    let stale = false
+    cleanup(() => {
+      stale = true
+    })
+    loading.value = true
+    try {
+      let doc: Definition
+      if (object.kind === 'view') {
+        const view = await readView(
+          { id: scan.connection, db: scan.database, kind: dialect.value },
+          table,
+          !!object.materialized,
+        )
+        if (stale) return
+        if (!view) throw Error('视图定义不可见或过长，请检查目录权限')
+        doc = { sql: view.prefix + view.body, positions: [] }
+      } else {
+        const raw = await run<string>(scan.connection, scan.database, { action: 'ddl', table })
+        if (stale) return
+        if (!raw?.trim() || raw.length > 250000) throw Error('建表定义不可见或过长，请检查目录权限')
+        doc = tableDefinition(raw.replace(/\r\n?/g, '\n'), dialect.value, object)
+      }
+      snapshot.definitions.set(object.id, doc)
+      definition.value = doc
+    } catch (e) {
+      if (!stale) failure.value = message(e)
+    } finally {
+      if (!stale) loading.value = false
+    }
+  },
+  { immediate: true },
+)
+function reload() {
+  if (owner.value) summary.value?.definitions.delete(owner.value.id)
+  retry.value++
+}
+const highlight = computed(() => {
+  const match = reference.value ?? { id: node?.id, column: row?.name }
+  const positions = definition.value?.positions
+  if (!positions) return
+  return (
+    positions.find(
+      (p) =>
+        p.nodeId === match.id &&
+        p.column === match.column &&
+        (p.column || !reference.value || !!p.write === !!reference.value.write),
+    ) ?? positions.find((p) => p.nodeId === match.id && !p.column)
+  )
+})
+function locate(pos: number) {
+  const target = atPosition(definition.value?.positions ?? [], pos)
+  if (target) emit('pick', { id: target.nodeId, column: target.column })
+}
 </script>
-
 <template>
-  <aside class="graph-panel" aria-label="图谱设置">
-    <div class="bar side-head">
-      <Database class="blue" />
-      <strong>数据库范围</strong>
-      <span class="grow" />
-      <button class="icon" title="收起图谱设置" @click="emit('collapse')"><ChevronsLeft /></button>
-    </div>
-    <div class="head">
-      <div v-if="!scan.available.length" class="sub">暂无活动连接</div>
-      <template v-else>
-        <label class="target">
-          连接
-          <span class="select">
-            <select
-              aria-label="图谱连接"
-              :value="scan.connection"
-              @change="scan.setConnection(($event.target as HTMLSelectElement).value)"
-            >
-              <option v-for="p in scan.available" :key="p.id" :value="p.id">
-                {{ p.name }} · {{ p.kind === 'mysql' ? 'MySQL' : 'PostgreSQL' }}
-              </option>
-            </select>
-            <ChevronDown />
-          </span>
-        </label>
-        <label class="target">
-          数据库
-          <span class="select">
-            <select
-              aria-label="图谱数据库"
-              :value="scan.database"
-              @change="scan.database = ($event.target as HTMLSelectElement).value"
-            >
-              <option v-if="!scan.databases.length" value="">没有可用数据库</option>
-              <option v-for="db in scan.databases" :key="db" :value="db">{{ db }}</option>
-            </select>
-            <ChevronDown />
-          </span>
-        </label>
-        <button v-if="scan.progress" class="btn action" @click="scan.cancel">
-          <Square />
-          取消扫描
-        </button>
-        <button
-          v-else
-          class="btn action"
-          :class="{ primary: !summary }"
-          :disabled="!scan.ready"
-          @click="scan.start"
-        >
-          <RefreshCw v-if="summary || scan.error" />
-          <ScanSearch v-else />
-          {{ scan.error ? '重新扫描' : summary ? '刷新图谱' : '全库血缘扫描' }}
-        </button>
-        <div v-if="scan.progress" class="progress" role="status">
-          <div class="line">
-            <span class="name grow">{{ scan.progress.stage }}</span>
-            <small v-if="scan.progress.total">
-              {{ scan.progress.current }} / {{ scan.progress.total }}
-            </small>
-          </div>
-          <progress
-            :value="scan.progress.total ? scan.progress.current : undefined"
-            :max="scan.progress.total || 1"
-          />
-        </div>
-        <span class="danger" v-if="scan.error && summary" role="alert">
-          {{ scan.error }}，仍显示上次扫描结果。
-        </span>
-        <small v-if="!summary && !scan.progress">只读系统目录和定义，不执行 SQL 脚本，不保存图谱。</small>
-      </template>
-      <template v-if="summary">
-        <div class="line counts" role="status">
-          <strong>扫描完成</strong>
-          <small class="grow">{{ scan.updated }}</small>
-          <small>{{ summary.graph.edges.length }} 条对象关系</small>
-        </div>
-        <p>
-          {{ summary.views }} 个视图 · {{ summary.procedures }} 个存储过程 · {{ summary.tables }} 张关联表
-        </p>
-        <small v-if="summary.views">已核对 {{ summary.mapped }} 个视图的字段映射</small>
-        <small v-if="summary.procedures">已识别 {{ summary.connectedProcedures }} 个过程的读写关系</small>
-      </template>
-    </div>
-    <div class="filters" v-if="graph">
-      <div v-if="fieldMode" class="line sort">
-        <small>画布字段顺序</small>
-        <span class="grow" />
-        <div class="segments" role="group" aria-label="画布字段顺序">
-          <button :aria-pressed="arrange" :class="{ on: arrange }" @click="arrange = true">减少交叉</button>
-          <button :aria-pressed="!arrange" :class="{ on: !arrange }" @click="arrange = false">
-            原始顺序
-          </button>
-        </div>
-      </div>
-      <label class="search">
-        <Search />
-        <input
-          type="search"
-          v-model="query"
-          aria-label="搜索图谱对象和字段"
-          placeholder="搜索对象、字段或备注"
-          @input="limit = 80"
-        />
-      </label>
-    </div>
-    <div class="items" v-if="graph">
-      <button
-        v-for="(r, i) of results.slice(0, limit)"
-        :key="i"
-        :aria-label="'图谱定位 ' + r.name"
-        :class="{ active: r.id === selected }"
-        @click="emit('pick', r.id, r.row)"
+  <template v-if="node && owner">
+    <label v-if="related.length" class="related">
+      <select
+        aria-label="对象定义与关联 SQL"
+        :value="sourceKey"
+        @change="relatedSource(($event.target as HTMLSelectElement).value)"
       >
-        <small>{{ r.type }}</small>
-        <span>{{ r.name }}</span>
-      </button>
-      <p v-if="!results.length">没有匹配项</p>
-      <button v-if="results.length > limit" class="link" @click="limit += 80">显示更多</button>
+        <option value="">
+          {{
+            node.kind === 'table'
+              ? '建表 DDL'
+              : node.kind === 'procedure'
+                ? '存储过程定义'
+                : node.materialized
+                  ? '物化视图定义'
+                  : '视图定义'
+          }}
+        </option>
+        <optgroup v-for="group in related" :key="group.label" :label="group.label">
+          <option v-for="item in group.items" :key="item.id" :value="group.prefix + item.id">
+            {{ group.label }} · {{ objectName(item) }}
+          </option>
+        </optgroup>
+      </select>
+      <ChevronDown />
+    </label>
+    <LineageEditor
+      v-if="definition"
+      :key="owner.id"
+      :model-value="definition.sql"
+      :dialect
+      readonly
+      :highlight
+      @locate="locate"
+    />
+    <div v-else class="placeholder">
+      <template v-if="loading">
+        <LoaderCircle class="spin" />
+        正在读取对象定义…
+      </template>
+      <template v-else>
+        <span>{{ failure }}</span>
+        <button class="link" v-if="owner.metadata" @click="reload">
+          <RefreshCw />
+          重新读取
+        </button>
+      </template>
     </div>
-    <button class="link manage" @click="emit('manage')">管理连接</button>
-  </aside>
+    <div class="line source-actions" v-if="definition">
+      <button class="btn" @click="copy(definition.sql)">
+        <Copy />
+        复制
+      </button>
+      <span class="grow" />
+      <button
+        class="btn"
+        title="将原文复制到新草稿，在本地分析"
+        @click="emit('edit', definition.sql, objectName(owner))"
+      >
+        <FilePenLine />
+        编辑并分析
+      </button>
+    </div>
+  </template>
+  <div v-else class="placeholder">在画布中选择对象，查看 SQL 定义</div>
+  <div v-if="scan.progress" class="status line" role="status">
+    <LoaderCircle class="spin" />
+    <span class="name">{{ scan.progress.stage }}</span>
+  </div>
+  <div v-if="scan.error && summary" class="status danger" role="alert">
+    {{ scan.error }}，仍显示上次扫描结果。
+  </div>
+  <div v-if="summary" class="status">
+    <div v-if="fieldMode" class="line sort">
+      画布字段顺序
+      <span class="grow" />
+      <div class="segments" role="group" aria-label="画布字段顺序">
+        <button :aria-pressed="arrange" :class="{ on: arrange }" @click="arrange = true">减少交叉</button>
+        <button :aria-pressed="!arrange" :class="{ on: !arrange }" @click="arrange = false">
+          原始顺序
+        </button>
+      </div>
+    </div>
+    <details>
+      <summary role="status">
+        扫描完成 · {{ summary.views }} 个视图 · {{ summary.procedures }} 个存储过程 ·
+        {{ summary.tables }} 张关联表
+      </summary>
+      <div>{{ scan.updated }} · {{ summary.graph.edges.length }} 条对象关系</div>
+      <div v-if="summary.views">已核对 {{ summary.mapped }} 个视图的字段映射</div>
+      <div v-if="summary.procedures">已识别 {{ summary.connectedProcedures }} 个过程的读写关系</div>
+    </details>
+  </div>
 </template>
 <style scoped>
-.graph-panel {
+.related {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  height: 100%;
-  overflow: auto;
-  background: var(--surface);
-  font-size: 13px;
-}
-.bar {
-  gap: 6px;
-  min-height: 43px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--line);
-}
-.head,
-.filters {
-  padding: 14px;
-  overflow-wrap: anywhere;
-}
-.head {
-  border-bottom: 1px solid var(--line);
-}
-.target {
-  display: grid;
-  grid-template-columns: 46px minmax(0, 1fr);
   align-items: center;
-  gap: 5px;
+  padding: 6px 11px;
+  border-bottom: 1px solid var(--line);
+}
+.related select {
+  font-size: 12px;
+  height: 27px;
+  padding: 0 24px 0 6px;
+  text-overflow: ellipsis;
+  border: 0;
+}
+.related svg {
+  position: absolute;
+  right: 18px;
+  width: 13px;
+  pointer-events: none;
+}
+.placeholder {
+  flex: 1;
+  min-height: 64px;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  padding: 18px;
+  gap: 9px;
+  text-align: center;
+  overflow-wrap: anywhere;
   color: var(--sub);
   font-size: 12px;
-  margin: 0 0 9px;
 }
-select {
-  padding-right: 28px;
-  text-overflow: ellipsis;
-  color: var(--fg);
+.source-actions,
+.status {
+  padding: 9px 12px;
+  border-top: 1px solid var(--line);
 }
-.select svg {
+.source-actions svg {
   width: 14px;
 }
-.action {
-  width: 100%;
-  margin: 12px 0 6px;
-}
-.progress {
-  margin-top: 8px;
+.btn {
   font-size: 12px;
+  padding: 4px 9px;
 }
-progress {
-  width: 100%;
-  height: 6px;
-  accent-color: var(--blue);
-}
-.counts {
-  margin: 8px 0;
-}
-p,
-small {
-  font-size: 12px;
+.status {
+  font-size: 11px;
   color: var(--sub);
-  line-height: 1.6;
-  margin: 0;
+  line-height: 1.8;
+  max-height: 30%;
+  overflow: auto;
 }
-.head > small {
-  display: block;
+.status.danger {
+  color: var(--red);
+}
+.status summary {
+  cursor: pointer;
 }
 .sort {
-  gap: 3px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-bottom: 7px;
 }
 .sort button {
-  font-size: 12px;
-  padding: 4px 8px;
-}
-.search {
-  margin: 0;
-  border-color: var(--strong);
-  border-radius: 7px;
-  height: 32px;
-}
-.items {
-  overflow: auto;
-  flex: 1;
-  min-height: 95px;
-  padding: 0 7px 12px;
-}
-.items button {
-  width: 100%;
-  gap: 9px;
-  padding: 8px;
-  white-space: normal;
-  justify-content: flex-start;
-  text-align: left;
-  border-radius: 6px;
-  font-size: 12px;
-}
-.items small {
-  flex: none;
-}
-.items span {
-  overflow-wrap: anywhere;
-  font-family: var(--mono);
-}
-.items .active {
-  color: var(--blue);
-  background: var(--select);
-}
-.manage {
-  align-self: flex-start;
-  margin: auto 10px 12px;
-  flex: none;
+  height: 23px;
+  padding: 2px 6px;
+  font-size: 11px;
 }
 </style>

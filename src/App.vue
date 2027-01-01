@@ -10,7 +10,6 @@ import {
   LoaderCircle,
   Network,
   Workflow,
-  Waypoints,
   FileInput,
   FolderOpen,
   FilePlus2,
@@ -55,7 +54,7 @@ import {
 } from './work'
 import { desktop } from './api'
 
-const Lineage = defineAsyncComponent(() => import('./components/Lineage.vue'))
+const Lineage = defineAsyncComponent(() => import('./components/LineageWorkspace.vue'))
 const ErDiagram = defineAsyncComponent(() => import('./components/ErDiagram.vue'))
 const DataTransfer = defineAsyncComponent(() => import('./components/DataTransfer.vue'))
 const transferOpen = ref(false)
@@ -279,18 +278,14 @@ onBeforeUnmount(() => {
         <History />
       </button>
     </template>
-    <template v-else-if="w.module === 'graph'">
-      <strong class="line lineage-title" data-tauri-drag-region>
-        <Waypoints class="blue" />
-        血缘图谱
-      </strong>
-      <div class="grow" data-tauri-drag-region />
-    </template>
     <template v-else>
       <strong class="line lineage-title" data-tauri-drag-region>
         <Network class="blue" />
         血缘分析
       </strong>
+    </template>
+    <div id="lineage-tools" v-show="!inDatabase" />
+    <template v-if="!inDatabase">
       <div class="grow" data-tauri-drag-region />
       <button
         v-if="active?.type === 'query'"
@@ -348,9 +343,11 @@ onBeforeUnmount(() => {
         />
       </Transition>
     </SidePanel>
-    <KeepAlive>
-      <Lineage v-if="!inDatabase" :key="w.module" :database-mode="w.module === 'graph'" />
-    </KeepAlive>
+    <div v-show="!inDatabase" id="lineage-panel">
+      <KeepAlive>
+        <Lineage v-if="!inDatabase" />
+      </KeepAlive>
+    </div>
   </main>
   <DataTransfer
     v-if="transferOpen"

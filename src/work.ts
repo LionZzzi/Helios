@@ -68,8 +68,8 @@ export const w = reactive({
   lineageFlow: stored<boolean | null>('lineageFlow', null),
   lineageHideCtes: stored('lineageHideCtes', false),
   lineageCatalogOpen: stored('lineageCatalogOpen', false),
-  module: 'database' as 'database' | 'lineage' | 'graph',
-  lineageScan: null as Pick<Tab, 'id' | 'db'> | null,
+  module: 'database' as 'database' | 'lineage',
+  lineageScan: null as Pick<Tab, 'id' | 'db' | 'schema'> | null,
   lineageInput: null as null | {
     source: LineageSource
     dialect: Kind
@@ -78,6 +78,7 @@ export const w = reactive({
     schema: string
   },
   lineageDirty: false,
+  lineageDraftDirty: false,
   sidebar: true,
   leftWidth: stored('leftWidth', 232),
   rightWidth: stored('rightWidth', 285),
@@ -285,7 +286,7 @@ export function toggleSidebar() {
 export const profileFor = (id: string) => profiles.value.find((p) => p.id === id)
 export async function inspectLineage(t: Pick<Tab, 'id' | 'db' | 'schema'>, source: LineageSource) {
   if (source.mode !== 'dependencies' && !source.sql.trim()) return notify('请先输入 SQL')
-  if (w.lineageDirty && !(await ask('替换血缘分析中的 SQL？', '血缘面板中编辑的内容将被替换。', '替换')))
+  if (w.lineageDraftDirty && !(await ask('替换血缘分析中的 SQL？', '血缘面板中编辑的内容将被替换。', '替换')))
     return
   w.lineageInput = {
     source,

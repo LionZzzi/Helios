@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   Table2,
+  Plus,
   Maximize2,
   Minimize2,
   ArrowDownUp,
@@ -31,8 +32,17 @@ import {
 } from '@lucide/vue'
 import { openSql, message } from '../api'
 import { ask, w, notify } from '../work'
-import { useLineage } from '../lineage/useLineage'
-import { labelModes, objectName, type LabelMode, type SqlRange, type LineageResult } from '../lineage/model'
+import type { useLineage } from '../lineage/useLineage'
+import {
+  labelModes,
+  objectName,
+  type LabelMode,
+  type SqlRange,
+  type LineageResult,
+  type DiagramNode,
+  type DiagramEdge,
+} from '../lineage/model'
+import { objectPositions, atPosition } from '../lineage/source'
 import { fieldGraph, type FieldRow } from '../lineage/fields'
 import { useFieldNavigation } from '../lineage/navigation'
 import SidePanel from './SidePanel.vue'
@@ -41,27 +51,26 @@ import LineageDetails from './LineageDetails.vue'
 import LineageGraph from './LineageGraph.vue'
 import FieldNavigationBar from './FieldNavigationBar.vue'
 import DatabaseGraphPanel from './DatabaseGraphPanel.vue'
-import { useDatabaseGraph } from '../lineage/useDatabaseGraph'
+import type { useDatabaseGraph } from '../lineage/useDatabaseGraph'
 import LineageFiles from './LineageFiles.vue'
 import FieldSearch from './FieldSearch.vue'
 
-const { databaseMode } = defineProps<{ databaseMode: boolean }>()
-const analysis = useLineage(databaseMode)
-const scan = databaseMode ? useDatabaseGraph(analysis) : undefined
+const { databaseMode, analysis, scan } = defineProps<{
+  databaseMode: boolean
+  analysis: ReturnType<typeof useLineage>
+  scan: ReturnType<typeof useDatabaseGraph>
+}>()
 const {
   sql,
   definitions,
   loadRuns,
   dialect,
   parsing,
-  loading,
   error,
   catalogError,
   available,
   connection,
-  setConnection,
   profile,
-  databases,
   database,
   schema,
   matched,
@@ -69,16 +78,56 @@ const {
   clearInput,
   supplementFromDatabase,
   resetCatalog,
-  result,
-  supplement,
-  objectMode,
-  showSupplement,
-  physical,
-  nodes,
-  edges,
-  selected,
-  current,
+  dirty,
+  drafts,
+  draftId,
 } = analysis
+const result = computed<LineageResult | undefined>(() =>
+  databaseMode
+    ? scan.summary?.graph.nodes.length
+      ? scan.summary.graph
+      : undefined
+    : analysis.result.value,
+)
+const supplement = computed(() => (databaseMode ? undefined : analysis.supplement.value))
+const loading = computed(() => !databaseMode && analysis.loading.value)
+const physical = computed(() => !databaseMode && analysis.physical.value)
+const objectMode = computed(() => !databaseMode && analysis.objectMode.value)
+const showSupplement = computed({
+  get: () => !databaseMode && analysis.showSupplement.value,
+  set: (v) => (analysis.showSupplement.value = v),
+})
+const nodes = computed<DiagramNode[]>(() =>
+  databaseMode ? (scan.summary?.graph.nodes ?? []) : analysis.nodes.value,
+)
+const edges = computed<DiagramEdge[]>(() =>
+  databaseMode ? (scan.summary?.graph.edges ?? []) : analysis.edges.value,
+)
+const selected = computed({
+  get: () => (databaseMode ? scan.selected : analysis.selected.value),
+  set: (id) => {
+    if (databaseMode) scan.selected = id
+    else analysis.selected.value = id
+  },
+})
+const current = computed(() => nodes.value.find((n) => n.id === selected.value))
+const sourcePanel = ref<InstanceType<typeof DatabaseGraphPanel>>()
+const recent = computed(() =>
+  scan.recent.flatMap((id) => scan.summary?.graph.nodes.find((n) => n.id === id) ?? []),
+)
+const emit = defineEmits<{ choose: [database: boolean, id: string]; editing: [] }>()
+function switchSource(value: string) {
+  if (value.startsWith('draft:')) {
+    analysis.openDraft(Number(value.slice(6)))
+    emit('editing')
+  } else {
+    emit('choose', true, value)
+  }
+}
+function createDraft(text = '', title = '') {
+  analysis.newDraft(text, title)
+  emit('editing')
+}
 const arrange = ref(true)
 const reorderRows = computed(() => databaseMode && arrange.value)
 const editorWidth = ref(334)
@@ -113,13 +162,14 @@ const hovered = shallowRef<FieldRow>()
 const preview = shallowRef<FieldRow>()
 const runtime = computed(() => nodes.value.some((n) => n.kind === 'job'))
 async function runImport(data: LineageResult) {
-  if (w.lineageDirty && !(await ask('导入运行事件？', '当前面板的 SQL 将被替换。', '导入'))) return
+  if (dirty.value && !(await ask('导入运行事件？', '当前面板的 SQL 将被替换。', '导入'))) return
   fieldMode.value = false
   loadRuns(data)
 }
+const scanLabel = computed(() => [database.value, scan.schema].filter(Boolean).join(' / '))
 const scope = computed(() =>
   databaseMode
-    ? ['数据库图谱', profile.value?.name, database.value].filter(Boolean).join(' · ')
+    ? ['数据库扫描', profile.value?.name, scanLabel.value].filter(Boolean).join(' · ')
     : runtime.value
       ? '本地运行事件 · 按数据集合并'
       : objectMode.value
@@ -136,7 +186,7 @@ async function appendSql() {
     if (!file) return
     const header = '-- 文件 ' + file.name.replace(/[\r\n]/g, ' ') + '\n'
     sql.value = (!sql.value.trim() ? '' : sql.value + '\n;\n') + header + file.sql
-    w.lineageDirty = true
+    dirty.value = true
     analyze()
   } catch (e) {
     notify(message(e), true)
@@ -201,7 +251,16 @@ function revealCtes(ids: string[]) {
 watch(selected, (id) => {
   if (hiddenCtes.value.has(id)) revealed.value.add(id)
 })
-const mark = computed(() => (hovered.value ?? nav.active)?.ranges?.[0])
+const objectRanges = computed(() =>
+  !databaseMode && result.value && !runtime.value
+    ? objectPositions(sql.value, dialect.value, nodes.value)
+    : [],
+)
+const mark = computed(
+  () =>
+    (hovered.value ?? nav.active)?.ranges?.[0] ??
+    (!nav.active ? objectRanges.value.find((r) => r.nodeId === selected.value) : undefined),
+)
 const index = computed(() =>
   [...(fieldData.value?.rows.values() ?? [])]
     .flatMap((rows) =>
@@ -217,7 +276,11 @@ function atOffset(pos?: number) {
 }
 function fromEditor(pos: number) {
   const row = atOffset(pos)
-  if (!row) return
+  if (!row) {
+    const object = atPosition(objectRanges.value, pos)
+    if (object) pick(object.nodeId)
+    return
+  }
   fieldMode.value = true
   nextTick(() => nav.select(row.nodeId, row))
 }
@@ -228,10 +291,38 @@ function pick(id: string, row?: FieldRow) {
     nextTick(() => nav.select(id, row))
   } else nav.select(id, row)
 }
-function edge(id: string, row?: FieldRow) {
+function openEditor() {
+  editorOpen.value = true
+  focus.value = false
+  drawerOpen.value = false
+}
+function choose(id: string, column?: string) {
+  openEditor()
+  pick(id, column ? fieldData.value?.find(id, column) : undefined)
+  if (databaseMode) sourcePanel.value?.reset()
+}
+function selectNode(id: string, row?: FieldRow) {
+  if (databaseMode) {
+    sourcePanel.value?.reset()
+    if (!focus.value) editorOpen.value = true
+  }
+  nav.select(id, row)
+}
+function focusEditor() {
+  openEditor()
+  nextTick(() => editor.value?.focus())
+}
+defineExpose({ choose, openEditor, focusEditor })
+function edge(id: string, row: FieldRow | undefined, from: string, source?: FieldRow) {
   pick(id, row)
+  if (databaseMode) {
+    openEditor()
+    nextTick(() => sourcePanel.value?.edge(from, source?.name, row?.name))
+    return
+  }
   const range =
     row?.ranges?.[0] ??
+    objectRanges.value.find((r) => r.nodeId === from) ??
     nodes.value.find((n) => n.id === id)?.fields.find((f) => f.ranges?.length)?.ranges?.[0]
   if (range) locate(range)
 }
@@ -325,7 +416,7 @@ const catalogTarget = computed(() =>
 const notes = computed(() => [
   ...(fieldData.value?.clipped ? ['条件连线过多，仅绘制前 4000 条，影响分析仍可查看其余条件'] : []),
   ...mismatches.value.map((row) => '目录未匹配 · ' + fieldData.value!.label(row) + '，仅保留 SQL 引用'),
-  ...(result.value?.warnings ?? scan?.summary?.graph.warnings ?? []).map(
+  ...(result.value?.warnings ?? (databaseMode ? scan.summary?.graph.warnings : undefined) ?? []).map(
     (text) => (databaseMode ? '' : runtime.value ? '运行事件 · ' : 'SQL 静态 · ') + text,
   ),
   ...(showSupplement.value
@@ -352,28 +443,17 @@ function manageConnections() {
       :inert="drawerOpen"
       id="lineage-input"
       class="input-side"
-      :label="databaseMode ? '图谱设置' : 'SQL 输入'"
+      label="SQL 输入"
       v-model="editorWidth"
     >
-      <DatabaseGraphPanel
-        v-if="scan"
-        v-model:arrange="arrange"
-        :scan
-        :field-mode
-        :graph="fieldData"
-        :selected
-        @pick="pick"
-        @collapse="editorOpen = false"
-        @manage="manageConnections"
-      />
-      <aside v-else aria-label="分析设置">
+      <aside aria-label="分析设置">
         <div class="bar side-head input-head">
           <FileCode2 class="blue" />
-          <strong>
-            {{ runtime ? '运行事件' : objectMode ? '对象依赖' : '输入 SQL' }}
-          </strong>
+          <strong>SQL</strong>
           <span class="grow" />
-          <div v-if="!runtime && !objectMode" class="drop dialect">
+          <button class="icon" title="新建 SQL 草稿" @click="createDraft()"><Plus /></button>
+          <small v-if="databaseMode">只读</small>
+          <div v-else-if="!runtime && !objectMode" class="drop dialect">
             <select aria-label="SQL 方言" v-model="dialect">
               <option value="mysql">MySQL</option>
               <option value="postgres">PostgreSQL</option>
@@ -382,185 +462,215 @@ function manageConnections() {
           </div>
           <button class="icon" title="收起 SQL 面板" @click="editorOpen = false"><ChevronsLeft /></button>
         </div>
-        <div v-if="runtime" class="object-mode">
-          <strong>OpenLineage · {{ nodes.filter((n) => n.kind === 'job').length }} 次运行</strong>
-          <p>仅展示本次导入的运行记录，按命名空间和数据集名称汇总。选择作业查看运行时间。</p>
-          <button class="link" @click="clearInput">返回 SQL 编辑器</button>
-        </div>
-        <div v-else-if="objectMode" class="object-mode">
-          <Database />
-          <strong>{{ nodes[0] && objectName(nodes[0]) }}</strong>
-          <p>查询可见的上下游视图，按可读定义核对列映射。未检查外部任务和报表。</p>
-          <button class="link" @click="clearInput">返回 SQL 编辑器</button>
-        </div>
-        <LineageEditor
-          v-else
-          ref="editor"
-          :highlight="mark"
-          @locate="fromEditor"
-          @preview="preview = atOffset($event)"
-          v-model="sql"
-          :dialect
-          @analyze="analyze"
-          @edit="w.lineageDirty = !!sql.trim()"
-        />
-        <div v-if="!objectMode && !runtime" class="actions">
-          <button class="icon" aria-label="导入 SQL" title="导入 SQL（追加文件并分析）" @click="appendSql">
-            <FolderOpen />
-          </button>
-          <button class="icon" title="清空 SQL" aria-label="清空 SQL" :disabled="!sql" @click="clearInput">
-            <Eraser />
-          </button>
-          <span class="grow" />
-          <button
-            class="btn primary analyze"
-            aria-label="静态分析"
-            aria-keyshortcuts="Meta+Enter Control+Enter"
-            :disabled="!sql.trim() || parsing"
-            @click="analyze"
-          >
-            <LoaderCircle v-if="parsing" class="spin" />
-            <Network v-else />
-            静态分析
-            <kbd>⌘↵</kbd>
-          </button>
-        </div>
-        <div v-if="!runtime && !objectMode" class="privacy">
-          <ShieldCheck />
-          本地解析，不执行 SQL
-        </div>
-        <div v-if="!runtime" class="catalog" :class="{ expanded: available.length && catalogOpen }">
-          <div
-            v-if="!available.length"
-            class="line offline"
-            title="连接后可补充表和字段备注、字段类型、主键及视图上游"
-          >
-            <Database class="sub" />
-            <strong>数据库补充</strong>
-            <small>未连接</small>
+        <div class="source-select">
+          <div class="drop">
+            <select
+              aria-label="SQL 来源"
+              :value="databaseMode ? selected : 'draft:' + draftId"
+              @change="switchSource(($event.target as HTMLSelectElement).value)"
+            >
+              <optgroup label="SQL 草稿">
+                <option v-for="draft in drafts" :key="draft.id" :value="'draft:' + draft.id">
+                  {{ draft.name }}
+                </option>
+              </optgroup>
+              <optgroup v-if="recent.length" label="最近查看">
+                <option v-for="node in recent" :key="node.id" :value="node.id">
+                  {{ objectName(node) }}
+                </option>
+              </optgroup>
+              <option v-if="databaseMode && !current" value="" disabled>
+                {{ scan.progress ? '正在扫描…' : '扫描结果' }}
+              </option>
+            </select>
+            <ChevronDown />
           </div>
-          <button
-            v-else
-            class="catalog-toggle"
-            aria-label="数据库补充"
-            :aria-expanded="catalogOpen"
-            aria-controls="lineage-catalog-options"
-            :aria-describedby="!catalogOpen ? 'lineage-catalog-summary' : undefined"
-            :title="catalogTarget + ' · 只读取元数据，不读取数据行'"
-            @click="toggleCatalog"
-          >
-            <Database class="green" />
-            <strong>数据库补充</strong>
-            <small
-              v-if="!catalogOpen"
-              id="lineage-catalog-summary"
-              role="status"
-              class="name"
-              :class="{
-                danger: catalogFailure,
-                amber: !catalogFailure && (issues.length || mismatches.length),
-              }"
-            >
-              {{ catalogSummary }}
-            </small>
-            <ChevronDown class="chev" />
-          </button>
-          <button v-if="!available.length || catalogOpen" class="link" @click="manageConnections">
-            管理连接
-            <ArrowRight />
-          </button>
-          <span v-if="catalogFailure && !available.length" role="alert" class="danger">
-            {{ catalogFailure }}
-          </span>
-          <template v-if="available.length">
-            <button
-              v-if="!catalogOpen && physical"
-              :class="supplement ? 'icon' : 'link'"
-              :aria-label="catalogAction"
-              :title="catalogAction + ' · ' + catalogTarget"
-              :disabled="!database"
-              @click="runCatalogAction"
-            >
-              <LoaderCircle v-if="loading" class="spin" />
-              <RefreshCw v-else-if="supplement" />
-              <span v-if="!supplement">{{ catalogAction }}</span>
-            </button>
-            <div
-              id="lineage-catalog-options"
-              class="catalog-options"
-              :inert="!catalogOpen"
-              :aria-hidden="!catalogOpen"
-            >
-              <div>
-                <span v-if="catalogFailure" role="alert" class="danger">{{ catalogFailure }}</span>
-                <div class="drop">
-                  <select
-                    aria-label="补充连接"
-                    :value="connection"
-                    @change="setConnection(($event.target as HTMLSelectElement).value)"
-                  >
-                    <option v-for="item in available" :key="item.id" :value="item.id">
-                      {{ item.name }}
-                    </option>
-                  </select>
-                  <ChevronDown />
-                </div>
-                <div class="line">
-                  <div class="drop">
-                    <select aria-label="补充数据库" v-model="database">
-                      <option v-if="!databases.length" value="">没有可用数据库</option>
-                      <option v-for="db in databases" :key="db" :value="db">{{ db }}</option>
-                    </select>
-                    <ChevronDown />
-                  </div>
-                  <input
-                    v-if="profile?.kind === 'postgres'"
-                    type="text"
-                    v-model="schema"
-                    placeholder="public"
-                    aria-label="默认模式"
-                    title="未指定模式的对象按此模式查找"
-                  />
-                </div>
-                <label
-                  v-if="!objectMode"
-                  class="definitions"
-                  title="补充元数据时读取可见视图的定义并在本地解析"
-                >
-                  <input type="checkbox" v-model="definitions" :disabled="loading" @change="resetCatalog" />
-                  解析视图定义
-                </label>
-                <button
-                  class="btn"
-                  :aria-label="catalogAction"
-                  :title="catalogAction + ' · ' + catalogTarget"
-                  :disabled="!database || !physical"
-                  @click="runCatalogAction"
-                >
-                  <LoaderCircle v-if="loading" class="spin" />
-                  <RefreshCw v-else-if="supplement" />
-                  <Layers v-else />
-                  {{ catalogAction }}
-                </button>
-                <template v-if="!catalogFailure">
-                  <small v-if="supplement" role="status">{{ catalogSummary }}</small>
-                  <small v-else-if="result && !physical">SQL 未引用可查询的表或视图。</small>
-                  <small v-else>只读取字段、备注和视图依赖，不读取数据行。</small>
-                </template>
-              </div>
-            </div>
-          </template>
         </div>
+        <DatabaseGraphPanel
+          v-if="databaseMode"
+          ref="sourcePanel"
+          :scan
+          :node="current"
+          :row="nav.active"
+          :field-mode
+          v-model:arrange="arrange"
+          @pick="pick($event.id, $event.column ? fieldData?.find($event.id, $event.column) : undefined)"
+          @edit="createDraft"
+        />
+        <template v-else>
+          <div v-if="runtime" class="object-mode">
+            <strong>OpenLineage · {{ nodes.filter((n) => n.kind === 'job').length }} 次运行</strong>
+            <p>仅展示本次导入的运行记录，按命名空间和数据集名称汇总。选择作业查看运行时间。</p>
+            <button class="link" @click="clearInput">返回 SQL 编辑器</button>
+          </div>
+          <div v-else-if="objectMode" class="object-mode">
+            <Database />
+            <strong>{{ nodes[0] && objectName(nodes[0]) }}</strong>
+            <p>查询可见的上下游视图，按可读定义核对列映射。未检查外部任务和报表。</p>
+            <button class="link" @click="clearInput">返回 SQL 编辑器</button>
+          </div>
+          <LineageEditor
+            v-else
+            :key="draftId"
+            ref="editor"
+            :highlight="mark"
+            @locate="fromEditor"
+            @preview="preview = atOffset($event)"
+            v-model="sql"
+            :dialect
+            @analyze="analyze"
+            @edit="dirty = !!sql.trim()"
+          />
+          <div v-if="!objectMode && !runtime" class="actions">
+            <button
+              class="icon"
+              aria-label="导入 SQL"
+              title="导入 SQL（追加文件并分析）"
+              @click="appendSql"
+            >
+              <FolderOpen />
+            </button>
+            <button
+              class="icon"
+              title="清空 SQL"
+              aria-label="清空 SQL"
+              :disabled="!sql"
+              @click="clearInput"
+            >
+              <Eraser />
+            </button>
+            <span class="grow" />
+            <button
+              class="btn primary analyze"
+              aria-label="静态分析"
+              aria-keyshortcuts="Meta+Enter Control+Enter"
+              :disabled="!sql.trim() || parsing"
+              @click="analyze"
+            >
+              <LoaderCircle v-if="parsing" class="spin" />
+              <Network v-else />
+              静态分析
+              <kbd>⌘↵</kbd>
+            </button>
+          </div>
+          <div v-if="!runtime && !objectMode" class="privacy">
+            <ShieldCheck />
+            本地解析，不执行 SQL
+          </div>
+          <div v-if="!runtime" class="catalog" :class="{ expanded: available.length && catalogOpen }">
+            <div
+              v-if="!available.length"
+              class="line offline"
+              title="连接后可补充表和字段备注、字段类型、主键及视图上游"
+            >
+              <Database class="sub" />
+              <strong>数据库补充</strong>
+              <small>未连接</small>
+            </div>
+            <button
+              v-else
+              class="catalog-toggle"
+              aria-label="数据库补充"
+              :aria-expanded="catalogOpen"
+              aria-controls="lineage-catalog-options"
+              :aria-describedby="!catalogOpen ? 'lineage-catalog-summary' : undefined"
+              :title="catalogTarget + ' · 只读取元数据，不读取数据行'"
+              @click="toggleCatalog"
+            >
+              <Database class="green" />
+              <strong>数据库补充</strong>
+              <small
+                v-if="!catalogOpen"
+                id="lineage-catalog-summary"
+                role="status"
+                class="name"
+                :class="{
+                  danger: catalogFailure,
+                  amber: !catalogFailure && (issues.length || mismatches.length),
+                }"
+              >
+                {{ catalogSummary }}
+              </small>
+              <ChevronDown class="chev" />
+            </button>
+            <button v-if="!available.length || catalogOpen" class="link" @click="manageConnections">
+              管理连接
+              <ArrowRight />
+            </button>
+            <span v-if="catalogFailure && !available.length" role="alert" class="danger">
+              {{ catalogFailure }}
+            </span>
+            <template v-if="available.length">
+              <button
+                v-if="!catalogOpen && physical"
+                :class="supplement ? 'icon' : 'link'"
+                :aria-label="catalogAction"
+                :title="catalogAction + ' · ' + catalogTarget"
+                :disabled="!database"
+                @click="runCatalogAction"
+              >
+                <LoaderCircle v-if="loading" class="spin" />
+                <RefreshCw v-else-if="supplement" />
+                <span v-if="!supplement">{{ catalogAction }}</span>
+              </button>
+              <div
+                id="lineage-catalog-options"
+                class="catalog-options"
+                :inert="!catalogOpen"
+                :aria-hidden="!catalogOpen"
+              >
+                <div>
+                  <span v-if="catalogFailure" role="alert" class="danger">{{ catalogFailure }}</span>
+                  <label v-if="profile?.kind === 'postgres'" class="line">
+                    默认模式
+                    <input
+                      type="text"
+                      v-model="schema"
+                      placeholder="public"
+                      aria-label="默认模式"
+                      title="未指定模式的对象按此模式查找"
+                    />
+                  </label>
+                  <label
+                    v-if="!objectMode"
+                    class="definitions"
+                    title="补充元数据时读取可见视图的定义并在本地解析"
+                  >
+                    <input
+                      type="checkbox"
+                      v-model="definitions"
+                      :disabled="loading"
+                      @change="resetCatalog"
+                    />
+                    解析视图定义
+                  </label>
+                  <button
+                    class="btn"
+                    :aria-label="catalogAction"
+                    :title="catalogAction + ' · ' + catalogTarget"
+                    :disabled="!database || !physical"
+                    @click="runCatalogAction"
+                  >
+                    <LoaderCircle v-if="loading" class="spin" />
+                    <RefreshCw v-else-if="supplement" />
+                    <Layers v-else />
+                    {{ catalogAction }}
+                  </button>
+                  <template v-if="!catalogFailure">
+                    <small v-if="supplement" role="status">{{ catalogSummary }}</small>
+                    <small v-else-if="result && !physical">SQL 未引用可查询的表或视图。</small>
+                    <small v-else>只读取字段、备注和视图依赖，不读取数据行。</small>
+                  </template>
+                </div>
+              </div>
+            </template>
+          </div>
+        </template>
       </aside>
     </SidePanel>
     <div class="workspace lineage-output" :inert="drawerOpen">
       <div class="bar graph-head" :class="{ enhanced: showSupplement || databaseMode }">
-        <button
-          v-if="!editorOpen && !focus"
-          class="icon"
-          :title="databaseMode ? '展开图谱设置' : '展开 SQL 面板'"
-          @click="editorOpen = true"
-        >
+        <button v-if="!editorOpen && !focus" class="icon" title="展开 SQL 面板" @click="editorOpen = true">
           <ChevronsRight />
         </button>
         <div class="segments modes" role="group" aria-label="血缘层级">
@@ -671,7 +781,7 @@ function manageConnections() {
       <div v-if="result" class="legend" :class="{ navigating: fields }">
         <span v-if="databaseMode" class="catalog-key" :title="scope">
           <i />
-          <span class="name database-label">{{ database }}</span>
+          <span class="name database-label">{{ scanLabel }}</span>
         </span>
         <span v-else-if="!objectMode">
           <i />
@@ -774,13 +884,13 @@ function manageConnections() {
         :path="nav.path"
         :isolated="nav.isolated"
         @browse="finder?.open($event)"
-        @select="nav.select"
+        @select="selectNode"
         @jump="nav.jump"
       />
-      <div class="empty" v-else-if="scan" role="status">
+      <div class="empty" v-else-if="databaseMode" role="status">
         <template v-if="scan.progress">
           <LoaderCircle class="spin blue" />
-          <strong>正在扫描 {{ database }}</strong>
+          <strong>正在扫描 {{ scanLabel }}</strong>
           <span>{{ scan.progress.stage }}</span>
         </template>
         <template v-else-if="!available.length">
@@ -788,19 +898,19 @@ function manageConnections() {
           <strong>连接数据库后查看血缘图谱</strong>
           <button class="link" @click="manageConnections">前往数据库连接</button>
         </template>
-        <template v-else-if="scan.error">
+        <template v-else-if="scan.error || scan.schemaError">
           <CircleAlert class="amber" />
-          <strong>扫描未完成</strong>
-          <span>{{ scan.error }}</span>
+          <strong>{{ scan.schemaError ? '无法加载扫描范围' : '扫描未完成' }}</strong>
+          <span>{{ scan.error || scan.schemaError }}</span>
         </template>
         <template v-else-if="scan.summary">
           <Network />
           <strong>未发现可展示的视图或过程依赖</strong>
-          <span>请检查当前库中的对象和目录访问权限</span>
+          <span>请检查扫描范围内的对象和目录访问权限</span>
         </template>
         <template v-else>
           <Network />
-          <strong>选择数据库，查看上下游关系</strong>
+          <strong>在顶部选择扫描范围，查看上下游关系</strong>
           <span>扫描可见视图、存储过程和关联表，结果仅在本次会话中显示。</span>
         </template>
       </div>
@@ -881,6 +991,15 @@ function manageConnections() {
 .lineage .input-side {
   --side-min: 272px;
   --side-max: 42vw;
+}
+.source-select {
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--line);
+}
+.source-select select {
+  font-weight: 500;
+  background: var(--stripe);
+  border-color: var(--line);
 }
 .input-head {
   gap: 8px;
@@ -1058,7 +1177,6 @@ kbd {
 .catalog-options > div > :last-child {
   margin-bottom: 6px;
 }
-.catalog-options > div > .drop,
 .catalog-options .line,
 .catalog:not(:has(.definitions)) .btn,
 .catalog-options small,

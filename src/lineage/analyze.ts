@@ -76,7 +76,7 @@ function merge(field: LineageField, other: LineageField, separator: string) {
   if (other.unresolved) field.unresolved = [...new Set([...(field.unresolved ?? []), ...other.unresolved])]
 }
 
-export function analyze(sql: string, dialect: LineageDialect): LineageResult {
+export function analyze(sql: string, dialect: LineageDialect, variables?: Set<string>): LineageResult {
   const parser = dialect === 'mysql' ? new mysql.Parser() : new postgresql.Parser()
   const options = {
     database: dialect === 'mysql' ? 'mysql' : 'postgresql',
@@ -157,6 +157,7 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
   const mentions = new Map<LineageNode, Map<string, SqlRange[]>>()
   const predecessors = new Map<LineageNode, LineageNode>()
   const partialUpdates = new Set<LineageNode>()
+  let locals: LineageNode | undefined
   let subqueries = 0
 
   function node(kind: LineageNode['kind'], name: string): LineageNode {
@@ -333,6 +334,23 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         )
           return
         const matches = resolve(scope, qualifier)
+        // A PL/pgSQL binding is a separate input, never a guessed column on
+        // the first FROM table. A qualified SQL alias takes precedence here.
+        if (variables?.size && (!qualifier || !matches.length)) {
+          const quoted = (ref.column as { expr?: { type?: string } })?.expr?.type === 'double_quote_string'
+          const key = quoted ? column : column.toLowerCase()
+          const record = qualifier.toLowerCase()
+          if (variables.has(record || key)) {
+            const name = record ? record + '.' + key : key
+            locals ??= node('procedure', '过程变量')
+            if (!locals.fields.some((f) => f.name === name))
+              locals.fields.push({ name, expression: name, sources: [] })
+            link(locals, target)
+            if (role) ((field ?? target).conditions ??= []).push({ nodeId: locals.id, column: name, role })
+            else if (field) addSource(field, locals.id, name)
+            return
+          }
+        }
         const shared =
           !qualifier && (column === '*' || (matches === local && local.length === 2 && using.has(column)))
         if (
@@ -343,7 +361,9 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
         ) {
           const label = column ? [qualifier, column].filter(Boolean).join('.') : expression(ref)
           if (field && !field.unresolved?.includes(label)) (field.unresolved ??= []).push(label)
-          warnings.add(`无法唯一确定字段 ${label} 的来源`)
+          // A procedure scan can check an unresolved projection against the
+          // catalog per column. Do not discard other, independent outputs.
+          if (!variables || !field || role) warnings.add(`无法唯一确定字段 ${label} 的来源`)
           return
         }
         for (const match of matches) {
@@ -520,11 +540,28 @@ export function analyze(sql: string, dialect: LineageDialect): LineageResult {
     } else if (stmt.type === 'insert' && stmt.values?.type === 'values') {
       const target = physical(stmt.table[0], 'INSERT')
       target.writeColumns = stmt.columns?.map(identifier)
-      target.fields = (target.writeColumns ?? []).map((name) => ({
-        name,
-        sources: [],
-        expression: 'VALUES',
-      }))
+      const rows = stmt.values.values
+      if (variables && rows.length && rows.every((r) => r.value.length === target.writeColumns?.length)) {
+        // In a procedure each VALUES tuple can read different locals. Use the
+        // same expression visitor and ordinal merging as SELECT ... UNION ALL.
+        const select = rows.reduceRight<Select | undefined>(
+          (next, row) =>
+            ({
+              type: 'select',
+              columns: row.value.map((expr) => ({ expr })),
+              _next: next,
+              set_op: 'UNION ALL',
+            }) as Select,
+          undefined,
+        )
+        query(select!, target, target.writeColumns)
+      } else {
+        target.fields = (target.writeColumns ?? []).map((name) => ({
+          name,
+          sources: [],
+          expression: 'VALUES',
+        }))
+      }
       publish(target)
       if (
         !target.writeColumns?.length ||

@@ -6,10 +6,13 @@ import type { Target, Supplement } from './enrich'
 import { parseBatch } from './batch'
 import { objectName, type DiagramNode, type LineageMetadata } from './model'
 import { mapView } from './views'
+import { indexStatement, type Definition } from './source'
 import { attachStatement, procedureStatements } from './procedures'
+import { linkCalls, type ProcedureVariables } from './pgProcedure'
 
 export type ScanResult = {
   graph: Supplement
+  definitions: Map<string, Definition | null>
   views: number
   mapped: number
   procedures: number
@@ -18,22 +21,48 @@ export type ScanResult = {
 }
 type Progress = (stage: string, current: number, total: number) => void
 
+// Ordinary views must pass the viewDefinition visibility check. Only
+// catalog-confirmed materialized views can use the desktop DDL reader.
+export async function readView(
+  target: Pick<Target, 'id' | 'db' | 'kind'>,
+  table: Table,
+  materialized: boolean,
+) {
+  const { id, db, kind } = target
+  const path = [table.schema, table.name].map((name) => quoted(kind, name)).join('.')
+  const prefix = 'CREATE ' + (materialized ? 'MATERIALIZED ' : '') + 'VIEW ' + path + ' AS\n'
+  let body: string | null
+  if (materialized) {
+    const ddl = await run<string>(id, db, { action: 'ddl', table })
+    body = ddl.startsWith(prefix) ? ddl.slice(prefix.length) : null
+  } else body = await run<string | null>(id, db, { action: 'viewDefinition', table })
+  if (!body?.trim() || body.length > 250000) return
+  return { prefix, body: body.replace(/\r\n?/g, '\n') }
+}
+
 // Read the catalog independently of expansion, filtering and pagination in the tree.
 export async function scanDatabase(
-  target: Pick<Target, 'id' | 'db' | 'kind'>,
+  target: Pick<Target, 'id' | 'db' | 'kind'> & { schemas: string[] },
   signal: AbortSignal,
   progress: Progress,
 ): Promise<ScanResult> {
-  const { id, db, kind } = target
+  const { id, db, kind, schemas } = target
   const graph: Supplement = { nodes: [], edges: [], warnings: [] }
+  const definitions = new Map<string, Definition | null>()
   const objects = new Map<string, DiagramNode>()
   const views: { table: Table; materialized: boolean }[] = []
-  const procedures: { node: DiagramNode; table: Table; identity?: string }[] = []
+  const procedures: {
+    node: DiagramNode
+    table: Table
+    identity?: string
+    variables?: ProcedureVariables
+  }[] = []
   const pg = kind === 'postgres'
-  const schemas = pg ? (await run<string[][]>(id, db, { action: 'schemas' })).map(([s]) => s) : [db]
   const groups: (RelationGroup | 'procedures')[] = pg
     ? ['views', 'materialized', 'procedures']
     : ['views', 'procedures']
+  // Scope the catalog enumeration only. A view or procedure can still refer
+  // directly to objects in other schemas.
   for (const schema of schemas) {
     for (const group of groups) {
       for (let offset = 0; ; offset += pageSize) {
@@ -95,15 +124,6 @@ export async function scanDatabase(
     for (const source of sources) source.incompleteDownstream = true
     graph.warnings.push(objectName(node) + ' · ' + reason + '，仅表级')
   }
-  async function definition(table: Table, materialized: boolean) {
-    if (!materialized) return run<string | null>(id, db, { action: 'viewDefinition', table })
-    // PostgreSQL materialized views are absent from information_schema.views.
-    // The desktop DDL reader checks read access and emits this exact header.
-    const path = [table.schema, table.name].map((name) => quoted(kind, name)).join('.')
-    const prefix = 'CREATE MATERIALIZED VIEW ' + path + ' AS\n'
-    const ddl = await run<string>(id, db, { action: 'ddl', table })
-    return ddl.startsWith(prefix) ? ddl.slice(prefix.length) : null
-  }
   let mapped = 0
   const total = views.length + procedures.length
   for (let start = 0; start < views.length; start += 32) {
@@ -128,9 +148,15 @@ export async function scanDatabase(
         continue
       }
       signal.throwIfAborted()
-      const sql = await definition(table, materialized).catch(() => null)
-      if (sql && sql.length <= 250000) batch.push({ node, sources, sql })
-      else tableOnly(node, sources, '视图定义不可见或过长')
+      const view = await readView(target, table, materialized).catch(() => undefined)
+      if (view) {
+        const { prefix, body } = view
+        definitions.set(node.id, { sql: prefix + body, positions: [] })
+        batch.push({ node, sources, sql: body, offset: prefix.length })
+      } else {
+        definitions.set(node.id, null)
+        tableOnly(node, sources, '视图定义不可见或过长')
+      }
     }
     if (!batch.length) continue
     const parsed = await parseBatch(
@@ -139,13 +165,14 @@ export async function scanDatabase(
       signal,
     ).catch(() => null)
     signal.throwIfAborted()
-    for (const [i, { node, sources }] of batch.entries()) {
+    for (const [i, { node, sources, sql, offset }] of batch.entries()) {
       const result = parsed?.[i].result
-      if (result && mapView(node, sources, result)) mapped++
+      if (result && mapView(node, sources, result, true)) mapped++
       else {
         const detail = parsed ? (parsed[i].error ?? result?.warnings[0]) : '批量解析失败或超时'
         tableOnly(node, sources, [detail, '无法核对视图列'].filter(Boolean).join(' · '))
       }
+      indexStatement(definitions.get(node.id)!, kind, sql, offset, node, sources, result)
     }
   }
   for (const [i, { node, table, identity }] of procedures.entries()) {
@@ -162,36 +189,63 @@ export async function scanDatabase(
       graph.warnings.push(objectName(node) + ' · 存储过程定义不可见或过长')
       continue
     }
+    const doc: Definition = { sql: source.replace(/\r\n?/g, '\n'), positions: [] }
+    definitions.set(node.id, doc)
     try {
-      const { parts, warnings } = procedureStatements(source, kind)
-      const parsed = parts.length ? await parseBatch(parts, kind, signal) : []
-      for (const { result } of parsed) {
+      const offsets: number[] = []
+      const { parts, warnings, variables } = procedureStatements(doc.sql, kind, offsets)
+      procedures[i].variables = variables
+      const parsed = parts.length ? await parseBatch(parts, kind, signal, variables?.names) : []
+      for (const [index, { result }] of parsed.entries()) {
+        const step = variables?.before(index)
         // The routine's own schema does not determine the runtime search_path.
         if (pg && result?.nodes.some((n) => n.kind === 'table' && !n.schema)) {
           warnings.add('未限定模式的语句取决于 search_path，已跳过')
+          variables?.clear(step?.into)
           continue
         }
         if (result?.nodes.some((n) => n.database && n.database !== db)) {
           warnings.add('含跨库引用的语句已跳过')
+          variables?.clear(step?.into)
           continue
         }
-        if (!result || !(await attachStatement(graph, node, result, load)))
+        const firstField = node.fields.length
+        if (!(await attachStatement(graph, node, result, load, variables, step))) {
           warnings.add('部分语句或字段映射无法核对')
+        }
+        const refs = (result?.nodes ?? []).flatMap((n) => {
+          if (n.kind !== 'table' && n.kind !== 'view') return []
+          const input = objects.get(JSON.stringify([n.schema ?? n.database ?? table.schema, n.name]))
+          return input ? [input] : []
+        })
+        indexStatement(
+          doc,
+          kind,
+          parts[index],
+          offsets[index] ?? -1,
+          node,
+          [...new Set(refs)],
+          result,
+          firstField,
+        )
       }
-      if (!parts.length && !warnings.size) warnings.add('未识别到静态 SQL')
+      if (!parts.length && !warnings.size && !variables?.calls.length) warnings.add('未识别到静态 SQL')
       for (const warning of warnings) graph.warnings.push(objectName(node) + ' · ' + warning)
     } catch {
       graph.warnings.push(objectName(node) + ' · 存储过程解析失败或超时')
     }
   }
   signal.throwIfAborted()
+  if (pg) linkCalls(graph, procedures)
   graph.nodes = [...objects.values()].filter((n) => n.metadata || n.incompleteDownstream)
   const tables = graph.nodes.filter((n) => n.metadata?.kind === 'table').length
   const connected = new Set(graph.edges.flatMap((e) => [e.from, e.to]))
   const linked = procedures.filter(({ node }) => connected.has(node.id))
   for (const { node } of linked) graph.nodes.push(node)
+  for (const { node } of procedures) if (!connected.has(node.id)) definitions.delete(node.id)
   return {
     graph,
+    definitions,
     views: views.length,
     mapped,
     tables,

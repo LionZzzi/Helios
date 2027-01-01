@@ -1,6 +1,11 @@
 import type { LineageDialect, LineageResult } from './model'
 export type Parsed = { result?: LineageResult; error?: string }
-export function parseBatch(sql: string[], dialect: LineageDialect, signal: AbortSignal): Promise<Parsed[]> {
+export function parseBatch(
+  sql: string[],
+  dialect: LineageDialect,
+  signal: AbortSignal,
+  variables?: Set<string>,
+): Promise<Parsed[]> {
   if (signal.aborted) return Promise.resolve([])
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./parse.worker.ts', import.meta.url), { type: 'module' })
@@ -24,6 +29,6 @@ export function parseBatch(sql: string[], dialect: LineageDialect, signal: Abort
       resolve(data)
     }
     signal.addEventListener('abort', abort, { once: true })
-    worker.postMessage({ batch: sql, dialect })
+    worker.postMessage({ batch: sql, dialect, variables })
   })
 }

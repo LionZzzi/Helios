@@ -4,9 +4,24 @@ import { profiles, w } from '../work'
 import { enrich, type Supplement } from './enrich'
 import type { DiagramEdge, DiagramNode, LineageDialect, LineageResult } from './model'
 
-export function useLineage(databaseMode = false) {
+export function useLineage() {
   const objectMode = ref(false)
   const definitions = ref(false)
+  // Only editable text and its static result can outlive a connection.
+  type Draft = {
+    id: number
+    name: string
+    sql: string
+    dialect: LineageDialect
+    dirty: boolean
+    result?: LineageResult
+    selected: string
+  }
+  const saved = shallowRef<Draft[]>([])
+  const draftId = ref(1)
+  const draftName = ref('我的 SQL 草稿')
+  const dirty = ref(false)
+  let nextId = 1
   const sql = ref('')
   const dialect = ref<LineageDialect>('mysql')
   const result = shallowRef<LineageResult>()
@@ -129,17 +144,64 @@ export function useLineage(databaseMode = false) {
   watch(databases, (names) => {
     if (!names.includes(database.value)) database.value = names[0] ?? ''
   })
+  const drafts = computed(() =>
+    [...saved.value, { id: draftId.value, name: draftName.value }].sort((a, b) => a.id - b.id),
+  )
   watch(
-    // The two workspaces are kept alive independently. Only the SQL editor
-    // may consume a query or a single-object request from the tree.
-    () => (databaseMode ? null : w.lineageInput),
+    [dirty, saved],
+    () => {
+      w.lineageDirty = dirty.value || saved.value.some((d) => d.dirty)
+      w.lineageDraftDirty = dirty.value
+    },
+    { flush: 'sync' },
+  )
+  function activate(draft: Draft) {
+    if (draft.id === draftId.value) return
+    const old = {
+      id: draftId.value,
+      name: draftName.value,
+      sql: sql.value,
+      dialect: dialect.value,
+      dirty: dirty.value,
+      selected: selected.value,
+      result: objectMode.value ? undefined : result.value,
+    }
+    saved.value = [...saved.value.filter((d) => d.id !== draft.id), old]
+    invalidate()
+    draftId.value = draft.id
+    draftName.value = draft.name
+    sql.value = draft.sql
+    dialect.value = draft.dialect
+    dirty.value = draft.dirty
+    result.value = draft.result
+    selected.value = draft.selected
+  }
+  function openDraft(id: number) {
+    const draft = saved.value.find((d) => d.id === id)
+    if (draft) activate(draft)
+  }
+  function newDraft(text = '', title = '') {
+    const id = ++nextId
+    activate({
+      id,
+      name: title ? title + ' · 草稿 ' + id : 'SQL 草稿 ' + id,
+      sql: text,
+      dialect: profile.value?.kind ?? dialect.value,
+      dirty: !!text,
+      selected: '',
+    })
+    if (text) analyzeSql()
+  }
+  watch(
+    () => w.lineageInput,
     (input) => {
       if (!input) return
       const { source } = input
+      draftName.value = 'SQL 草稿 ' + draftId.value
       sql.value = source.mode === 'dependencies' ? '' : source.sql
       dialect.value = input.dialect
       if (w.online.has(input.id)) setConnection(input.id, input.db, input.schema)
-      w.lineageDirty = false
+      dirty.value = false
       w.lineageInput = null
       // Never follow a fallback connection or database if the tree target disappeared.
       const sameTarget = profile.value?.id === input.id && database.value === input.db
@@ -165,7 +227,7 @@ export function useLineage(databaseMode = false) {
   function clearInput() {
     invalidate()
     sql.value = ''
-    w.lineageDirty = false
+    dirty.value = false
   }
   async function supplementFromDatabase(treeView?: DiagramNode) {
     const active = profile.value
@@ -200,11 +262,16 @@ export function useLineage(databaseMode = false) {
     invalidate()
     result.value = data
     selected.value = data.nodes.find((n) => n.kind === 'job')!.id
-    w.lineageDirty = false
+    dirty.value = false
   }
   onBeforeUnmount(invalidate)
   return {
     sql,
+    dirty,
+    drafts,
+    draftId,
+    openDraft,
+    newDraft,
     objectMode,
     definitions,
     loadRuns,

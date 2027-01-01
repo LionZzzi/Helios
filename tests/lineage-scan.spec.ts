@@ -50,8 +50,10 @@ test('右键数据库扫描未展开的视图，共享上游，直接查看字�
   await button(page, '字段 main.report.gross').click()
   await expect(canvas.locator('.field-row.linked code')).toHaveText(['total_amount', 'revenue', 'gross'])
   await page.reload()
-  await button(page, '血缘图谱').click()
-  await expect(page.getByText('连接数据库后查看血缘图谱')).toBeVisible()
+  await button(page, '血缘分析').click()
+  await expect(button(page, '扫描')).toBeDisabled()
+  await expect(page.getByLabel('SQL 来源').locator('option')).toHaveCount(1)
+  await expect(page.getByLabel('对象 SQL 定义')).toHaveCount(0)
   await expect(button(page, '图谱定位 main.monthly')).toHaveCount(0)
   expect(await page.pageErrors()).toEqual([])
 })
@@ -126,6 +128,110 @@ test('库名与别名所属库不一致时显示具体的未核对字段，保�
   await expect(canvas.locator('.wire')).toHaveCount(1)
   await button(page, '字段血缘').click()
   await expect(canvas.locator('.wire')).toHaveCount(0)
+})
+
+test('右键模式只扫描该模式的对象，保留跨模式来源，刷新后仍可切回全库', async ({ page }) => {
+  const catalogs = new Set<string>()
+  await connectTestSession(
+    page,
+    (r) => {
+      if (r.action === 'schemas') return [['sales'], ['reports']]
+      if (r.action === 'objects' || r.action === 'browse') {
+        catalogs.add(r.schema)
+        return r.group === 'views' ? [['daily', 'VIEW']] : []
+      }
+      if (r.action === 'viewDefinition') return 'SELECT amount FROM sales.orders'
+      if (r.action === 'lineageMetadata')
+        return r.table.name === 'orders'
+          ? { kind: 'table', columns: cols('amount'), dependencies: [] }
+          : { kind: 'view', columns: cols('amount'), dependencies: [{ schema: 'sales', name: 'orders' }] }
+      throw Error(r.action)
+    },
+    'postgres',
+  )
+  await page.locator('.tree').getByText('reports', { exact: true }).click({ button: 'right' })
+  await button(page, '模式血缘扫描').click({ timeout: 3000 })
+  await expect(button(page, '血缘分析')).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('region', { name: '数据库血缘图谱' })).toBeVisible()
+  await button(page, '扫描').click()
+  const scope = page.getByRole('combobox', { name: '扫描模式' })
+  await expect(scope).toHaveValue('reports')
+  await expect(button(page, 'reports.daily')).toBeVisible()
+  await expect(button(page, 'sales.orders')).toBeVisible()
+  await expect(button(page, 'sales.daily')).toHaveCount(0)
+  await button(page, '刷新图谱').click()
+  await expect(button(page, '刷新图谱')).toBeVisible()
+  expect([...catalogs]).toEqual(['reports'])
+  await button(page, '扫描').click()
+  await scope.selectOption('')
+  await expect(page.getByLabel('血缘画布')).toHaveCount(0)
+  await button(page, '全库血缘扫描').click()
+  await expect(button(page, 'sales.daily')).toBeVisible()
+  await expect(button(page, 'reports.daily')).toBeVisible()
+  await button(page, '扫描').click()
+  await scope.selectOption('sales')
+  await button(page, '模式血缘扫描').click()
+  await expect(button(page, 'sales.daily')).toBeVisible()
+  await expect(button(page, 'reports.daily')).toHaveCount(0)
+  await button(page, '数据库连接').click()
+  await scan(page)
+  await button(page, '扫描').click()
+  await expect(scope).toHaveValue('')
+  await expect(button(page, 'reports.daily')).toBeVisible()
+})
+
+test('模式失效时保留原目标并提示，不会自动扫描其他模式', async ({ page }) => {
+  let dropped = false
+  const catalogs: string[] = []
+  await connectTestSession(
+    page,
+    (r) => {
+      if (r.action === 'schemas') return dropped ? [['public']] : [['public'], ['reports']]
+      if (r.action === 'objects' || r.action === 'browse') {
+        catalogs.push(r.schema)
+        return []
+      }
+      throw Error(r.action)
+    },
+    'postgres',
+  )
+  await page.locator('.tree').getByText('reports', { exact: true }).click({ button: 'right' })
+  dropped = true
+  await button(page, '模式血缘扫描').click()
+  await expect(page.getByText('所选模式已不可用，请重新选择。')).toBeVisible()
+  await button(page, '扫描').click()
+  await expect(page.getByRole('combobox', { name: '扫描模式' })).toHaveValue('reports')
+  expect(catalogs).toEqual([])
+})
+
+test('模式列表读取失败可单独重试，恢复后可选择模式，重新打开菜单无需重读目录', async ({ page }) => {
+  let fail = false
+  let reads = 0
+  await connectTestSession(
+    page,
+    (r) => {
+      if (r.action !== 'schemas') throw Error(r.action)
+      reads++
+      if (fail) throw Error('目录暂时不可用')
+      return [['public'], ['reports']]
+    },
+    'postgres',
+  )
+  await page.locator('.tree').getByText('reports', { exact: true }).waitFor()
+  fail = true
+  await button(page, '血缘分析').click()
+  const menu = button(page, '扫描')
+  await menu.click()
+  await expect(page.getByRole('alert')).toContainText('无法读取模式列表')
+  fail = false
+  await button(page, '重新加载模式').click()
+  const scope = page.getByRole('combobox', { name: '扫描模式' })
+  await scope.selectOption('reports')
+  const before = reads
+  await page.keyboard.press('Escape')
+  await menu.click()
+  await expect(scope).toHaveValue('reports')
+  expect(reads).toBe(before)
 })
 
 test('PostgreSQL 扫描所有可见模式，跨模式同名表互不混淆，无定义时保留物化视图的目录依赖', async ({
@@ -376,6 +482,7 @@ test('翻过目录首屏的 200 个视图，共享基表只读取一次，扫描
   expect(reads).toHaveLength(202)
   await expect(workspace).toContainText('201 个视图')
   await expect(workspace).toContainText('1 张关联表')
+  await button(page, '搜索血缘').click()
   await page.getByLabel('搜索图谱对象和字段').fill('v_201')
   await button(page, '图谱定位 main.v_201').click()
   await expect(button(page, 'main.customers')).toBeVisible()
@@ -401,6 +508,7 @@ test('取消时丢弃迟到的目录响应，不写入来源，空库可以重�
   const workspace = await scan(page)
   await expect.poll(() => reads).toEqual(['lineageMetadata'])
   await button(page, '取消扫描').click()
+  await button(page, '扫描').click()
   await expect(button(page, '全库血缘扫描')).toBeVisible()
   empty = true
   finish()

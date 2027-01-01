@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { Activity, Database, Network, Waypoints } from '@lucide/vue'
+import { Activity, Database, Network } from '@lucide/vue'
 import { w, sidebarOpen, toggleSidebar } from '../work'
 import { prefs, shortcutTitle } from '../preferences'
 import { ariaShortcut } from '../shortcuts'
@@ -48,16 +48,6 @@ watch(sidebarOpen, (visible) => {
       @click="w.module = 'lineage'"
     >
       <Network aria-hidden="true" />
-    </button>
-    <button
-      type="button"
-      class="module"
-      aria-label="血缘图谱"
-      title="血缘图谱"
-      :aria-current="w.module === 'graph' ? 'page' : undefined"
-      @click="w.module = 'graph'"
-    >
-      <Waypoints aria-hidden="true" />
     </button>
     <button type="button" class="module" aria-label="监控" title="监控 · 规划中" disabled>
       <Activity aria-hidden="true" />

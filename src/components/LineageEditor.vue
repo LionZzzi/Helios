@@ -15,7 +15,7 @@ import { bracketMatching, syntaxHighlighting } from '@codemirror/language'
 import { sqlTheme } from '../sqlTheme'
 import type { LineageDialect, SqlRange } from '../lineage/model'
 
-const props = defineProps<{ dialect: LineageDialect; highlight?: SqlRange }>()
+const props = defineProps<{ dialect: LineageDialect; highlight?: SqlRange; readonly?: boolean }>()
 const emit = defineEmits<{ analyze: []; edit: []; locate: [pos: number]; preview: [pos?: number] }>()
 const text = defineModel<string>({ required: true })
 const root = ref<HTMLDivElement>()
@@ -39,7 +39,7 @@ watch(
   (range) => mark(range),
   { flush: 'post' },
 )
-defineExpose({ mark })
+defineExpose({ mark, focus: () => view?.focus() })
 const language = () => sql({ dialect: props.dialect === 'postgres' ? PostgreSQL : MySQL })
 let view: EditorView
 
@@ -49,7 +49,13 @@ onMounted(() => {
     state: EditorState.create({
       doc: text.value,
       extensions: [
-        EditorView.contentAttributes.of({ 'aria-label': '血缘 SQL', spellcheck: 'false' }),
+        EditorState.readOnly.of(!!props.readonly),
+        EditorView.editable.of(!props.readonly),
+        EditorView.contentAttributes.of({
+          'aria-label': props.readonly ? '对象 SQL 定义' : '血缘 SQL',
+          spellcheck: 'false',
+          ...(props.readonly ? { tabindex: '0', 'aria-readonly': 'true' } : {}),
+        }),
         placeholder('粘贴或输入 SQL…'),
         lineNumbers(),
         marks.of([]),
@@ -76,7 +82,7 @@ onMounted(() => {
           {
             key: 'Mod-Enter',
             run: () => {
-              emit('analyze')
+              if (!props.readonly) emit('analyze')
               return true
             },
           },
@@ -92,6 +98,7 @@ onMounted(() => {
       ],
     }),
   })
+  if (props.highlight) mark(props.highlight)
 })
 watch(
   () => props.dialect,
@@ -105,7 +112,7 @@ watch(text, (value) => {
     scrollIntoView: true,
   })
 })
-onActivated(() => view.requestMeasure())
+onActivated(() => view?.requestMeasure())
 onBeforeUnmount(() => view.destroy())
 </script>
 

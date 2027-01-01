@@ -618,9 +618,9 @@ function pathOf(p: Profile, n: Node) {
 function definition(profile: Profile, n: Node) {
   w.panel = { profile, db: n.db, table: { name: n.label, schema: n.schema } }
 }
-function scanDatabase(p: Profile, { db }: Node) {
-  w.lineageScan = { id: p.id, db }
-  w.module = 'graph'
+function scanDatabase(p: Profile, n: Node) {
+  w.lineageScan = { id: p.id, db: n.db, schema: n.kind === 'schema' ? n.schema : undefined }
+  w.module = 'lineage'
 }
 function showEr(p: Profile, n: Node) {
   openEr(p.id, n.db, { schema: n.schema, table: n.kind === 'table' ? n.label : undefined })
@@ -1028,9 +1028,9 @@ function lineage(p: Profile, n: Node, dependencies = false) {
             <Workflow />
             查看 ER 图
           </button>
-          <button v-if="menu.n.kind === 'database'" @click="scanDatabase(menu.p, menu.n)">
+          <button v-if="['database', 'schema'].includes(menu.n.kind)" @click="scanDatabase(menu.p, menu.n)">
             <Network />
-            全库血缘扫描
+            {{ menu.n.kind === 'schema' ? '模式血缘扫描' : '全库血缘扫描' }}
           </button>
           <button v-if="isRelation(menu.n)" @click="exporting = { p: menu.p, n: menu.n, data: true }">
             <Download />

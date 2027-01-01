@@ -57,7 +57,7 @@ const emit = defineEmits<{
   select: [id: string, row?: FieldRow]
   browse: [id: string]
   preview: [row?: FieldRow]
-  edge: [id: string, row?: FieldRow]
+  edge: [id: string, row: FieldRow | undefined, from: string, source?: FieldRow]
   depth: [value: number]
   jump: [row: FieldRow, direction: Direction]
   revealCtes: [ids: string[]]
@@ -531,7 +531,7 @@ watch(
             { touching: inspecting && (edge.source === preview || edge.target === preview) },
           ]"
         >
-          <path class="wire-hit" :d @pointerdown.stop @click.stop="emit('edge', edge.to, edge.target)">
+          <path class="wire-hit" :d @pointerdown.stop @click.stop="emit('edge', edge.to, edge.target, edge.from, edge.source)">
             <title>
               {{ evidenceFor(evidenceIndex, edge) }} ·
               {{

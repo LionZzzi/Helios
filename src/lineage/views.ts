@@ -1,9 +1,14 @@
-import type { DiagramNode, LineageResult, FieldSource, Condition } from './model'
+import type { DiagramNode, LineageResult, LineageField, FieldSource, Condition } from './model'
 import { fieldGraph } from './fields'
 
 // View column aliases can be specified outside the SELECT. Bind by ordinal
 // only after all source objects, projected names and arity have been checked.
-export function mapView(view: DiagramNode, sources: DiagramNode[], result: LineageResult) {
+export function mapView(
+  view: DiagramNode,
+  sources: DiagramNode[],
+  result: LineageResult,
+  keepPositions = false,
+) {
   if (!view.metadata || view.write || result.warnings.length || result.statements?.length !== 1)
     return false
   const output = result.nodes.find((n) => n.kind === 'result')
@@ -21,8 +26,9 @@ export function mapView(view: DiagramNode, sources: DiagramNode[], result: Linea
   })
   if (nodes.some((n) => n.kind === 'table' && !physical.has(n.id))) return false
   const mapped = projectColumns(nodes, physical, output, view.metadata.columns)
-  if (!mapped) return false
-  for (const column of mapped) column.ranges = view.fields.find((f) => f.name === column.name)?.ranges
+  if (!mapped?.every((field) => !!field)) return false
+  if (!keepPositions)
+    for (const column of mapped) column.ranges = view.fields.find((f) => f.name === column.name)?.ranges
   // Retain explicit SQL references missing from the catalog as unresolved.
   view.fields = [
     ...mapped,
@@ -43,17 +49,17 @@ export function projectColumns(
 ) {
   const graph = fieldGraph(nodes)
   const rows = graph.rows.get(output.id)!
-  if ((columns && rows.length !== columns.length) || rows.some((row) => row.pending || row.name === '*'))
-    return
-  const mapped: DiagramNode['fields'] = []
-  for (const [i, row] of rows.entries()) {
+  // Preserve ordinals even if an individual expression fails. Views require
+  // all columns, while a procedure can still report its other assignments.
+  if ((columns && rows.length !== columns.length) || rows.some((row) => row.name === '*')) return
+  return rows.map((row, i): LineageField | undefined => {
     const roots: FieldSource[] = []
     const seen = new Set([row])
     for (const current of seen) {
       if (current.issue || current.pending) return
       const origin = physical.get(current.nodeId)
       if (origin) {
-        if (!current.column) return
+        if (!current.column && origin.kind !== 'procedure') return
         roots.push({ nodeId: origin.id, column: current.name })
       } else for (const parent of graph.up.get(current) ?? []) seen.add(parent)
     }
@@ -71,19 +77,19 @@ export function projectColumns(
       const inputs = new Set([influence.source])
       for (const input of inputs) {
         const origin = physical.get(input.nodeId)
-        if (origin && input.column)
+        if (origin && (input.column || origin.kind === 'procedure'))
           conditions.push({ nodeId: origin.id, column: input.name, role: influence.condition.role })
         for (const parent of graph.up.get(input) ?? []) inputs.add(parent)
       }
     }
-    mapped.push({
+    return {
       name,
       sources: roots,
       conditions,
       direct,
+      ranges: field.ranges,
       expression: row.expanded ? row.name : field.expression,
       transformation: field.transformation,
-    })
-  }
-  return mapped
+    }
+  })
 }

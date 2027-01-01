@@ -58,6 +58,9 @@ export function* tableTerms(tokens: Part[], editing: number) {
   let inList = false
   for (let i = 0; i < tokens.length; i++) {
     const { word } = tokens[i]
+    // These words are operators or locking clauses here, not table introducers.
+    if (word === 'FROM' && tokens[i - 1]?.word === 'DISTINCT') continue
+    if (word === 'UPDATE' && ['FOR', 'KEY', 'DO', 'DUPLICATE'].includes(tokens[i - 1]?.word)) continue
     if (boundaries.has(word)) inList = false
     if (!introducers.has(word) && !(inList && word === ',')) continue
     inList = true
@@ -70,6 +73,8 @@ export function* tableTerms(tokens: Part[], editing: number) {
     if (!token || boundaries.has(token.word) || joins.has(token.word)) continue
     if (!token.name && !token.items) continue
     next++
+    const call = !!token.name && !!tokens[next]?.items && word !== 'INTO'
+    if (call) next++
     if (tokens[next]?.word === 'AS') next++
     const aliasPart = tokens[next]
     const alias =
@@ -79,7 +84,14 @@ export function* tableTerms(tokens: Part[], editing: number) {
       !joins.has(aliasPart.word)
         ? aliasPart.name
         : undefined
-    yield { namespace, token, alias, columns: tokens[next + 1]?.items }
+    yield {
+      namespace,
+      token,
+      call,
+      alias,
+      aliasToken: alias ? aliasPart : undefined,
+      columns: tokens[next + 1]?.items,
+    }
     i = next - 1
   }
 }
