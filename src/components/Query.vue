@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import {
   EditorView,
   keymap,
@@ -79,10 +79,10 @@ import { prefs, queryRules, shortcutTitle } from '../preferences'
 import QueryParameters from './QueryParameters.vue'
 import ParameterRules from './ParameterRules.vue'
 import { queryResult, copyResult, rowCount, type Result } from '../queryResults'
-import DataGrid from './DataGrid.vue'
 import Engine from './Engine.vue'
 import Modal from './Modal.vue'
 
+const DataGrid = defineAsyncComponent(() => import('./DataGrid.vue'))
 const props = defineProps<{ tab: Tab }>()
 type PlanRequest = { source: string; sql: string; analyze: boolean; parameters?: QueryParameter[] }
 const t = props.tab
@@ -408,7 +408,7 @@ async function execute(mode: 'current' | 'all' | PlanRequest = 'current') {
     })
     omitted.value = 'sets' in data ? (data.omitted ?? 0) : 0
     const sets = 'sets' in data ? data.sets : [data]
-    results.value = sets.map((g) => queryResult(g, t, text))
+    results.value = sets.map((g, i) => queryResult(g, t, text, i))
     plan.value = explanation && { ...explanation, parameters }
     showPlan.value = !!explanation
     planExpanded.value = false

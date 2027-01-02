@@ -26,7 +26,6 @@ import Sidebar from './components/Sidebar.vue'
 import Library from './components/Library.vue'
 import DdlPanel from './components/DdlPanel.vue'
 import Query from './components/Query.vue'
-import DataGrid from './components/DataGrid.vue'
 import StructureEditor from './components/StructureEditor.vue'
 import AccessPanel from './components/AccessPanel.vue'
 import Modal from './components/Modal.vue'
@@ -61,7 +60,7 @@ const inDatabase = computed(() => w.module === 'database')
 const tabViews = {
   settings: defineAsyncComponent(() => import('./components/SettingsPage.vue')),
   query: Query,
-  table: DataGrid,
+  table: defineAsyncComponent(() => import('./components/DataGrid.vue')),
   structure: StructureEditor,
   access: AccessPanel,
   er: ErDiagram,

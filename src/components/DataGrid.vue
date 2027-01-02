@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { shallowRef, computed, reactive, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
   ArrowDown,
   ArrowUp,
@@ -10,6 +10,12 @@ import {
   ChevronsLeft,
   ClipboardPaste,
   Columns3,
+  ChevronDown,
+  Pin,
+  PinOff,
+  Eye,
+  EyeOff,
+  MoveHorizontal,
   Copy,
   Filter as FilterIcon,
   Info,
@@ -44,8 +50,15 @@ import { pageKey, tableDefault, prefs, pageSizes } from '../preferences'
 import type { Cell, Change, Column, Grid, Row, Tab } from '../types'
 import { describeFilter, type Filter } from '../gridFilter'
 import ExportGrid from './ExportGrid.vue'
+import GridComparison from './GridComparison.vue'
+import GridColumns from './GridColumns.vue'
+import SelectionStats from './SelectionStats.vue'
 import ResultControls from './ResultControls.vue'
 import type { Result } from '../queryResults'
+import { useGridLayout } from '../grid/layout'
+import { useColumnDrag } from '../grid/drag'
+import { useGridSelection } from '../grid/selection'
+import { compareRows, selectionText, type Source } from '../grid/read'
 import { useResultWindow } from '../resultWindow'
 import Fold from './Fold.vue'
 import GridFilter from './GridFilter.vue'
@@ -73,20 +86,84 @@ const error = ref(''),
 const filter = ref<Filter | null>(null)
 const filterText = computed(() => filter.value && describeFilter(filter.value))
 const whereButton = ref<HTMLButtonElement>()
-const selected = ref<{ r: number; c: number }>(),
-  editing = ref<{ r: number; c: number; expanded: boolean }>(),
+const editing = ref<{ r: number; c: number; expanded: boolean }>(),
   input = ref('')
 const preview = ref(false),
   filtering = ref(false)
 const scroller = ref<HTMLElement>()
 const drafts = reactive(new Map<number, Change>())
+const pending = computed(() => Array.from(drafts.entries()))
 const added = ref<number[]>([])
-const widths = reactive<Record<number, number>>({})
-const pick = computed(() => selected.value)
+const layout = useGridLayout(t, grid, cols)
+const { order, state } = layout
+const { ghost, begin } = useColumnDrag(scroller, layout.move, selectColumn)
+const managing = ref(false)
+const displayed = computed(() => {
+  let offset = batch.value ? 72 : 48
+  return order.value.map((c) => {
+    const w = width(c, cols.value[c])
+    // Keep the right side scrollable when a saved layout is opened in a narrower tab.
+    const pinned = state.value.pins.includes(c) && offset + w <= viewportWidth.value - 96
+    const style = pinned ? { left: offset + 'px' } : undefined
+    offset += w
+    return { c, col: cols.value[c], width: w, pinned, style }
+  })
+})
+const length = computed(
+  () => props.result?.batch?.loaded ?? (grid.value?.rows.length ?? 0) + added.value.length,
+)
+function position(r: number) {
+  return r < 0 ? added.value.indexOf(r) : r + added.value.length
+}
+function rowId(index: number) {
+  return added.value[index] ?? index - added.value.length
+}
+const range = useGridSelection(scroller, order, length)
+const { selection, rowSelected, contains, count: cellCount, rows: rowCount } = range
+const pick = computed(() => {
+  const point = selection.value?.focus
+  return point && { r: rowId(point.r), c: point.c }
+})
+const source = computed<Source>(() => {
+  // Draft values are read lazily by the local scan.
+  void pending.value
+
+  return {
+    grid: grid.value!,
+    bands: range.bands.value,
+    columns: range.columns.value,
+    local: (r, c) => value(rowId(r), c),
+  }
+})
 const rowHeader = -1
+function selectColumn(c: number, e: MouseEvent) {
+  const previous = selection.value
+  const same = previous?.mode === 'columns'
+  const focus = { r: 0, c }
+  const extend = same && e.shiftKey
+  const merge = same && (extend || e.metaKey || e.ctrlKey)
+  range.change(
+    'columns',
+    extend ? previous.focus : focus,
+    focus,
+    merge ? previous.bands : [],
+    merge && !extend && range.columns.value.includes(c),
+  )
+  scroller.value?.focus({ preventScroll: true })
+}
+function selectAll() {
+  if (!length.value) return
+  range.change('all', { r: 0, c: order.value[0] }, { r: 0, c: order.value[0] })
+  scroller.value?.focus({ preventScroll: true })
+}
+const singleRow = computed(
+  () => rowCount.value === 1 && (selection.value?.mode === 'rows' || selection.value?.mode === 'cells'),
+)
+const multipleRows = computed(() => selection.value?.mode === 'rows' && rowCount.value > 1)
 const canPasteRow = computed(
   () =>
     editable.value &&
+    singleRow.value &&
     copiedRow.value?.tabKey === t.key &&
     pick.value &&
     drafts.get(pick.value.r)?.kind === 'insert',
@@ -99,39 +176,115 @@ const {
   row: resultRow,
   scroll: scrollResults,
   reveal,
+  viewportWidth,
 } = useResultWindow(
   () => props.result,
   scroller,
-  () => selected.value?.r,
+  () => pick.value?.r,
 )
 const visible = computed(() =>
   batch.value ? indices.value : [...added.value, ...(grid.value?.rows.map((_, i) => i) ?? [])],
 )
 const readonly = computed(() => (profile.value?.readOnly ? '只读连接' : grid.value?.reason))
 const detail = ref<{ raw: string; text: string }>()
-const contextMenu = ref<{ x: number; y: number; r: number; c: number }>()
-function showMenu(e: MouseEvent, r: number, c: number) {
-  selected.value = { r, c }
-  contextMenu.value = {
-    x: Math.min(window.innerWidth - 182, e.clientX),
-    y: Math.max(3, Math.min(window.innerHeight - 270, e.clientY)),
-    r,
-    c,
+const contextMenu = ref<{ x: number; y: number; r: number; c: number; header?: boolean }>()
+const menuRef = ref<HTMLElement>()
+const selectedColumns = range.columns
+const allPinned = computed(() => selectedColumns.value.every((c) => state.value.pins.includes(c)))
+function placeMenu(e: MouseEvent, r: number, c: number, header = false) {
+  scroller.value?.focus({ preventScroll: true })
+  contextMenu.value = { x: e.clientX, y: e.clientY, r, c, header }
+  nextTick(() => {
+    const menu = menuRef.value,
+      position = contextMenu.value
+    if (!menu || !position) return
+    position.x = Math.max(4, Math.min(window.innerWidth - menu.offsetWidth - 5, position.x))
+    position.y = Math.max(4, Math.min(window.innerHeight - menu.offsetHeight - 5, position.y))
+  })
+}
+function headerMenu(e: MouseEvent, c: number) {
+  if (selection.value?.mode !== 'columns' || !selectedColumns.value.includes(c)) selectColumn(c, e)
+  placeMenu(e, 0, c, true)
+}
+function menuSort(descending: boolean) {
+  const c = contextMenu.value!.c
+  reload(() => {
+    sort.value = cols.value[c].name
+    desc.value = descending
+    page.value = 1
+  })
+}
+function copyNames(metadata = false) {
+  const text = selectedColumns.value
+    .map((c) => {
+      const col = cols.value[c]
+      return metadata ? [col.name, col.ty, col.comment ?? ''].join('\t') : col.name
+    })
+    .join(metadata ? '\n' : ', ')
+  void copy(text)
+}
+function fit(columns: number[]) {
+  for (const c of columns) delete state.value.widths[c]
+  layout.save()
+}
+function closeMenu(e: KeyboardEvent) {
+  if (e.key === 'Escape' && contextMenu.value) {
+    e.preventDefault()
+    hideMenu()
+    scroller.value?.focus()
   }
 }
-function hideMenu() {
+function showMenu(e: MouseEvent, r: number, c: number) {
+  if (c === rowHeader ? !rowSelected(position(r)) : !contains(position(r), c)) range.single(position(r), c)
+  placeMenu(e, r, c)
+}
+const comparison = shallowRef<{ source: Source; same: Set<number> }>()
+const comparing = ref(false)
+const canCompare = computed(
+  () => rowCount.value >= 2 && (selection.value?.mode === 'rows' || selection.value?.mode === 'cells'),
+)
+function comparisonLabel(index: number) {
+  const id = rowId(index)
+  return id < 0 ? '新增行 ' + -id : '第 ' + rowNum(id) + ' 行'
+}
+async function compare(hideSame = false) {
+  if (comparing.value || rowCount.value < 2) return
+  comparing.value = true
+  const snapshot = source.value
+  const data = { ...snapshot, columns: order.value }
+  const cancelled = () => source.value !== snapshot
+  try {
+    const same = await compareRows(data, cancelled)
+    if (cancelled()) return
+    if (hideSame) {
+      if (same.size === 0) notify('没有相同值列')
+      else if (same.size === data.columns.length) notify('所选行的可见字段全部相同')
+      else layout.hide([...same])
+    } else comparison.value = { source: data, same }
+  } catch (e) {
+    if (!cancelled()) notify(message(e), true)
+  } finally {
+    comparing.value = false
+  }
+}
+watch(source, () => (comparison.value = undefined))
+function hideMenu(event?: MouseEvent) {
+  if (event && menuRef.value && event.composedPath().includes(menuRef.value))
+    scroller.value?.focus({ preventScroll: true })
   contextMenu.value = undefined
 }
 onMounted(() => {
+  window.addEventListener('keydown', closeMenu, true)
   window.addEventListener('click', hideMenu)
   window.addEventListener('contextmenu', hideMenu, true)
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', closeMenu, true)
   window.removeEventListener('click', hideMenu)
   window.removeEventListener('contextmenu', hideMenu, true)
 })
 function cellDetail(r: number, c: number) {
-  selected.value = { r, c }
+  range.single(position(r), c)
   const v = value(r, c)
   const raw = v ?? display(v)
   let text = raw
@@ -144,7 +297,7 @@ function cellDetail(r: number, c: number) {
   detail.value = { raw, text }
 }
 function filterSelection() {
-  const v = pick.value
+  const v = contextMenu.value
   if (!v) return
   const data = value(v.r, v.c)
   setFilter({
@@ -152,7 +305,6 @@ function filterSelection() {
     conditions: [{ column: cols.value[v.c].name, op: data === null ? 'null' : 'eq', value: data ?? '' }],
   })
 }
-const pending = computed(() => Array.from(drafts.entries()))
 const showPageSettings = ref(false)
 function showDefaults() {
   showPageSettings.value = false
@@ -189,7 +341,7 @@ function record(r: number, change?: Change) {
 }
 function reset() {
   editing.value = undefined
-  selected.value = undefined
+  range.clear()
   drafts.clear()
   added.value = []
   t.dirty = false
@@ -205,7 +357,7 @@ async function load(nextFilter?: Filter | null) {
   if (!table || t.busy || !w.online.has(t.id)) return
   t.busy = true
   error.value = ''
-  selected.value = undefined
+  range.clear()
   const start = performance.now()
   try {
     loaded.value = await run<Grid>(t.id, t.db, {
@@ -279,7 +431,12 @@ function closeFilter() {
 function canEdit(r: number, c: number) {
   const col = cols.value[c]
   return (
-    editable.value && !!col && !col.generated && !(r >= 0 && col.pk) && drafts.get(r)?.kind !== 'delete'
+    editable.value &&
+    (r < 0 ? drafts.has(r) : r < loaded.value!.rows.length) &&
+    !!col &&
+    !col.generated &&
+    !(r >= 0 && col.pk) &&
+    drafts.get(r)?.kind !== 'delete'
   )
 }
 async function edit(r: number, c: number) {
@@ -288,7 +445,7 @@ async function edit(r: number, c: number) {
     else if (grid.value?.reason) notify(grid.value.reason)
     return
   }
-  selected.value = { r, c }
+  range.single(position(r), c)
   input.value = value(r, c) ?? ''
   editing.value = { r, c, expanded: needsExpandedCell(input.value) }
   if (editing.value.expanded) return
@@ -319,8 +476,8 @@ async function insert() {
   const r = --nextId
   added.value.unshift(r)
   record(r, { kind: 'insert', values: {} })
-  const c = cols.value.findIndex((col) => !col.generated)
-  selected.value = { r, c: Math.max(c, 0) }
+  const c = order.value.find((c) => !cols.value[c].generated) ?? order.value[0]
+  range.single(0, Math.max(c, 0))
   await nextTick()
   scroller.value?.focus({ preventScroll: true })
   if (scroller.value) scroller.value.scrollTop = 0
@@ -330,7 +487,7 @@ async function remove(r: number) {
   if (r < 0) {
     added.value = added.value.filter((i) => i !== r)
     record(r)
-    selected.value = undefined
+    range.clear()
   } else if (drafts.get(r)?.kind === 'delete') record(r)
   else {
     const original = grid.value
@@ -367,29 +524,55 @@ function cellPreview(v: Cell | undefined) {
   return text.split(/[\r\n]/).find((line) => /\S/.test(line)) ?? ''
 }
 function width(c: number, i: Column) {
-  if (widths[c]) return widths[c]
+  if (state.value.widths[c]) return state.value.widths[c]
   const len = (s: string) => s.replace(/[^\x00-\xff]/g, 'xx').length
   const cellLengths = grid.value?.rows.slice(0, 30).map((r) => len(cellPreview(r[c]))) ?? []
-  return Math.min(290, Math.max(94, len(i.name) * 8 + 50, Math.max(...cellLengths) * 7.6 + 30))
+  const header = len(i.name) * 8 + (table ? 62 : 46) + (i.pk ? 15 : 0)
+  return Math.min(290, Math.max(94, header, Math.max(...cellLengths) * 7.6 + 30))
 }
 function drag(e: PointerEvent, c: number, col: Column) {
   const start = width(c, col)
-  resize(e, (dx) => (widths[c] = Math.max(64, start + dx)))
+  resize(e, (dx) => (state.value.widths[c] = Math.min(1600, Math.max(64, start + dx))), layout.save)
 }
-function copyCell() {
-  const s = pick.value
+function copyCell(s = pick.value) {
   if (!s || s.c === rowHeader) return
   if (batch.value && !resultRow(s.r)) return notify('数据加载中，请稍后再复制')
   void copy(value(s.r, s.c) ?? 'NULL')
 }
-function copyRow() {
-  if (!pick.value) return
-  const { r } = pick.value
+async function copySelection(headers = false) {
+  if (!pick.value || !grid.value) return
+  if (!cellCount.value && selection.value?.mode === 'columns') return copyNames()
+  if (!headers && selection.value?.mode === 'rows' && rowCount.value === 1) return copyRow()
+  if (!headers && selection.value?.mode === 'cells' && cellCount.value === 1) return copyCell()
+  const data = source.value
+  try {
+    const text = selectionText(data, headers)
+    if (data.grid.batch && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+      // WebKit needs the write request during the user's gesture. Filling the
+      // item can wait for later batches to arrive from the local result cache.
+      copiedRow.value = undefined
+      const blob = text.then((value) => {
+        if (grid.value !== data.grid) throw Error('查询结果已更新，请重新选择')
+        return new Blob([value], { type: 'text/plain' })
+      })
+      const item = new ClipboardItem({ 'text/plain': blob })
+      await Promise.all([blob, navigator.clipboard.write([item])])
+      notify('已复制')
+    } else {
+      const ready = await text
+      if (grid.value === data.grid) await copy(ready)
+    }
+  } catch (e) {
+    notify(message(e), true)
+  }
+}
+function copyRow(r = pick.value?.r) {
+  if (r === undefined) return
   if (batch.value && !resultRow(r)) return notify('数据加载中，请稍后再复制')
-  const cells = cols.value.map((_, c) => value(r, c))
+  const cells = order.value.map((c) => value(r, c))
   const text = cells.map((v) => (v === undefined ? 'DEFAULT' : (v ?? 'NULL'))).join('\t')
   const row = editable.value
-    ? { tabKey: t.key, fields: new Map(cols.value.map((col, c) => [col.name, cells[c]] as const)) }
+    ? { tabKey: t.key, fields: new Map(order.value.map((c, i) => [cols.value[c].name, cells[i]] as const)) }
     : undefined
   void copy(text, row)
 }
@@ -420,15 +603,30 @@ function pasteRow(event?: ClipboardEvent) {
   notify(missingKeys.length ? '已粘贴，提交前请填写主键 ' + missingKeys.join('、') : '已粘贴到新增行')
 }
 function onKey(e: KeyboardEvent) {
-  if (editing.value || !pick.value) return
+  if (
+    e.defaultPrevented ||
+    editing.value ||
+    (e.target instanceof HTMLElement && e.target.closest('button, input'))
+  )
+    return
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+    e.preventDefault()
+    selectAll()
+    return
+  }
+  if (!pick.value || !selection.value) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    range.clear()
+    return
+  }
   const { r, c } = pick.value
-  if (e.key === 'Enter' && editable.value && c !== rowHeader) {
+  if (e.key === 'Enter' && editable.value && selection.value.mode === 'cells' && cellCount.value === 1) {
     e.preventDefault()
     void edit(r, c)
-  } else if ((e.metaKey || e.ctrlKey) && e.key === 'c') {
+  } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
     e.preventDefault()
-    if (c === rowHeader) copyRow()
-    else copyCell()
+    void copySelection(e.shiftKey)
   } else if ((e.metaKey || e.ctrlKey) && e.key === 'v') {
     if (e.metaKey && canPasteRow.value && copiedRow.value?.clipboardText !== undefined) {
       // WebKit can dispatch native paste to a selection in a hidden SQL editor instead of the focused grid.
@@ -439,22 +637,18 @@ function onKey(e: KeyboardEvent) {
     pasteRow()
   } else if (e.key.startsWith('Arrow')) {
     e.preventDefault()
-    const i =
-      (batch.value ? r : visible.value.indexOf(r)) +
-      (e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0)
-    const j = c + (e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0)
-    if (
-      i >= 0 &&
-      i < (batch.value?.loaded ?? visible.value.length) &&
-      j >= rowHeader &&
-      j < cols.value.length
-    ) {
-      if (batch.value) reveal(i)
-      selected.value = { r: batch.value ? i : visible.value[i], c: j }
-      nextTick(() =>
-        scroller.value?.querySelector('td.sel')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
-      )
-    }
+    const i = position(r) + (e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0)
+    const j = order.value.indexOf(c) + (e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0)
+    if (i < 0 || i >= length.value || j < rowHeader || j >= order.value.length) return
+    const column = order.value[j] ?? rowHeader
+    const mode = column === rowHeader ? 'rows' : 'cells'
+    if (e.shiftKey && selection.value.mode === mode)
+      range.change(mode, selection.value.anchor, { r: i, c: column })
+    else range.single(i, column)
+    if (batch.value) reveal(i)
+    nextTick(() =>
+      scroller.value?.querySelector('td.cursor')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
+    )
   }
 }
 function summary(change: Change) {
@@ -495,8 +689,13 @@ async function commit() {
   }
   await load()
 }
+watch(
+  () => state.value.hidden,
+  () => range.clear(),
+)
 onMounted(load)
 onBeforeUnmount(() => {
+  range.clear()
   if (copiedRow.value?.tabKey === t.key) copiedRow.value = undefined
 })
 watch(
@@ -506,8 +705,7 @@ watch(
 watch(
   () => props.result,
   () => {
-    selected.value = undefined
-    Object.keys(widths).forEach((k) => delete widths[Number(k)])
+    range.clear()
   },
 )
 </script>
@@ -584,13 +782,13 @@ watch(
         </span>
         <template v-else>
           <button
-            aria-label="复制整行"
-            title="复制整行 (选中行号后按 ⌘C)"
-            :disabled="!pick || !editable"
-            @click="copyRow"
+            :aria-label="multipleRows ? '复制所选行' : '复制整行'"
+            :title="multipleRows ? '复制所选行 (⌘C)' : '复制整行 (选中行号后按 ⌘C)'"
+            :disabled="(!singleRow && !multipleRows) || !editable"
+            @click="multipleRows ? copySelection() : copyRow()"
           >
             <Copy />
-            <span class="row-label">复制整行</span>
+            <span class="row-label">{{ multipleRows ? '复制所选行' : '复制整行' }}</span>
           </button>
           <button :disabled="!editable" @click="insert">
             <Plus />
@@ -607,7 +805,7 @@ watch(
           </button>
           <button
             class="icon"
-            :disabled="!pick || !editable"
+            :disabled="!singleRow || !editable"
             :title="pick && drafts.get(pick.r)?.kind === 'delete' ? '撤销删除' : '删除行'"
             @click="pick && remove(pick.r)"
           >
@@ -663,27 +861,52 @@ watch(
         <table class="data" :class="{ results: !table, virtual: batch, unstriped: !prefs.stripes }">
           <colgroup>
             <col :style="{ width: batch ? '72px' : '48px' }" />
-            <col v-for="(col, c) in cols" :key="c" :style="{ width: width(c, col) + 'px' }" />
+            <col v-for="{ c, width: w } in displayed" :key="c" :style="{ width: w + 'px' }" />
           </colgroup>
           <thead>
             <tr>
-              <th>#</th>
+              <th title="全选当前数据" @click="selectAll">#</th>
               <th
-                v-for="(col, c) in cols"
+                v-for="{ col, c, style, pinned } in displayed"
+                :style="style"
                 :key="c"
-                :class="{ sortable: table }"
+                class="sortable"
+                :class="{
+                  pinned,
+                  moving: ghost?.from === c,
+                  target: ghost?.to === c && ghost.from !== c,
+                  after: ghost && order.indexOf(ghost.from) < order.indexOf(c),
+                }"
+                :data-col="c"
+                :aria-selected="selection?.mode === 'columns' && range.columns.value.includes(c)"
                 :title="[col.name, col.ty, col.comment].filter(Boolean).join(' · ')"
-                @click="sortBy(col.name)"
+                @pointerdown="begin(c, $event)"
+                @contextmenu.prevent="headerMenu($event, c)"
               >
                 <div class="line">
                   <KeyRound v-if="col.pk" class="amber" />
                   <b class="name">{{ col.name }}</b>
                   <i class="grow" />
-                  <template v-if="table">
+                  <Pin v-if="pinned" class="grid-pin blue" />
+                  <button
+                    v-if="table"
+                    class="grid-sort"
+                    @pointerdown.stop
+                    :title="'排序 · ' + col.name"
+                    @click.stop="sortBy(col.name)"
+                  >
                     <ArrowUpDown v-if="sort !== col.name" class="muted" />
                     <ArrowDown v-else-if="desc" class="blue" />
                     <ArrowUp v-else class="blue" />
-                  </template>
+                  </button>
+                  <button
+                    class="grid-col-menu"
+                    :title="'列菜单 · ' + col.name"
+                    @pointerdown.stop
+                    @click.stop="headerMenu($event, c)"
+                  >
+                    <ChevronDown />
+                  </button>
                 </div>
                 <small
                   v-if="col.ty"
@@ -692,41 +915,54 @@ watch(
                 >
                   {{ col.ty }}
                 </small>
-                <i class="handle x" @pointerdown.stop="drag($event, c, col)" @click.stop />
+                <i
+                  class="handle x"
+                  title="拖动调宽，双击自适应"
+                  @pointerdown.stop="drag($event, c, col)"
+                  @dblclick.stop="fit([c])"
+                  @click.stop
+                />
               </th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="batch && spaceAbove" aria-hidden="true" class="row-spacer">
-              <td :colspan="cols.length + 1" :style="{ height: spaceAbove + 'px' }" />
+              <td :colspan="order.length + 1" :style="{ height: spaceAbove + 'px' }" />
             </tr>
             <tr
               v-for="r in visible"
               :key="r"
               :class="[drafts.get(r)?.kind, { focus: pick?.r === r, stripe: batch && r % 2 === 1 }]"
-              :aria-selected="pick?.r === r && pick.c === rowHeader"
+              :aria-selected="rowSelected(position(r))"
             >
               <td
                 class="row-index"
-                :class="{ sel: pick?.r === r && pick.c === rowHeader }"
+                :class="{ sel: rowSelected(position(r)), cursor: pick?.r === r && pick.c === rowHeader }"
                 title="选中整行 (⌘C 复制)"
-                @click="selected = { r, c: rowHeader }"
+                :data-row="position(r)"
+                @pointerdown="range.start($event, { r: position(r), c: rowHeader })"
+                @contextmenu.prevent="showMenu($event, r, rowHeader)"
               >
                 {{ rowNum(r) }}
               </td>
-              <td v-if="batch && !resultRow(r)" :colspan="cols.length" class="muted">…</td>
+              <td v-if="batch && !resultRow(r)" :colspan="order.length" class="muted">…</td>
               <td
                 v-else
-                v-for="(col, c) in cols"
+                v-for="{ col, c, style, pinned } in displayed"
+                :style="style"
                 :key="c"
                 @contextmenu.prevent="showMenu($event, r, c)"
                 :class="{
-                  sel: pick?.r === r && pick.c === c,
+                  pinned,
+                  sel: contains(position(r), c),
+                  cursor: pick?.r === r && pick.c === c,
                   modified: changed(r, col),
                   muted: value(r, c) == null,
                 }"
                 :title="display(value(r, c))"
-                @click="selected = { r, c }"
+                :data-row="position(r)"
+                :data-col="c"
+                @pointerdown="range.start($event, { r: position(r), c })"
                 @dblclick="edit(r, c)"
               >
                 <input
@@ -753,16 +989,35 @@ watch(
               </td>
             </tr>
             <tr v-if="batch && spaceBelow" aria-hidden="true" class="row-spacer">
-              <td :colspan="cols.length + 1" :style="{ height: spaceBelow + 'px' }" />
+              <td :colspan="order.length + 1" :style="{ height: spaceBelow + 'px' }" />
             </tr>
           </tbody>
         </table>
         <div v-if="!visible.length" class="tree-empty">暂无数据</div>
       </div>
       <div class="grid-foot line" :class="{ 'result-foot': batch }">
+        <button
+          v-if="cols.length"
+          class="manage-columns"
+          aria-label="管理列"
+          title="管理列"
+          :class="{ blue: state.hidden.length || state.pins.length }"
+          @click="managing = true"
+        >
+          <Columns3 />
+          <span v-if="state.hidden.length">{{ order.length }}/{{ cols.length }}</span>
+        </button>
+        <SelectionStats
+          v-if="cellCount > 0"
+          :source="source"
+          :count="cellCount"
+          :rows="rowCount"
+          :dragging="range.dragging.value"
+          :scope="table ? (pending.length ? '当前页 · 包含待提交值' : '当前页') : '已加载结果'"
+        />
         <ResultControls v-if="batch" :batch="batch" :ms="queryMs" />
         <template v-else>
-          <span>
+          <span class="grid-page-range">
             {{
               table
                 ? grid.rows.length
@@ -774,11 +1029,25 @@ watch(
             }}
             行
           </span>
-          <span>{{ table ? ms : queryMs }} ms</span>
+          <span class="grid-ms">{{ table ? ms : queryMs }} ms</span>
           <span class="grow" />
         </template>
-        <template v-if="pick && pick.c !== rowHeader">
-          <button class="icon" title="复制单元格" @click="copyCell"><Copy /></button>
+        <button
+          v-if="canCompare"
+          class="compare-button"
+          :disabled="comparing"
+          aria-label="对比所选行"
+          title="对比所选行"
+          @click="compare()"
+        >
+          <Columns3 />
+          <span>对比</span>
+        </button>
+        <button v-if="cellCount > 1" title="复制选区" class="icon" @click="copySelection()">
+          <Copy />
+        </button>
+        <template v-else-if="pick && pick.c !== rowHeader && cellCount && selection?.mode === 'cells'">
+          <button class="icon" title="复制单元格" @click="copyCell()"><Copy /></button>
           <template v-if="canEdit(pick.r, pick.c)">
             <button class="icon" title="编辑单元格" @click="edit(pick.r, pick.c)"><SquarePen /></button>
             <button v-if="cols[pick.c].nullable" @click="write(pick.r, pick.c, null)">设为 NULL</button>
@@ -787,7 +1056,9 @@ watch(
             </button>
           </template>
         </template>
-        <span v-else-if="table" class="name" :title="readonly || grid.sql">{{ readonly || grid.sql }}</span>
+        <span v-else-if="table && !selection" class="name" :title="readonly || grid.sql">
+          {{ readonly || grid.sql }}
+        </span>
         <span v-if="!batch" class="grow" />
         <template v-if="table">
           <select
@@ -830,60 +1101,144 @@ watch(
       </div>
     </template>
     <Teleport to="body">
+      <div v-if="ghost" class="grid-ghost" :style="{ left: ghost.left + 'px', top: ghost.top + 'px' }">
+        {{ cols[ghost.from]?.name }}
+      </div>
       <div
         v-if="contextMenu"
+        ref="menuRef"
         class="menu cell-menu"
         :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
       >
-        <template v-if="table">
-          <button
-            @click="
-              reload(() => {
-                sort = cols[contextMenu!.c].name
-                desc = false
-                page = 1
-              })
-            "
-          >
+        <template v-if="contextMenu.header">
+          <div class="menu-note name">
+            {{ cols[contextMenu.c]?.name }} · {{ selectedColumns.length }} 列
+          </div>
+          <button @click="copyNames()">
+            <Copy />
+            {{ selectedColumns.length > 1 ? '复制选中列名' : '复制列名' }}
+          </button>
+          <button @click="copyNames(true)">
+            <Columns3 />
+            复制列元数据
+          </button>
+          <button :disabled="!cellCount" @click="copySelection(true)">
+            <Copy />
+            带列名复制选区
+          </button>
+          <hr />
+        </template>
+        <template v-if="canCompare">
+          <button :disabled="comparing" @click="compare()">
+            <Columns3 />
+            对比所选行
+          </button>
+          <button :disabled="comparing" @click="compare(true)">
+            <EyeOff />
+            隐藏相同值列
+          </button>
+          <hr />
+        </template>
+        <template v-if="table && contextMenu.c >= 0">
+          <button @click="menuSort(false)">
             <ArrowUp />
             升序排序
           </button>
-          <button
-            @click="
-              reload(() => {
-                sort = cols[contextMenu!.c].name
-                desc = true
-                page = 1
-              })
-            "
-          >
+          <button @click="menuSort(true)">
             <ArrowDown />
             降序排序
           </button>
-          <button @click="filterSelection">
+          <button v-if="!contextMenu.header" @click="filterSelection">
             <FilterIcon />
             按此值筛选
           </button>
           <hr />
         </template>
-        <button @click="cellDetail(contextMenu!.r, contextMenu!.c)">
-          <Columns3 />
-          单元格详情
-        </button>
-        <button @click="copyCell">
-          <Copy />
-          复制单元格
-        </button>
-        <button @click="copyRow">
-          <ClipboardPaste />
-          复制整行
-        </button>
-        <button v-if="editable" @click="remove(contextMenu.r)" class="danger">
-          <Trash2 />
-          删除该行
-        </button>
+        <template v-if="contextMenu.header">
+          <button v-if="allPinned" @click="layout.pin(selectedColumns, false)">
+            <PinOff />
+            取消冻结选中列
+          </button>
+          <button v-else @click="layout.pin(selectedColumns, true)">
+            <Pin />
+            冻结选中列
+          </button>
+          <button @click="layout.pin(order.slice(0, order.indexOf(contextMenu.c) + 1), true)">
+            <Pin />
+            冻结到此列
+          </button>
+          <button v-if="state.pins.length" @click="layout.pin(state.pins, false)">
+            <PinOff />
+            取消全部冻结
+          </button>
+          <button :disabled="order.length <= 1" @click="layout.hide([contextMenu.c])">
+            <EyeOff />
+            隐藏此列
+          </button>
+          <button
+            v-if="selectedColumns.length > 1"
+            :disabled="order.length <= selectedColumns.length"
+            @click="layout.hide(selectedColumns)"
+          >
+            <EyeOff />
+            隐藏选中列
+          </button>
+          <button v-if="state.hidden.length" @click="layout.show()">
+            <Eye />
+            显示全部列
+          </button>
+          <button @click="fit(selectedColumns)">
+            <MoveHorizontal />
+            自适应列宽
+          </button>
+          <button @click="managing = true">
+            <Columns3 />
+            管理列
+          </button>
+          <button @click="layout.reset()">
+            <RotateCcw />
+            重置布局
+          </button>
+        </template>
+        <template v-else>
+          <button v-if="cellCount > 1" @click="copySelection()">
+            <Copy />
+            复制选区
+          </button>
+          <button @click="copySelection(true)">
+            <Copy />
+            带列名复制选区
+          </button>
+          <template v-if="contextMenu.c >= 0">
+            <button @click="cellDetail(contextMenu.r, contextMenu.c)">
+              <Info />
+              单元格详情
+            </button>
+            <button @click="copyCell(contextMenu)">
+              <Copy />
+              复制单元格
+            </button>
+          </template>
+          <button @click="copyRow(contextMenu.r)">
+            <ClipboardPaste />
+            复制整行
+          </button>
+          <button v-if="editable" @click="remove(contextMenu.r)" class="danger">
+            <Trash2 />
+            删除该行
+          </button>
+        </template>
       </div>
     </Teleport>
+    <GridComparison
+      v-if="comparison"
+      :source="comparison.source"
+      :rows="rowCount"
+      :same="comparison.same"
+      :label="comparisonLabel"
+      @close="comparison = undefined"
+    />
+    <GridColumns v-if="managing" :columns="cols" :layout="layout" @close="managing = false" />
     <Modal v-if="showPageSettings && table" title="表格分页设置" @close="showPageSettings = false">
       <p class="detail">
         {{ table.name }} · 当前每页 {{ size }} 行，重新打开时使用{{

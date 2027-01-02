@@ -218,3 +218,84 @@ test('获取全部展示统计进度，空闲到期后已加载行仍可查看',
   await expect(grid.getByText('客户 500', { exact: true })).toBeInViewport()
   expect(requests('fetchNext')).toHaveLength(3)
 })
+
+test('选整列会跨虚拟窗口读取本地缓存，按选中时已加载的范围统计和复制', async ({ page }) => {
+  const { grid, foot, requests } = await setup(page, 1500)
+  await page.evaluate(() =>
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (s: string) => sessionStorage.setItem('text', s) },
+    }),
+  )
+  await foot.getByText('获取下一批').click()
+  await expect(foot).toContainText('1,000 行')
+  await grid.locator('th b').first().click()
+  const stats = foot.getByRole('button', { name: '选区统计' })
+  await expect(stats).toContainText('求和 500500')
+  await expect(stats).toContainText('均值 500.5')
+  await page.keyboard.press('Meta+c')
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const lines = sessionStorage.getItem('text')?.split('\n')
+        return [lines?.length, lines?.[0], lines?.at(-1)]
+      }),
+    )
+    .toEqual([1000, '1', '1000'])
+  expect(requests('query')).toHaveLength(1)
+  expect(requests('fetchNext')).toHaveLength(1)
+  expect(requests('countRows')).toHaveLength(0)
+  await foot.getByText('获取下一批').click()
+  await expect(foot).toContainText('共 1,500 行')
+  await expect(stats).toContainText('求和 500500')
+  await grid.locator('th b').first().click()
+  await expect(stats).toContainText('求和 1125750')
+})
+
+test('跨批次复制在点击时请求剪贴板写入，缓存读完后提供完整文本', async ({ page }) => {
+  const { grid, foot } = await setup(page, 701)
+  await foot.getByText('获取下一批').click()
+  await expect(foot).toContainText('共 701 行')
+  await grid.locator('th b').first().click()
+  await page.evaluate(() => {
+    const request = (text: Promise<string>) => {
+      if (!navigator.userActivation?.isActive && navigator.userActivation) throw Error('手势已失效')
+      return text.then((value) => sessionStorage.setItem('clipboard', value))
+    }
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        write: async ([item]: ClipboardItem[]) =>
+          request(item.getType('text/plain').then((blob) => blob.text())),
+      },
+    })
+  })
+  await foot.getByTitle('复制选区').click()
+  await expect
+    .poll(async () => page.evaluate(() => sessionStorage.getItem('clipboard')?.split('\n').at(-1)), {
+      timeout: 1800,
+    })
+    .toBe('701')
+})
+
+test('超过五万格仍统计全部数值并提示中位数和去重限制', async ({ page }) => {
+  const { grid, foot } = await setup(page, 50001)
+  await foot.getByText('获取全部').click()
+  await expect(foot).toContainText('已全部加载')
+  await grid.locator('th b').first().click()
+  const stats = foot.getByRole('button', { name: '选区统计' })
+  await expect(stats).toContainText('求和 1250075001')
+  await expect(stats).toContainText('均值 25001')
+  await stats.click()
+  const dialog = page.getByRole('dialog', { name: '选区统计' })
+  await expect(dialog).toContainText('不计算中位数和去重数')
+  await expect(dialog.getByRole('row').filter({ hasText: '合计' }).getByRole('cell')).toHaveText([
+    '50001',
+    '50001',
+    '0',
+    '1250075001',
+    '25001',
+    '1',
+    '50001',
+    '—',
+    '—',
+  ])
+})

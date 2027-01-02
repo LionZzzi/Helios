@@ -4,13 +4,17 @@ import { copy, notify, uid } from './work'
 import { prefs } from './preferences'
 import type { Cell, Grid, QueryGrid, Tab } from './types'
 
-export type Result = Grid & { batch?: ReturnType<typeof batchSession> }
+export type Result = Grid & {
+  target?: [string, string, string | undefined, number]
+  batch?: ReturnType<typeof batchSession>
+}
 export function rowCount(grid: Result) {
   return grid.batch?.loaded ?? grid.rows.length
 }
-export function queryResult(grid: QueryGrid, tab: Tab, sql: string): Result {
+export function queryResult(grid: QueryGrid, tab: Tab, sql: string, index = 0): Result {
   return {
     ...grid,
+    target: [tab.id, tab.db, tab.schema, index],
     sql: grid.sql || sql,
     rows: markRaw(grid.rows),
     batch: grid.loadedRows === undefined ? undefined : batchSession(grid, tab),

@@ -63,7 +63,7 @@ async function save() {
     <p class="detail">
       导出当前已加载的 {{ rowCount(grid) }} 行、{{ grid.columns.length }} 列。{{
         (grid.batch ? !grid.batch.complete : grid.truncated) ? '仅导出当前加载范围。' : ''
-      }}不含未提交的修改。
+      }}包含隐藏列，不含未提交的修改。
     </p>
     <div class="segments">
       <button

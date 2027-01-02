@@ -907,3 +907,138 @@ table {
     gap: 5px;
   }
 }
+
+.data th .grid-sort {
+  height: 15px;
+  padding: 1px;
+  flex: none;
+}
+.data th[aria-selected='true'] {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--select) 92%, var(--blue));
+  box-shadow: inset 0 -2px var(--blue);
+}
+.data td.cursor {
+  outline: 1.5px solid var(--blue);
+  outline-offset: -1.5px;
+}
+.grid-view .grid-foot {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.grid-ghost {
+  position: fixed;
+  pointer-events: none;
+  z-index: 35;
+  padding: 5px 12px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--blue);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  border: 1px solid var(--blue);
+  border-radius: 6px;
+  white-space: nowrap;
+  max-width: 152px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.data th.moving {
+  color: var(--sub);
+}
+.data th.target::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 -1px;
+  width: 3px;
+  background: var(--blue);
+}
+.data th.target.after::after {
+  left: auto;
+  right: -1px;
+}
+.grid-view .cell-menu,
+.menu.cell-menu {
+  width: 204px;
+  max-height: calc(100vh - 10px);
+  overflow: auto;
+}
+.menu.cell-menu .menu-note {
+  color: var(--sub);
+  font-size: 11px;
+  padding: 4px 8px;
+}
+.data th .line {
+  gap: 3px;
+}
+.data th .grid-col-menu {
+  height: 16px;
+  padding: 0 1px;
+  flex: none;
+  color: var(--sub);
+}
+.data th .grid-pin {
+  position: absolute;
+  right: 9px;
+  bottom: 5px;
+}
+.data td.pinned,
+.data th.pinned {
+  position: sticky;
+  border-right-color: var(--strong);
+}
+.data td.pinned {
+  z-index: 1;
+  background: var(--surface);
+}
+.data td.pinned.modified {
+  background: color-mix(in srgb, var(--amber) 14%, var(--surface));
+}
+.data tbody tr:hover td.pinned:not(.sel) {
+  background: var(--hover);
+}
+.data td.pinned.sel {
+  background: var(--select);
+}
+.data th.pinned {
+  z-index: 3;
+}
+.data .row-index {
+  z-index: 2;
+}
+.data th:first-child {
+  z-index: 4;
+  cursor: pointer;
+}
+.grid-foot button.manage-columns {
+  flex: none;
+  padding: 4px;
+}
+.grid-view .grid-foot > :not(.grow, .name) {
+  flex-shrink: 0;
+}
+@container (max-width:630px) {
+  .grid-ms,
+  .compare-button span {
+    display: none;
+  }
+  .grid-view .grid-foot {
+    gap: 4px;
+    padding-inline: 5px;
+  }
+}
+@container (max-width:530px) {
+  .grid-foot:has(.grid-stat) .grid-page-range {
+    display: none;
+  }
+  .grid-foot .manage-columns span {
+    display: none;
+  }
+  .grid-view .grid-foot {
+    gap: 2px;
+    padding-inline: 4px;
+  }
+  .grid-view .grid-foot select {
+    width: 66px;
+  }
+}

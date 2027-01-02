@@ -18,6 +18,7 @@ export function useResultWindow(
 ) {
   const top = ref(0)
   const viewport = ref(0)
+  const viewportWidth = ref(0)
   const header = ref(0)
   const total = computed(() => result()?.batch?.loaded ?? 0)
   const excess = computed(() => Math.max(0, total.value - maxRows))
@@ -45,13 +46,17 @@ export function useResultWindow(
   watch(
     scroller,
     (el, _, onCleanup) => {
-      if (!el || !result()?.batch) return
+      if (!el) return
       const measure = () => {
         if (!el.clientHeight) return
+        viewportWidth.value = el.clientWidth
+        if (!result()?.batch) return
         viewport.value = el.clientHeight
         header.value = el.querySelector('thead')?.offsetHeight ?? 0
       }
-      const observer = new ResizeObserver(measure)
+      const observer = new ResizeObserver(([entry]) => {
+        if (entry.contentRect.height > 0) measure()
+      })
       observer.observe(el)
       measure()
       onCleanup(() => observer.disconnect())
@@ -117,5 +122,5 @@ export function useResultWindow(
     }
   }
   watch([start, end, scroller], fill, { flush: 'post' })
-  return { indices, before, after, row, scroll, reveal }
+  return { indices, before, after, row, scroll, reveal, viewportWidth }
 }

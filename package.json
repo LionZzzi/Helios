@@ -24,6 +24,7 @@
     "@lezer/highlight": "^1.2.5",
     "@lucide/vue": "^1.96.0",
     "@tauri-apps/api": "^2.13.0",
+    "big.js": "^7.0.1",
     "node-sql-parser": "5.4.0",
     "simple-icons": "^16.41.0",
     "sql-formatter": "^15.10.1",
@@ -32,6 +33,7 @@
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@tauri-apps/cli": "^2.13.1",
+    "@types/big.js": "^7.0.0",
     "@types/node": "^26.6.12",
     "@vitejs/plugin-vue": "^6.1.2",
     "prettier": "^3.10.3",
