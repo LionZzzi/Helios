@@ -19,7 +19,11 @@ function measure() {
     current: el.offsetWidth,
   }
 }
-const observer = new ResizeObserver(measure)
+const observer = new ResizeObserver(([entry]) => {
+  // WebKit can report 0×0 while a tab's stylesheet loads. Reading offsetWidth
+  // then forces another layout during delivery. Wait for the measured box.
+  if (entry.contentRect.width > 0) measure()
+})
 onMounted(() => observer.observe(panel.value!))
 onBeforeUnmount(() => observer.disconnect())
 

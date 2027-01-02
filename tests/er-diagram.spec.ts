@@ -601,3 +601,34 @@ test('对象树跨库拖表不写入当前图，关闭后台 ER 标签不影响�
   await expect(button(page, '表 reporting.orders')).toBeVisible()
   expect(await page.pageErrors()).toEqual([])
 })
+
+test('重载 ER 工作区时，活动标签滚动到可见位置且连接栏得到实际宽度', async ({ page }) => {
+  // Restore without a server or canvas. The production build loads the ER styles asynchronously.
+  await page.addInitScript(() => {
+    const profile = { id: 'saved', name: '本机', kind: 'mysql', database: 'main' }
+    const tabs = Array.from({ length: 6 }, (_, i) => ({
+      key: 'er-' + i,
+      type: 'er',
+      id: profile.id,
+      db: 'database_' + i,
+      title: 'ER 图',
+      sql: '',
+    }))
+    localStorage.setItem('helios.profiles', JSON.stringify([profile]))
+    localStorage.setItem('helios.workspace', JSON.stringify({ tabs, current: tabs.at(-1)!.key }))
+  })
+  await page.setViewportSize({ width: 880, height: 560 })
+  await page.goto('/')
+  const offline = page.locator('.er:visible').getByText('连接数据库后查看 ER 图')
+  await expect(offline).toBeVisible()
+  await page.reload()
+  await expect(offline).toBeVisible()
+  const current = page.getByRole('tab', { selected: true })
+  await expect(current).toContainText('database_5')
+  await expect(current.getByTitle('关闭标签')).toBeInViewport({ ratio: 1 })
+  const panel = page.locator('#connections')
+  const width = Math.round((await panel.boundingBox())!.width)
+  expect(width).toBeGreaterThan(0)
+  await expect(panel.getByRole('separator')).toHaveAttribute('aria-valuenow', String(width))
+  expect(await page.pageErrors()).toEqual([])
+})

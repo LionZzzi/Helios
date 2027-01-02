@@ -108,15 +108,25 @@ watch(
   ([bar], _, cleanup) => {
     const selected = bar?.querySelector('.active')
     if (!bar || !selected) return
-    const observer = new ResizeObserver(() =>
-      selected.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
-    )
+    let frame = 0
+    const observer = new ResizeObserver((entries) => {
+      // A stylesheet can change a tab's size during delivery in WebKit.
+      // Keep scrolling out of the observer's layout pass, even for nonzero widths.
+      if (frame || !entries.some((entry) => entry.contentRect.width > 0)) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        selected.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      })
+    })
     observer.observe(bar)
     for (const tab of bar.children) {
       observer.observe(tab)
       if (tab === selected) break
     }
-    cleanup(() => observer.disconnect())
+    cleanup(() => {
+      observer.disconnect()
+      cancelAnimationFrame(frame)
+    })
   },
   { flush: 'post' },
 )
